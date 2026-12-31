@@ -270,26 +270,71 @@ impl EasingSpec {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TimelineContext {
+    pub target: Option<ObjectId>,
+    pub property: Option<String>,
+    pub from_default: Option<QmlValue>,
+    pub to_default: Option<QmlValue>,
+}
+
 #[derive(Debug, Clone)]
-pub(crate) struct AnimationState {
+pub(crate) struct TimelinePropertySpec {
+    pub animation: ObjectId,
+    pub target: Option<ObjectId>,
+    pub property: String,
+    pub from_prop: QmlValue,
+    pub to_prop: QmlValue,
+    pub easing: EasingSpec,
+    pub direction: i32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TimelinePropertyRun {
     pub target: ObjectId,
     pub property: String,
     pub from_value: QmlValue,
     pub to_value: QmlValue,
-    pub elapsed: f64,
-    pub duration: f64,
-    /// -1 means infinite.
-    pub loops: i64,
+    pub interpolation_to: QmlValue,
     pub easing: EasingSpec,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct AnimationGroupState {
-    pub parallel: bool,
-    pub members: Vec<AnimationState>,
-    pub active_index: usize,
+pub(crate) enum TimelineKind {
+    Property {
+        spec: TimelinePropertySpec,
+        run: Option<TimelinePropertyRun>,
+    },
+    Pause,
+    Script {
+        object: ObjectId,
+        executed: bool,
+    },
+    Sequential {
+        children: Vec<TimelineNode>,
+        active: usize,
+    },
+    Parallel {
+        children: Vec<TimelineNode>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TimelineNode {
+    pub object: ObjectId,
+    pub kind: TimelineKind,
+    pub duration: f64,
+    pub elapsed: f64,
     pub loops: i64,
     pub completed_loops: i64,
+    pub finished: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BehaviorRunState {
+    pub node: TimelineNode,
+    pub context: TimelineContext,
+    pub to_value: QmlValue,
 }
 
 /// Headless QML runtime.
@@ -324,7 +369,9 @@ pub struct Engine {
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) clock_ms: f64,
     pub(crate) timer_elapsed: FastMap<ObjectId, f64>,
-    pub(crate) animations: FastMap<ObjectId, AnimationState>,
+    pub(crate) animations: FastMap<ObjectId, TimelineNode>,
+    pub(crate) script_sources: FastMap<ObjectId, String>,
+    pub(crate) frame_elapsed: FastMap<ObjectId, f64>,
     pub(crate) load_txn: Option<LoadTxn>,
     pub(crate) shell_root: Option<PathBuf>,
     pub(crate) scope_imports: FastMap<ScopeId, ImportContext>,
@@ -340,12 +387,12 @@ pub struct Engine {
     pub(crate) alias_targets: FastMap<PropertyId, AliasTarget>,
     pub(crate) reverse_aliases: FastMap<PropertyId, Vec<PropertyId>>,
     pub(crate) behaviors: FastMap<PropertyId, ObjectId>,
-    pub(crate) behaviors_running: FastMap<PropertyId, AnimationState>,
+    pub(crate) behaviors_running: FastMap<PropertyId, BehaviorRunState>,
     pub(crate) behavior_bypass: bool,
     pub(crate) suppress_behaviors: bool,
     pub(crate) group_objects: FastMap<(ObjectId, String), ObjectId>,
     pub(crate) group_owners: FastMap<ObjectId, ObjectId>,
-    pub(crate) animation_groups: FastMap<ObjectId, AnimationGroupState>,
+    pub(crate) animation_groups: FastMap<ObjectId, TimelineNode>,
     pub(crate) layout_active: bool,
     pub(crate) geometry_active: bool,
     pub(crate) geometry_dirty: bool,
@@ -430,6 +477,8 @@ impl Engine {
             clock_ms: 0.0,
             timer_elapsed: FastMap::default(),
             animations: FastMap::default(),
+            script_sources: FastMap::default(),
+            frame_elapsed: FastMap::default(),
             load_txn: None,
             shell_root: None,
             scope_imports: FastMap::default(),
@@ -1358,52 +1407,64 @@ impl Engine {
         if !enabled {
             return false;
         }
-        let animation = self
-            .objects
-            .get(&behavior)
-            .and_then(|obj| {
-                obj.children.iter().copied().find(|child| {
-                    self.objects.get(child).is_some_and(|child_obj| {
-                        child_obj.builtin == BuiltinKind::Animation
-                    })
+        let animation = self.objects.get(&behavior).and_then(|obj| {
+            obj.children.iter().copied().find(|child| {
+                self.objects.get(child).is_some_and(|child_obj| {
+                    matches!(
+                        child_obj.builtin,
+                        BuiltinKind::Animation | BuiltinKind::AnimationGroup
+                    ) && child_obj.type_name != "FrameAnimation"
                 })
-            });
+            })
+        });
         let Some(animation) = animation else {
             return false;
         };
-        let duration = self.animation_duration(animation);
-        if duration <= 0.0 {
-            return false;
-        }
-        let loops = self
-            .objects
-            .get(&animation)
-            .and_then(|obj| obj.property("loops"))
-            .and_then(|p| p.value.as_f64())
-            .map(|value| if value < 0.0 { -1 } else { value.max(1.0) as i64 })
-            .unwrap_or(1)
-            .max(1);
-        let easing = self.read_animation_easing(animation);
         let property_name = self
             .objects
             .get(&property.object)
             .and_then(|obj| obj.properties.get(property.index as usize))
             .map(|prop| prop.name.clone())
             .unwrap_or_default();
+        let context = TimelineContext {
+            target: Some(property.object),
+            property: Some(property_name),
+            from_default: Some(from_value),
+            to_default: Some(to_value.clone()),
+        };
+        let node = self.build_behavior_timeline(animation, &context);
+        let Some(node) = node else {
+            return false;
+        };
+        if self.timeline_effective_duration(&node) <= 0.0 {
+            return false;
+        }
         self.behaviors_running.insert(
             property,
-            AnimationState {
-                target: property.object,
-                property: property_name,
-                from_value,
+            BehaviorRunState {
+                node,
+                context,
                 to_value,
-                elapsed: 0.0,
-                duration,
-                loops,
-                easing,
             },
         );
         true
+    }
+
+    fn build_behavior_timeline(
+        &self,
+        animation: ObjectId,
+        context: &TimelineContext,
+    ) -> Option<TimelineNode> {
+        let obj = self.objects.get(&animation)?;
+        if obj.builtin == BuiltinKind::AnimationGroup {
+            return self.build_group_timeline(animation, context);
+        }
+        match obj.type_name.as_str() {
+            "FrameAnimation" => None,
+            "PauseAnimation" => Some(self.build_pause_timeline(animation)),
+            "ScriptAction" => Some(self.build_script_timeline(animation)),
+            _ => self.build_property_timeline(animation, context),
+        }
     }
 
     fn namespace_value(name: &str) -> Option<QmlValue> {
@@ -1436,6 +1497,13 @@ impl Engine {
                 ("InOutBack", 24.0),
             ],
             "Loader" => &[("Null", 0.0), ("Ready", 1.0), ("Loading", 2.0), ("Error", 3.0)],
+            "Animation" => &[("Infinite", -1.0), ("Once", 1.0)],
+            "RotationAnimation" => &[
+                ("Numerical", 0.0),
+                ("Shortest", 1.0),
+                ("Clockwise", 2.0),
+                ("Counterclockwise", 3.0),
+            ],
             _ => return None,
         };
         let mut map = BTreeMap::new();
@@ -1842,7 +1910,31 @@ impl Engine {
                 _ => {}
             },
             BuiltinKind::Animation => {
-                if prop_name == "running" {
+                let is_frame = self
+                    .objects
+                    .get(&object_id)
+                    .is_some_and(|obj| obj.type_name == "FrameAnimation");
+                if is_frame {
+                    if prop_name == "running" {
+                        if new_value.is_truthy() {
+                            self.frame_elapsed.insert(object_id, 0.0);
+                            let previous = self.behavior_bypass;
+                            self.behavior_bypass = true;
+                            for name in ["frameTime", "smoothFrameTime", "elapsedTime"] {
+                                let _ = self.assign_named_property(
+                                    object_id,
+                                    name,
+                                    QmlValue::Number(0.0),
+                                    false,
+                                    false,
+                                );
+                            }
+                            self.behavior_bypass = previous;
+                        } else {
+                            self.frame_elapsed.remove(&object_id);
+                        }
+                    }
+                } else if prop_name == "running" {
                     if new_value.is_truthy() {
                         self.start_animation(object_id);
                     } else {
@@ -1850,7 +1942,7 @@ impl Engine {
                     }
                 } else if matches!(
                     prop_name.as_str(),
-                    "property" | "target" | "from" | "to" | "duration" | "loops"
+                    "property" | "target" | "from" | "to" | "duration" | "loops" | "direction"
                 ) {
                     let parent_group = self
                         .objects
@@ -1899,7 +1991,9 @@ impl Engine {
                     } else {
                         self.animation_groups.remove(&object_id);
                     }
-                } else if prop_name == "loops" && self.read_bool_property(object_id, "running") {
+                } else if matches!(prop_name.as_str(), "loops" | "target" | "property")
+                    && self.read_bool_property(object_id, "running")
+                {
                     self.enqueue_container(object_id);
                 }
             }
@@ -2117,9 +2211,28 @@ impl Engine {
             }
         }
         self.timer_elapsed.remove(&object);
+        self.script_sources.remove(&object);
+        self.frame_elapsed.remove(&object);
         self.animations.remove(&object);
-        self.animations.retain(|_, state| state.target != object);
+        let stale_animations: Vec<ObjectId> = self
+            .animations
+            .iter()
+            .filter(|(id, node)| **id == object || timeline_targets_object(node, object))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale_animations {
+            self.animations.remove(&id);
+        }
         self.animation_groups.remove(&object);
+        let stale_groups: Vec<ObjectId> = self
+            .animation_groups
+            .iter()
+            .filter(|(id, node)| **id == object || timeline_targets_object(node, object))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale_groups {
+            self.animation_groups.remove(&id);
+        }
         self.singletons.retain(|_, id| *id != object);
         self.root = self.root.filter(|id| *id != object);
         self.pending_signals.retain(|event| event.object != object);
@@ -3018,6 +3131,7 @@ impl Engine {
         self.advance_animations(dt);
         self.advance_animation_groups(dt);
         self.advance_behaviors(dt);
+        self.advance_frame_animations(dt);
 
         let mut guard = 0usize;
         loop {
@@ -3119,27 +3233,12 @@ impl Engine {
         let _ = self.assign_property_id(pid, value, true, false);
     }
 
-    fn build_animation_state(&mut self, animation_object: ObjectId) -> Option<AnimationState> {
-        let anim = self.objects.get(&animation_object)?;
-        let target = match anim.property("target").map(|p| p.value.clone()) {
-            Some(QmlValue::Object(id)) => Some(id),
-            _ => anim.parent,
-        }?;
-        let property = anim
-            .property("property")
-            .map(|p| p.value.to_js_string())
-            .unwrap_or_default();
-        if property.is_empty() {
-            return None;
-        }
-        let duration = anim
-            .property("duration")
-            .map(|p| p.value.to_number_js())
-            .filter(|value| *value >= 0.0)
-            .unwrap_or(250.0);
-        let loops = anim
-            .property("loops")
-            .map(|p| p.value.to_number_js())
+    fn animation_loops(&self, animation: ObjectId) -> i64 {
+        self.objects
+            .get(&animation)
+            .and_then(|obj| obj.property("loops"))
+            .map(|property| property.value.to_number_js())
+            .filter(|value| value.is_finite())
             .map(|value| {
                 if value < 0.0 {
                     -1
@@ -3149,113 +3248,569 @@ impl Engine {
                     value as i64
                 }
             })
-            .unwrap_or(1);
-        let from_prop = anim
-            .property("from")
-            .map(|p| p.value.clone())
-            .unwrap_or(QmlValue::Undefined);
-        let to_prop = anim
-            .property("to")
-            .map(|p| p.value.clone())
-            .unwrap_or(QmlValue::Undefined);
-        let easing = self.read_animation_easing(animation_object);
-        let current = self
-            .get_property(target, &property)
-            .unwrap_or(QmlValue::Undefined);
-        let from_value = match from_prop {
-            QmlValue::Undefined | QmlValue::Null => current,
-            other => other,
-        };
-        let to_value = match to_prop {
-            QmlValue::Undefined | QmlValue::Null => from_value.clone(),
-            other => other,
-        };
-        Some(AnimationState {
-            target,
-            property,
-            from_value,
-            to_value,
-            elapsed: 0.0,
+            .unwrap_or(1)
+    }
+
+    fn build_property_timeline(
+        &self,
+        animation: ObjectId,
+        context: &TimelineContext,
+    ) -> Option<TimelineNode> {
+        let (
+            type_name,
+            parent,
+            target_prop,
+            property_prop,
+            from_prop,
+            to_prop,
             duration,
             loops,
-            easing,
+            direction_value,
+        ) = {
+            let anim = self.objects.get(&animation)?;
+            let target_prop = anim.property("target").map(|p| p.value.clone());
+            let property_prop = anim
+                .property("property")
+                .map(|p| p.value.to_js_string())
+                .unwrap_or_default();
+            let from_prop = anim
+                .property("from")
+                .map(|p| p.value.clone())
+                .unwrap_or(QmlValue::Undefined);
+            let to_prop = anim
+                .property("to")
+                .map(|p| p.value.clone())
+                .unwrap_or(QmlValue::Undefined);
+            let duration = anim
+                .property("duration")
+                .map(|p| p.value.to_number_js())
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .unwrap_or(250.0);
+            let direction_value = anim.property("direction").map(|p| p.value.clone());
+            (
+                anim.type_name.clone(),
+                anim.parent,
+                target_prop,
+                property_prop,
+                from_prop,
+                to_prop,
+                duration,
+                self.animation_loops(animation),
+                direction_value,
+            )
+        };
+        let easing = self.read_animation_easing(animation);
+        let explicit_target = match target_prop {
+            Some(QmlValue::Object(id)) if self.objects.contains_key(&id) => Some(id),
+            _ => None,
+        };
+        let property = if !property_prop.trim().is_empty() {
+            property_prop
+        } else if let Some(property) = &context.property {
+            property.clone()
+        } else {
+            match type_name.as_str() {
+                "RotationAnimation" | "RotationAnimator" => "rotation".to_string(),
+                "OpacityAnimator" => "opacity".to_string(),
+                "ScaleAnimator" => "scale".to_string(),
+                _ => String::new(),
+            }
+        };
+        if property.is_empty() {
+            return None;
+        }
+        let target = explicit_target.or(context.target).or_else(|| {
+            let parent = parent?;
+            let parent_obj = self.objects.get(&parent)?;
+            if matches!(
+                parent_obj.builtin,
+                BuiltinKind::AnimationGroup | BuiltinKind::Behavior
+            ) {
+                parent_obj.parent
+            } else {
+                Some(parent)
+            }
+        })?;
+        if !self.objects.contains_key(&target) {
+            return None;
+        }
+        let direction = match direction_value {
+            Some(QmlValue::Number(value)) => value as i32,
+            Some(QmlValue::String(name)) => match name.as_str() {
+                "Shortest" => 1,
+                "Clockwise" => 2,
+                "Counterclockwise" => 3,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        Some(TimelineNode {
+            object: animation,
+            kind: TimelineKind::Property {
+                spec: TimelinePropertySpec {
+                    animation,
+                    target: Some(target),
+                    property,
+                    from_prop,
+                    to_prop,
+                    easing,
+                    direction,
+                },
+                run: None,
+            },
+            duration,
+            elapsed: 0.0,
+            loops,
+            completed_loops: 0,
+            finished: false,
         })
     }
 
-    fn start_animation(&mut self, animation_object: ObjectId) {
-        if let Some(state) = self.build_animation_state(animation_object) {
-            self.animations.insert(animation_object, state);
+    fn build_pause_timeline(&self, animation: ObjectId) -> TimelineNode {
+        let duration = self.animation_duration(animation).max(0.0);
+        TimelineNode {
+            object: animation,
+            kind: TimelineKind::Pause,
+            duration,
+            elapsed: 0.0,
+            loops: self.animation_loops(animation),
+            completed_loops: 0,
+            finished: false,
         }
     }
 
-    fn apply_animation_state(&mut self, state: &AnimationState, progress: f64, finished: bool) {
-        let value = if finished {
-            state.to_value.clone()
-        } else {
-            let eased = state.easing.ease(progress);
-            interpolate_values(&state.from_value, &state.to_value, eased)
+    fn build_script_timeline(&self, animation: ObjectId) -> TimelineNode {
+        TimelineNode {
+            object: animation,
+            kind: TimelineKind::Script {
+                object: animation,
+                executed: false,
+            },
+            duration: 0.0,
+            elapsed: 0.0,
+            loops: 1,
+            completed_loops: 0,
+            finished: false,
+        }
+    }
+
+    fn build_group_timeline(
+        &self,
+        group: ObjectId,
+        outer_context: &TimelineContext,
+    ) -> Option<TimelineNode> {
+        let (parallel, loops, children, explicit_target, property_prop, parent) = {
+            let obj = self.objects.get(&group)?;
+            let explicit_target = match obj.property("target").map(|p| p.value.clone()) {
+                Some(QmlValue::Object(id)) if self.objects.contains_key(&id) => Some(id),
+                _ => None,
+            };
+            let property_prop = obj
+                .property("property")
+                .map(|p| p.value.to_js_string())
+                .unwrap_or_default();
+            (
+                obj.type_name == "ParallelAnimation",
+                self.animation_loops(group),
+                obj.children.clone(),
+                explicit_target,
+                property_prop,
+                obj.parent,
+            )
         };
+        let group_property = if !property_prop.trim().is_empty() {
+            Some(property_prop)
+        } else {
+            outer_context.property.clone()
+        };
+        let group_target = explicit_target.or(outer_context.target).or_else(|| {
+            if group_property.is_some() {
+                parent
+            } else {
+                None
+            }
+        });
+        let context = TimelineContext {
+            target: group_target,
+            property: group_property,
+            from_default: outer_context.from_default.clone(),
+            to_default: outer_context.to_default.clone(),
+        };
+        let mut members = Vec::new();
+        for child in children {
+            let Some(child_obj) = self.objects.get(&child) else {
+                continue;
+            };
+            let child_builtin = child_obj.builtin;
+            let child_type = child_obj.type_name.clone();
+            if child_builtin == BuiltinKind::AnimationGroup {
+                if let Some(node) = self.build_group_timeline(child, &context) {
+                    members.push(node);
+                }
+            } else if child_builtin == BuiltinKind::Animation {
+                match child_type.as_str() {
+                    "FrameAnimation" => {}
+                    "PauseAnimation" => members.push(self.build_pause_timeline(child)),
+                    "ScriptAction" => members.push(self.build_script_timeline(child)),
+                    _ => {
+                        if let Some(node) = self.build_property_timeline(child, &context) {
+                            members.push(node);
+                        }
+                    }
+                }
+            }
+        }
+        let kind = if parallel {
+            TimelineKind::Parallel { children: members }
+        } else {
+            TimelineKind::Sequential {
+                children: members,
+                active: 0,
+            }
+        };
+        Some(TimelineNode {
+            object: group,
+            kind,
+            duration: 0.0,
+            elapsed: 0.0,
+            loops,
+            completed_loops: 0,
+            finished: false,
+        })
+    }
+
+    fn capture_timeline_property_run(
+        &self,
+        spec: &TimelinePropertySpec,
+        context: &TimelineContext,
+    ) -> Option<TimelinePropertyRun> {
+        let target = spec.target?;
+        let current = self
+            .get_property(target, &spec.property)
+            .unwrap_or(QmlValue::Undefined);
+        let from_value = match &spec.from_prop {
+            QmlValue::Undefined | QmlValue::Null => context
+                .from_default
+                .clone()
+                .unwrap_or(current),
+            other => other.clone(),
+        };
+        let to_value = match &spec.to_prop {
+            QmlValue::Undefined | QmlValue::Null => context
+                .to_default
+                .clone()
+                .unwrap_or_else(|| from_value.clone()),
+            other => other.clone(),
+        };
+        let interpolation_to = adjust_rotation_target(&from_value, &to_value, spec.direction);
+        Some(TimelinePropertyRun {
+            target,
+            property: spec.property.clone(),
+            from_value,
+            to_value,
+            interpolation_to,
+            easing: spec.easing,
+        })
+    }
+
+    fn apply_timeline_property(&mut self, run: &TimelinePropertyRun, value: &QmlValue) {
         let previous = self.behavior_bypass;
         self.behavior_bypass = true;
         let _ = self.assign_named_property(
-            state.target,
-            &state.property,
-            value,
+            run.target,
+            &run.property,
+            value.clone(),
             false,
             false,
         );
         self.behavior_bypass = previous;
     }
 
-    fn start_animation_group(&mut self, group: ObjectId) {
-        let Some(obj) = self.objects.get(&group) else {
+    fn timeline_effective_duration(&self, node: &TimelineNode) -> f64 {
+        let one = match &node.kind {
+            TimelineKind::Property { .. } | TimelineKind::Pause => node.duration.max(0.0),
+            TimelineKind::Script { .. } => 0.0,
+            TimelineKind::Sequential { children, .. } => children
+                .iter()
+                .map(|child| self.timeline_effective_duration(child))
+                .sum(),
+            TimelineKind::Parallel { children } => children
+                .iter()
+                .map(|child| self.timeline_effective_duration(child))
+                .fold(0.0f64, f64::max),
+        };
+        if one <= 0.0 {
+            0.0
+        } else if node.loops < 0 {
+            f64::INFINITY
+        } else {
+            one * node.loops as f64
+        }
+    }
+
+    fn execute_script_action(&mut self, object: ObjectId) {
+        let source = match self.script_sources.get(&object).cloned() {
+            Some(source) => source,
+            None => return,
+        };
+        let scope = self
+            .objects
+            .get(&object)
+            .map(|obj| obj.scope_object)
+            .unwrap_or(object);
+        let nested = self.js.is_none();
+        let mut js = if let Some(js) = self.js.take() {
+            js
+        } else if let Some(js) = self.js_reentry.take() {
+            js
+        } else {
             return;
         };
-        let parallel = obj.type_name == "ParallelAnimation";
-        let loops = obj
-            .property("loops")
-            .and_then(|p| p.value.as_f64())
-            .map(|value| {
-                if value < 0.0 {
-                    -1
-                } else if value < 1.0 {
-                    1
-                } else {
-                    value as i64
+        let previous_reentry = if nested {
+            None
+        } else {
+            self.js_reentry.take()
+        };
+        self.js_reentry = js.fork();
+        self.scope_stack.push(scope);
+        let result = match js.eval(&source, self) {
+            Ok(callback @ QmlValue::Function(_)) => {
+                js.invoke_callable(self, callback, Vec::new())
+            }
+            other => other,
+        };
+        self.scope_stack.pop();
+        if nested {
+            self.js_reentry = Some(js);
+        } else {
+            self.js_reentry = previous_reentry;
+            self.js = Some(js);
+        }
+        if let Err(error) = result {
+            self.diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                format!("ScriptAction failed: {error}"),
+            ));
+        }
+    }
+
+    fn advance_timeline_node(
+        &mut self,
+        node: &mut TimelineNode,
+        dt: f64,
+        context: &TimelineContext,
+    ) -> (bool, f64) {
+        if node.finished {
+            return (true, dt);
+        }
+        let mut remaining = dt.max(0.0);
+        let mut guard = 0usize;
+        loop {
+            guard += 1;
+            if guard > 10_000 {
+                return (false, 0.0);
+            }
+            let (one_done, leftover) = self.advance_timeline_once(node, remaining, context);
+            if !one_done {
+                return (false, 0.0);
+            }
+            node.completed_loops += 1;
+            let more = node.loops < 0 || node.completed_loops < node.loops;
+            if !more {
+                node.finished = true;
+                return (true, leftover);
+            }
+            if node.loops < 0 && self.timeline_effective_duration(node) <= 0.0 {
+                reset_timeline_node_iteration(node);
+                return (false, 0.0);
+            }
+            reset_timeline_node_iteration(node);
+            remaining = leftover;
+            if remaining <= 0.0 {
+                return (false, 0.0);
+            }
+        }
+    }
+
+    fn advance_timeline_once(
+        &mut self,
+        node: &mut TimelineNode,
+        dt: f64,
+        context: &TimelineContext,
+    ) -> (bool, f64) {
+        match &mut node.kind {
+            TimelineKind::Pause => {
+                let duration = node.duration.max(0.0);
+                if duration <= 0.0 {
+                    return (true, dt);
                 }
-            })
-            .unwrap_or(1);
-        let children = obj.children.clone();
-        let mut members = Vec::new();
-        for child in children {
-            let is_animation = self
-                .objects
-                .get(&child)
-                .is_some_and(|child_obj| child_obj.builtin == BuiltinKind::Animation);
-            if is_animation {
-                if let Some(state) = self.build_animation_state(child) {
-                    members.push(state);
+                node.elapsed += dt;
+                if node.elapsed >= duration {
+                    (true, (node.elapsed - duration).max(0.0))
+                } else {
+                    (false, 0.0)
+                }
+            }
+            TimelineKind::Script { object, executed } => {
+                let target = *object;
+                if !*executed {
+                    *executed = true;
+                    self.execute_script_action(target);
+                }
+                (true, dt)
+            }
+            TimelineKind::Property { spec, run } => {
+                if run.is_none() {
+                    let spec_clone = spec.clone();
+                    *run = self.capture_timeline_property_run(&spec_clone, context);
+                }
+                let Some(run_ref) = run.as_ref() else {
+                    return (true, dt);
+                };
+                let duration = node.duration.max(0.0);
+                if duration <= 0.0 {
+                    let value = run_ref.to_value.clone();
+                    self.apply_timeline_property(run_ref, &value);
+                    return (true, dt);
+                }
+                node.elapsed += dt;
+                let done = node.elapsed >= duration;
+                let progress = if done {
+                    1.0
+                } else {
+                    (node.elapsed / duration).clamp(0.0, 1.0)
+                };
+                let value = if done {
+                    run_ref.to_value.clone()
+                } else {
+                    let eased = run_ref.easing.ease(progress);
+                    interpolate_values(&run_ref.from_value, &run_ref.interpolation_to, eased)
+                };
+                self.apply_timeline_property(run_ref, &value);
+                let leftover = if done {
+                    (node.elapsed - duration).max(0.0)
+                } else {
+                    0.0
+                };
+                (done, leftover)
+            }
+            TimelineKind::Sequential { children, active } => {
+                if children.is_empty() {
+                    return (true, dt);
+                }
+                let len = children.len();
+                let mut remaining = dt;
+                let mut guard = 0usize;
+                loop {
+                    guard += 1;
+                    if guard > len * 4 + 16 {
+                        return (false, 0.0);
+                    }
+                    if *active >= len {
+                        return (true, remaining);
+                    }
+                    let index = *active;
+                    let child = &mut children[index];
+                    if child.finished {
+                        *active += 1;
+                        continue;
+                    }
+                    let (done, leftover) = self.advance_timeline_node(child, remaining, context);
+                    if !done {
+                        return (false, 0.0);
+                    }
+                    *active += 1;
+                    remaining = leftover;
+                    if *active >= len {
+                        return (true, remaining);
+                    }
+                    continue;
+                }
+            }
+            TimelineKind::Parallel { children } => {
+                if children.is_empty() {
+                    return (true, dt);
+                }
+                let mut all_done = true;
+                let mut min_leftover = f64::INFINITY;
+                for child in children.iter_mut() {
+                    if child.finished {
+                        continue;
+                    }
+                    let (done, leftover) = self.advance_timeline_node(child, dt, context);
+                    if done {
+                        min_leftover = min_leftover.min(leftover);
+                    } else {
+                        all_done = false;
+                    }
+                }
+                if all_done {
+                    let leftover = if min_leftover.is_finite() {
+                        min_leftover
+                    } else {
+                        dt
+                    };
+                    (true, leftover)
+                } else {
+                    (false, 0.0)
                 }
             }
         }
-        self.animation_groups.insert(
-            group,
-            AnimationGroupState {
-                parallel,
-                members,
-                active_index: 0,
-                loops,
-                completed_loops: 0,
-            },
-        );
+    }
+
+    fn start_animation(&mut self, animation_object: ObjectId) {
+        let Some(obj) = self.objects.get(&animation_object) else {
+            return;
+        };
+        let type_name = obj.type_name.clone();
+        let node = match type_name.as_str() {
+            "FrameAnimation" => None,
+            "PauseAnimation" => Some(self.build_pause_timeline(animation_object)),
+            "ScriptAction" => Some(self.build_script_timeline(animation_object)),
+            _ => self.build_property_timeline(animation_object, &TimelineContext::default()),
+        };
+        match node {
+            Some(node) => {
+                self.animations.insert(animation_object, node);
+            }
+            None => {
+                self.animations.remove(&animation_object);
+            }
+        }
+    }
+
+    fn start_animation_group(&mut self, group: ObjectId) {
+        let Some(mut node) = self.build_group_timeline(group, &TimelineContext::default()) else {
+            self.animation_groups.remove(&group);
+            return;
+        };
+        let context = TimelineContext::default();
+        let (finished, _) = self.advance_timeline_node(&mut node, 0.0, &context);
+        if finished {
+            self.pending_signals.push_back(PendingSignal {
+                object: group,
+                signal: "finished".to_string(),
+                args: Vec::new(),
+            });
+            let previous = self.behavior_bypass;
+            self.behavior_bypass = true;
+            let _ = self.assign_named_property(
+                group,
+                "running",
+                QmlValue::Bool(false),
+                false,
+                false,
+            );
+            self.behavior_bypass = previous;
+            self.animation_groups.remove(&group);
+        } else {
+            self.animation_groups.insert(group, node);
+        }
     }
 
     fn advance_animations(&mut self, dt: f64) {
         let ids: Vec<ObjectId> = self.animations.keys().copied().collect();
         for animation in ids {
-            let Some(state) = self.animations.get(&animation).cloned() else {
-                continue;
-            };
             if !self.objects.contains_key(&animation) {
                 self.animations.remove(&animation);
                 continue;
@@ -3264,34 +3819,16 @@ impl Engine {
                 self.animations.remove(&animation);
                 continue;
             }
-            let elapsed = state.elapsed + dt;
-            let duration = state.duration;
-            let finished = if duration <= 0.0 {
-                true
-            } else if state.loops < 0 {
-                false
-            } else {
-                elapsed >= duration * state.loops as f64
+            if self.read_bool_property(animation, "paused") {
+                continue;
+            }
+            let Some(mut node) = self.animations.get(&animation).cloned() else {
+                continue;
             };
-            let progress = if duration <= 0.0 {
-                1.0
-            } else if finished {
-                1.0
-            } else {
-                let cycle = elapsed / duration;
-                if state.loops < 0 {
-                    cycle.fract()
-                } else {
-                    cycle - cycle.floor()
-                }
-            };
+            let context = TimelineContext::default();
+            let (finished, _) = self.advance_timeline_node(&mut node, dt, &context);
             if finished {
                 self.animations.remove(&animation);
-            } else if let Some(entry) = self.animations.get_mut(&animation) {
-                entry.elapsed = elapsed;
-            }
-            self.apply_animation_state(&state, progress, finished);
-            if finished {
                 self.pending_signals.push_back(PendingSignal {
                     object: animation,
                     signal: "finished".to_string(),
@@ -3307,6 +3844,8 @@ impl Engine {
                     false,
                 );
                 self.behavior_bypass = previous;
+            } else {
+                self.animations.insert(animation, node);
             }
         }
     }
@@ -3314,9 +3853,6 @@ impl Engine {
     fn advance_animation_groups(&mut self, dt: f64) {
         let ids: Vec<ObjectId> = self.animation_groups.keys().copied().collect();
         for group in ids {
-            let Some(mut state) = self.animation_groups.get(&group).cloned() else {
-                continue;
-            };
             if !self.objects.contains_key(&group) {
                 self.animation_groups.remove(&group);
                 continue;
@@ -3325,96 +3861,15 @@ impl Engine {
                 self.animation_groups.remove(&group);
                 continue;
             }
-            let mut finished_group = false;
-            if state.parallel {
-                let mut all_done = true;
-                for index in 0..state.members.len() {
-                    let mut member = state.members[index].clone();
-                    if member.duration <= 0.0 {
-                        self.apply_animation_state(&member, 1.0, true);
-                        continue;
-                    }
-                    member.elapsed += dt;
-                    let done = member.elapsed >= member.duration;
-                    let progress = if done {
-                        1.0
-                    } else {
-                        (member.elapsed / member.duration).clamp(0.0, 1.0)
-                    };
-                    self.apply_animation_state(&member, progress, done);
-                    state.members[index].elapsed = if done { member.duration } else { member.elapsed };
-                    if !done {
-                        all_done = false;
-                    }
-                }
-                if all_done {
-                    state.completed_loops += 1;
-                    if state.loops < 0 || state.completed_loops < state.loops {
-                        for member in &mut state.members {
-                            member.elapsed = 0.0;
-                        }
-                    } else {
-                        finished_group = true;
-                    }
-                }
-            } else if state.members.is_empty() {
-                finished_group = true;
-            } else {
-                let len = state.members.len();
-                let mut guard = 0usize;
-                loop {
-                    guard += 1;
-                    if guard > len + 2 {
-                        break;
-                    }
-                    let index = state.active_index.min(len - 1);
-                    let member = state.members[index].clone();
-                    if member.duration <= 0.0 {
-                        self.apply_animation_state(&member, 1.0, true);
-                        if index + 1 < len {
-                            state.active_index = index + 1;
-                            continue;
-                        }
-                        state.completed_loops += 1;
-                        if state.loops < 0 || state.completed_loops < state.loops {
-                            for item in &mut state.members {
-                                item.elapsed = 0.0;
-                            }
-                            state.active_index = 0;
-                        } else {
-                            finished_group = true;
-                        }
-                        break;
-                    }
-                    state.members[index].elapsed += dt;
-                    let elapsed = state.members[index].elapsed;
-                    let done = elapsed >= member.duration;
-                    let progress = if done {
-                        1.0
-                    } else {
-                        (elapsed / member.duration).clamp(0.0, 1.0)
-                    };
-                    self.apply_animation_state(&member, progress, done);
-                    if done {
-                        state.members[index].elapsed = 0.0;
-                        if index + 1 < len {
-                            state.active_index = index + 1;
-                        } else {
-                            state.completed_loops += 1;
-                            if state.loops < 0 || state.completed_loops < state.loops {
-                                for item in &mut state.members {
-                                    item.elapsed = 0.0;
-                                }
-                                state.active_index = 0;
-                            } else {
-                                finished_group = true;
-                            }
-                        }
-                    }
-                    break;
-                }
+            if self.read_bool_property(group, "paused") {
+                continue;
             }
-            if finished_group {
+            let Some(mut node) = self.animation_groups.get(&group).cloned() else {
+                continue;
+            };
+            let context = TimelineContext::default();
+            let (finished, _) = self.advance_timeline_node(&mut node, dt, &context);
+            if finished {
                 self.animation_groups.remove(&group);
                 self.pending_signals.push_back(PendingSignal {
                     object: group,
@@ -3432,8 +3887,64 @@ impl Engine {
                 );
                 self.behavior_bypass = previous;
             } else {
-                self.animation_groups.insert(group, state);
+                self.animation_groups.insert(group, node);
             }
+        }
+    }
+
+    fn advance_frame_animations(&mut self, dt: f64) {
+        if dt <= 0.0 {
+            return;
+        }
+        let ids: Vec<ObjectId> = self
+            .objects
+            .values()
+            .filter(|obj| {
+                obj.builtin == BuiltinKind::Animation
+                    && obj.type_name == "FrameAnimation"
+                    && !obj.destroyed
+            })
+            .map(|obj| obj.id)
+            .collect();
+        let frame_time = dt / 1000.0;
+        for object in ids {
+            if !self.read_bool_property(object, "running")
+                || self.read_bool_property(object, "paused")
+            {
+                continue;
+            }
+            let elapsed = *self.frame_elapsed.get(&object).unwrap_or(&0.0) + frame_time;
+            self.frame_elapsed.insert(object, elapsed);
+            let previous = self.behavior_bypass;
+            self.behavior_bypass = true;
+            let _ = self.assign_named_property(
+                object,
+                "frameTime",
+                QmlValue::Number(frame_time),
+                false,
+                false,
+            );
+            let _ = self.assign_named_property(
+                object,
+                "smoothFrameTime",
+                QmlValue::Number(frame_time),
+                false,
+                false,
+            );
+            let _ = self.assign_named_property(
+                object,
+                "elapsedTime",
+                QmlValue::Number(elapsed),
+                false,
+                false,
+            );
+            self.behavior_bypass = previous;
+            self.frame_dirty = true;
+            self.pending_signals.push_back(PendingSignal {
+                object,
+                signal: "triggered".to_string(),
+                args: Vec::new(),
+            });
         }
     }
 
@@ -3446,28 +3957,19 @@ impl Engine {
             if !self.objects.contains_key(&property.object) {
                 continue;
             }
-            let elapsed = state.elapsed + dt;
-            let duration = state.duration;
-            let finished = duration <= 0.0 || elapsed >= duration;
-            let progress = if duration <= 0.0 {
-                1.0
-            } else if finished {
-                1.0
+            let (finished, _) =
+                self.advance_timeline_node(&mut state.node, dt, &state.context);
+            if finished {
+                let previous = self.behavior_bypass;
+                self.behavior_bypass = true;
+                let _ = self.assign_property_id(
+                    property,
+                    state.to_value.clone(),
+                    false,
+                    false,
+                );
+                self.behavior_bypass = previous;
             } else {
-                (elapsed / duration).clamp(0.0, 1.0)
-            };
-            state.elapsed = elapsed;
-            let value = if finished {
-                state.to_value.clone()
-            } else {
-                let eased = state.easing.ease(progress);
-                interpolate_values(&state.from_value, &state.to_value, eased)
-            };
-            let previous = self.behavior_bypass;
-            self.behavior_bypass = true;
-            let _ = self.assign_property_id(property, value, false, false);
-            self.behavior_bypass = previous;
-            if !finished {
                 self.behaviors_running.insert(property, state);
             }
         }
@@ -4083,6 +4585,107 @@ fn format_color(r: f64, g: f64, b: f64, a: f64) -> String {
     } else {
         format!("#{a:02x}{r:02x}{g:02x}{b:02x}")
     }
+}
+
+fn reset_timeline_node_iteration(node: &mut TimelineNode) {
+    node.elapsed = 0.0;
+    node.finished = false;
+    match &mut node.kind {
+        TimelineKind::Property { .. } | TimelineKind::Pause => {}
+        TimelineKind::Script { executed, .. } => {
+            *executed = false;
+        }
+        TimelineKind::Sequential { children, active } => {
+            *active = 0;
+            for child in children.iter_mut() {
+                reset_timeline_subtree(child);
+            }
+        }
+        TimelineKind::Parallel { children } => {
+            for child in children.iter_mut() {
+                reset_timeline_subtree(child);
+            }
+        }
+    }
+}
+
+fn reset_timeline_subtree(node: &mut TimelineNode) {
+    node.elapsed = 0.0;
+    node.completed_loops = 0;
+    node.finished = false;
+    match &mut node.kind {
+        TimelineKind::Property { .. } | TimelineKind::Pause => {}
+        TimelineKind::Script { executed, .. } => {
+            *executed = false;
+        }
+        TimelineKind::Sequential { children, active } => {
+            *active = 0;
+            for child in children.iter_mut() {
+                reset_timeline_subtree(child);
+            }
+        }
+        TimelineKind::Parallel { children } => {
+            for child in children.iter_mut() {
+                reset_timeline_subtree(child);
+            }
+        }
+    }
+}
+
+fn timeline_targets_object(node: &TimelineNode, object: ObjectId) -> bool {
+    if node.object == object {
+        return true;
+    }
+    match &node.kind {
+        TimelineKind::Property { spec, run } => {
+            spec.target == Some(object)
+                || spec.animation == object
+                || run.as_ref().is_some_and(|run| run.target == object)
+        }
+        TimelineKind::Pause => false,
+        TimelineKind::Script { object: script, .. } => *script == object,
+        TimelineKind::Sequential { children, .. } | TimelineKind::Parallel { children } => {
+            children
+                .iter()
+                .any(|child| timeline_targets_object(child, object))
+        }
+    }
+}
+
+fn adjust_rotation_target(from: &QmlValue, to: &QmlValue, direction: i32) -> QmlValue {
+    if direction == 0 {
+        return to.clone();
+    }
+    let (Some(from_value), Some(to_value)) = (from.as_f64(), to.as_f64()) else {
+        return to.clone();
+    };
+    let delta = match direction {
+        1 => {
+            let mut delta = (to_value - from_value) % 360.0;
+            if delta > 180.0 {
+                delta -= 360.0;
+            } else if delta < -180.0 {
+                delta += 360.0;
+            }
+            delta
+        }
+        2 => {
+            let mut delta = (to_value - from_value) % 360.0;
+            if delta <= 0.0 {
+                delta += 360.0;
+            }
+            delta
+        }
+        3 => {
+            let mut delta = (to_value - from_value) % 360.0;
+            if delta >= 0.0 {
+                delta -= 360.0;
+            }
+            delta
+        }
+        _ => to_value - from_value,
+    };
+    QmlValue::Number(from_value + delta)
 }
 
 fn interpolate_values(from: &QmlValue, to: &QmlValue, progress: f64) -> QmlValue {

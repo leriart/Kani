@@ -236,6 +236,8 @@ impl TypeRegistry {
                 .with_property("height", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("z", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("opacity", PropertyKind::Real, QmlValue::Number(1.0))
+                .with_property("scale", PropertyKind::Real, QmlValue::Number(1.0))
+                .with_property("rotation", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("visible", PropertyKind::Bool, QmlValue::Bool(true))
                 .with_property("enabled", PropertyKind::Bool, QmlValue::Bool(true))
                 .with_default_property("data"),
@@ -283,35 +285,77 @@ impl TypeRegistry {
                 .with_method("destroy", &[], "Destroy a created object"),
         );
 
-        let animation = TypeMetadata::new("PropertyAnimation")
-            .with_builtin(BuiltinKind::Animation)
-            .with_property("target", PropertyKind::Var, QmlValue::Undefined)
-            .with_property("property", PropertyKind::String, QmlValue::String(String::new()))
-            .with_property("from", PropertyKind::Var, QmlValue::Undefined)
-            .with_property("to", PropertyKind::Var, QmlValue::Undefined)
-            .with_property("duration", PropertyKind::Int, QmlValue::Number(250.0))
-            .with_property("running", PropertyKind::Bool, QmlValue::Bool(false))
-            .with_property("loops", PropertyKind::Int, QmlValue::Number(1.0))
-            .with_signal("finished", &[])
-            .with_method("start", &[], "Start the animation")
-            .with_method("stop", &[], "Stop the animation")
-            .with_method("restart", &[], "Restart the animation");
-        self.register(animation);
+        let make_property_animation = |name: &str| {
+            TypeMetadata::new(name)
+                .with_builtin(BuiltinKind::Animation)
+                .with_property("target", PropertyKind::Var, QmlValue::Undefined)
+                .with_property("property", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("from", PropertyKind::Var, QmlValue::Undefined)
+                .with_property("to", PropertyKind::Var, QmlValue::Undefined)
+                .with_property("duration", PropertyKind::Int, QmlValue::Number(250.0))
+                .with_property("running", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("paused", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("loops", PropertyKind::Int, QmlValue::Number(1.0))
+                .with_property("alwaysRunToEnd", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_signal("finished", &[])
+                .with_method("start", &[], "Start the animation")
+                .with_method("stop", &[], "Stop the animation")
+                .with_method("restart", &[], "Restart the animation")
+        };
+        self.register(make_property_animation("PropertyAnimation"));
+        self.register(make_property_animation("NumberAnimation"));
+        self.register(
+            make_property_animation("RotationAnimation")
+                .with_property("direction", PropertyKind::Int, QmlValue::Number(0.0)),
+        );
+        self.register(make_property_animation("OpacityAnimator"));
+        self.register(
+            make_property_animation("RotationAnimator")
+                .with_property("direction", PropertyKind::Int, QmlValue::Number(0.0)),
+        );
+        self.register(make_property_animation("ScaleAnimator"));
 
-        let number_animation = TypeMetadata::new("NumberAnimation")
-            .with_builtin(BuiltinKind::Animation)
-            .with_property("target", PropertyKind::Var, QmlValue::Undefined)
-            .with_property("property", PropertyKind::String, QmlValue::String(String::new()))
-            .with_property("from", PropertyKind::Var, QmlValue::Undefined)
-            .with_property("to", PropertyKind::Var, QmlValue::Undefined)
-            .with_property("duration", PropertyKind::Int, QmlValue::Number(250.0))
-            .with_property("running", PropertyKind::Bool, QmlValue::Bool(false))
-            .with_property("loops", PropertyKind::Int, QmlValue::Number(1.0))
-            .with_signal("finished", &[])
-            .with_method("start", &[], "Start the animation")
-            .with_method("stop", &[], "Stop the animation")
-            .with_method("restart", &[], "Restart the animation");
-        self.register(number_animation);
+        self.register(
+            TypeMetadata::new("PauseAnimation")
+                .with_builtin(BuiltinKind::Animation)
+                .with_property("duration", PropertyKind::Int, QmlValue::Number(250.0))
+                .with_property("running", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("paused", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("loops", PropertyKind::Int, QmlValue::Number(1.0))
+                .with_property("alwaysRunToEnd", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_signal("finished", &[])
+                .with_method("start", &[], "Start the animation")
+                .with_method("stop", &[], "Stop the animation")
+                .with_method("restart", &[], "Restart the animation"),
+        );
+
+        self.register(
+            TypeMetadata::new("ScriptAction")
+                .with_builtin(BuiltinKind::Animation)
+                .with_property("script", PropertyKind::Var, QmlValue::Undefined)
+                .with_property("running", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("paused", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("loops", PropertyKind::Int, QmlValue::Number(1.0))
+                .with_property("alwaysRunToEnd", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_signal("finished", &[])
+                .with_method("start", &[], "Start the action")
+                .with_method("stop", &[], "Stop the action")
+                .with_method("restart", &[], "Restart the action"),
+        );
+
+        self.register(
+            TypeMetadata::new("FrameAnimation")
+                .with_builtin(BuiltinKind::Animation)
+                .with_property("running", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("paused", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_readonly_property("frameTime", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_readonly_property("smoothFrameTime", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_readonly_property("elapsedTime", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_signal("triggered", &[])
+                .with_method("start", &[], "Start the frame animation")
+                .with_method("stop", &[], "Stop the frame animation")
+                .with_method("restart", &[], "Restart the frame animation"),
+        );
 
         for name in ["Loader", "LazyLoader"] {
             let mut metadata = TypeMetadata::new(name)
@@ -380,7 +424,9 @@ impl TypeRegistry {
                 .with_property("to", PropertyKind::Var, QmlValue::Undefined)
                 .with_property("duration", PropertyKind::Int, QmlValue::Number(250.0))
                 .with_property("running", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("paused", PropertyKind::Bool, QmlValue::Bool(false))
                 .with_property("loops", PropertyKind::Int, QmlValue::Number(1.0))
+                .with_property("alwaysRunToEnd", PropertyKind::Bool, QmlValue::Bool(false))
                 .with_signal("finished", &[])
                 .with_method("start", &[], "Start the animation")
                 .with_method("stop", &[], "Stop the animation")
@@ -399,7 +445,11 @@ impl TypeRegistry {
                 TypeMetadata::new(name)
                     .with_builtin(BuiltinKind::AnimationGroup)
                     .with_property("running", PropertyKind::Bool, QmlValue::Bool(false))
+                    .with_property("paused", PropertyKind::Bool, QmlValue::Bool(false))
                     .with_property("loops", PropertyKind::Int, QmlValue::Number(1.0))
+                    .with_property("target", PropertyKind::Var, QmlValue::Undefined)
+                    .with_property("property", PropertyKind::String, QmlValue::String(String::new()))
+                    .with_property("alwaysRunToEnd", PropertyKind::Bool, QmlValue::Bool(false))
                     .with_signal("finished", &[])
                     .with_method("start", &[], "Start the animation group")
                     .with_method("stop", &[], "Stop the animation group")

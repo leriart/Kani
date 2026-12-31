@@ -986,7 +986,10 @@ impl Engine {
         for object in transaction.objects.iter().rev() {
             self.objects.remove(object);
             self.timer_elapsed.remove(object);
+            self.script_sources.remove(object);
+            self.frame_elapsed.remove(object);
             self.animations.remove(object);
+            self.animation_groups.remove(object);
         }
         for scope in transaction.scopes.iter().rev() {
             self.scopes.remove(scope);
@@ -1418,7 +1421,10 @@ impl Engine {
             .get(&child_id)
             .map(|obj| obj.builtin)
             .unwrap_or(BuiltinKind::Generic);
-        if child_builtin == BuiltinKind::Animation
+        if matches!(
+            child_builtin,
+            BuiltinKind::Animation | BuiltinKind::AnimationGroup
+        )
             && !matches!(
                 parent_builtin,
                 BuiltinKind::Behavior | BuiltinKind::AnimationGroup
@@ -1681,6 +1687,10 @@ impl Engine {
         decl: &ObjectDecl,
         scope: ScopeId,
     ) -> Result<(), LoadError> {
+        let is_script_action = self
+            .objects
+            .get(&object)
+            .is_some_and(|obj| obj.type_name == "ScriptAction");
         for assignment in &decl.assignments {
             if assignment.name == "id" {
                 let id_name = match &assignment.value {
@@ -1729,6 +1739,12 @@ impl Engine {
             if let Some(signal) = handler_signal_name(&assignment.name) {
                 self.register_assignment_handler(object, assignment, signal)?;
                 continue;
+            }
+            if is_script_action && assignment.name == "script" {
+                if let ValueExpr::Binding(source) = &assignment.value {
+                    self.script_sources.insert(object, source.clone());
+                    continue;
+                }
             }
             if assignment.name.contains('.') {
                 let segments: Vec<&str> =
@@ -1989,6 +2005,10 @@ impl Engine {
             .get(&object)
             .map(|obj| obj.builtin)
             .unwrap_or(BuiltinKind::Generic);
+        let is_script_action = self
+            .objects
+            .get(&object)
+            .is_some_and(|obj| obj.type_name == "ScriptAction");
 
         // Inline components belong to the enclosing component scope.
         for component in &decl.components {
@@ -2086,6 +2106,12 @@ impl Engine {
             if let Some(signal) = handler_signal_name(&assignment.name) {
                 self.register_assignment_handler(object, assignment, signal)?;
                 continue;
+            }
+            if is_script_action && assignment.name == "script" {
+                if let ValueExpr::Binding(source) = &assignment.value {
+                    self.script_sources.insert(object, source.clone());
+                    continue;
+                }
             }
             if matches!(builtin, BuiltinKind::Repeater | BuiltinKind::Instantiator)
                 && assignment.name == "delegate"
