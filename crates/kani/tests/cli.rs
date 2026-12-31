@@ -46,6 +46,10 @@ impl TempEnv {
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .env("KANI_HEADLESS", "1")
             .env("NO_COLOR", "1")
+            // Mesa's Vulkan/GL drivers write shader caches under
+            // XDG_CACHE_HOME even for offscreen probes; tests assert that
+            // Kani itself leaves user directories untouched.
+            .env("MESA_SHADER_CACHE_DISABLE", "true")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DISPLAY")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
