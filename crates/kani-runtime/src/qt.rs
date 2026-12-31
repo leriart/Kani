@@ -197,19 +197,32 @@ fn qt_constants() -> Vec<(String, QmlValue)> {
     add("Key_7", 55.0);
     add("Key_8", 56.0);
     add("Key_9", 57.0);
+    for (index, letter) in ('A'..='Z').enumerate() {
+        let _ = letter;
+        add(&format!("Key_{}", (b'A' + index as u8) as char), 65.0 + index as f64);
+    }
+    add("Key_Asterisk", 42.0);
+    add("Key_Plus", 43.0);
+    add("Key_Minus", 45.0);
     add("Key_Space", 32.0);
     add("Key_Escape", 16777216.0);
+    add("Key_Tab", 16777217.0);
+    add("Key_Backtab", 16777218.0);
+    add("Key_Backspace", 16777219.0);
     add("Key_Return", 16777220.0);
     add("Key_Enter", 16777221.0);
-    add("Key_Home", 16777223.0);
-    add("Key_End", 16777224.0);
+    add("Key_Delete", 16777223.0);
+    add("Key_Home", 16777232.0);
+    add("Key_End", 16777233.0);
     add("Key_Left", 16777234.0);
     add("Key_Up", 16777235.0);
     add("Key_Right", 16777236.0);
     add("Key_Down", 16777237.0);
-    add("Key_Backspace", 16777219.0);
-    add("Key_Delete", 16777223.0);
-    add("Key_Tab", 16777217.0);
+    add("Key_PageUp", 16777238.0);
+    add("Key_PageDown", 16777239.0);
+    for index in 0..12 {
+        add(&format!("Key_F{}", index + 1), 16777264.0 + index as f64);
+    }
     add("AlignLeft", 1.0);
     add("AlignRight", 2.0);
     add("AlignHCenter", 4.0);

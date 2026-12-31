@@ -936,6 +936,7 @@ fn is_grouped_block_type(name: &str) -> bool {
             | "layer"
             | "sourceSize"
             | "Layout"
+            | "Keys"
             | "Accessible"
             | "WlrLayershell"
             | "BackgroundEffect"
@@ -986,11 +987,21 @@ impl Engine {
         for object in transaction.objects.iter().rev() {
             self.objects.remove(object);
             self.timer_elapsed.remove(object);
+            self.timer_on_start_fired.remove(object);
             self.script_sources.remove(object);
             self.frame_elapsed.remove(object);
             self.animations.remove(object);
             self.animation_groups.remove(object);
+            self.text_input_internal.remove(object);
+            self.text_input_focus_was_active.remove(object);
+            self.owner_states.remove(object);
+            self.state_reapply_needed.remove(object);
+            if self.key_event_object == Some(*object) {
+                self.key_event_object = None;
+            }
         }
+        self.active_state_transitions
+            .retain(|transition| !removed.contains(&transition.owner));
         for scope in transaction.scopes.iter().rev() {
             self.scopes.remove(scope);
         }
@@ -1416,6 +1427,11 @@ impl Engine {
             .get(&parent)
             .map(|obj| obj.builtin)
             .unwrap_or(BuiltinKind::Generic);
+        let parent_type = self
+            .objects
+            .get(&parent)
+            .map(|obj| obj.type_name.clone())
+            .unwrap_or_default();
         let child_builtin = self
             .objects
             .get(&child_id)
@@ -1429,6 +1445,8 @@ impl Engine {
                 parent_builtin,
                 BuiltinKind::Behavior | BuiltinKind::AnimationGroup
             )
+            && parent_type != "Transition"
+            && parent_type != "State"
             && child.assignment("property").is_some()
             && child.assignment("target").is_none()
         {
@@ -2178,6 +2196,7 @@ impl Engine {
                             | "font"
                             | "border"
                             | "Layout"
+                            | "Keys"
                             | "Accessible"
                             | "WlrLayershell"
                             | "BackgroundEffect"
@@ -2459,6 +2478,9 @@ impl Engine {
             .and_then(|obj| obj.signals.get(&signal))
             .map(|signal| signal.params.clone())
             .unwrap_or_default();
+        if params.is_empty() && signal.starts_with("Keys.") {
+            params.push("event".to_string());
+        }
         let body = if let Some((arrow_params, arrow_body)) = extract_arrow_handler(&body) {
             if !arrow_params.is_empty() {
                 params = arrow_params;
@@ -2572,23 +2594,25 @@ impl Engine {
             .get(&object)
             .map(|obj| obj.type_name.clone())
             .unwrap_or_default();
-        if self.config.strict {
+        if self.config.strict && type_name != "PropertyChanges" {
             return Err(LoadError::UnknownProperty {
                 type_name,
                 property: name.to_string(),
                 line,
             });
         }
-        self.diagnostics.push(
-            Diagnostic::new(
-                Severity::Warning,
-                format!(
-                    "unknown property '{name}' on '{type_name}' created as dynamic property"
-                ),
-            )
-            .with_object(object)
-            .with_line(line),
-        );
+        if type_name != "PropertyChanges" {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    Severity::Warning,
+                    format!(
+                        "unknown property '{name}' on '{type_name}' created as dynamic property"
+                    ),
+                )
+                .with_object(object)
+                .with_line(line),
+            );
+        }
         let object_data = self.objects.get_mut(&object).expect("object exists");
         Ok(object_data.add_property(
             name.to_string(),

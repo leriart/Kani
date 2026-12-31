@@ -236,19 +236,221 @@ impl TypeRegistry {
                 .with_method("destroy", &[], "Reserved: destroy the object"),
         );
 
+        let mut item_metadata = TypeMetadata::new("Item")
+            .with_property("x", PropertyKind::Real, QmlValue::Number(0.0))
+            .with_property("y", PropertyKind::Real, QmlValue::Number(0.0))
+            .with_property("width", PropertyKind::Real, QmlValue::Number(0.0))
+            .with_property("height", PropertyKind::Real, QmlValue::Number(0.0))
+            .with_property("implicitWidth", PropertyKind::Real, QmlValue::Number(0.0))
+            .with_property("implicitHeight", PropertyKind::Real, QmlValue::Number(0.0))
+            .with_property("z", PropertyKind::Real, QmlValue::Number(0.0))
+            .with_property("opacity", PropertyKind::Real, QmlValue::Number(1.0))
+            .with_property("scale", PropertyKind::Real, QmlValue::Number(1.0))
+            .with_property("rotation", PropertyKind::Real, QmlValue::Number(0.0))
+            .with_property("visible", PropertyKind::Bool, QmlValue::Bool(true))
+            .with_property("enabled", PropertyKind::Bool, QmlValue::Bool(true))
+            .with_property("clip", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("focus", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("activeFocus", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("activeFocusOnTab", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("focusScope", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("activeFocusItem", PropertyKind::Var, QmlValue::Null)
+            .with_property("objectName", PropertyKind::String, QmlValue::String(String::new()))
+            .with_property("states", PropertyKind::List, QmlValue::Array(Vec::new()))
+            .with_property("state", PropertyKind::String, QmlValue::String(String::new()))
+            .with_property("transitions", PropertyKind::List, QmlValue::Array(Vec::new()))
+            .with_signal("stateChanged", &[])
+            .with_signal("activeFocusChanged", &[])
+            .with_signal("activeFocusItemChanged", &[])
+            .with_method("forceActiveFocus", &[], "Force active focus on the item")
+            .with_method("nextItemInFocusChain", &[], "Next item in the focus chain")
+            .with_method("contains", &["x", "y"], "Test whether a point is inside the item")
+            .with_method("mapToItem", &["item", "x", "y"], "Map a point to another item")
+            .with_method("mapFromItem", &["item", "x", "y"], "Map a point from another item")
+            .with_method("childAt", &["x", "y"], "Topmost child at a point")
+            .with_method("grabToImage", &[], "Grab the item headlessly")
+            .with_default_property("data");
+        item_metadata.builtin = BuiltinKind::Generic;
+        self.register(item_metadata.clone());
         self.register(
-            TypeMetadata::new("Item")
+            TypeMetadata {
+                name: "FocusScope".to_string(),
+                ..item_metadata.clone()
+            },
+        );
+        self.register(
+            TypeMetadata {
+                name: "Window".to_string(),
+                ..item_metadata.clone()
+            },
+        );
+
+        self.register(
+            TypeMetadata::new("TextInput")
                 .with_property("x", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("y", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("width", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("height", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("implicitWidth", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("implicitHeight", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("z", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("opacity", PropertyKind::Real, QmlValue::Number(1.0))
                 .with_property("scale", PropertyKind::Real, QmlValue::Number(1.0))
                 .with_property("rotation", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("visible", PropertyKind::Bool, QmlValue::Bool(true))
                 .with_property("enabled", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_property("clip", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("focus", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("activeFocus", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("activeFocusOnTab", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("focusScope", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("activeFocusItem", PropertyKind::Var, QmlValue::Null)
+                .with_property("states", PropertyKind::List, QmlValue::Array(Vec::new()))
+                .with_property("state", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("transitions", PropertyKind::List, QmlValue::Array(Vec::new()))
+                .with_property("text", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("displayText", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("cursorPosition", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("selectionStart", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("selectionEnd", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("selectedText", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("echoMode", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("readOnly", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("maxLength", PropertyKind::Int, QmlValue::Number(32767.0))
+                .with_property("validator", PropertyKind::Var, QmlValue::Undefined)
+                .with_property("inputMask", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("acceptableInput", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_property("passwordCharacter", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("cursorVisible", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("inputMethodHints", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("color", PropertyKind::Color, QmlValue::String("black".into()))
+                .with_property("selectionColor", PropertyKind::Color, QmlValue::String("#308cc6".into()))
+                .with_property("selectedTextColor", PropertyKind::Color, QmlValue::String("white".into()))
+                .with_property("horizontalAlignment", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("verticalAlignment", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("activeFocusOnPress", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("selectByMouse", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("font", PropertyKind::Var, QmlValue::Undefined)
+                .with_property("objectName", PropertyKind::String, QmlValue::String(String::new()))
+                .with_signal("textEdited", &["text"])
+                .with_signal("editingFinished", &[])
+                .with_signal("accepted", &[])
+                .with_signal("textChanged", &[])
+                .with_signal("cursorPositionChanged", &[])
+                .with_signal("selectedTextChanged", &[])
+                .with_signal("echoModeChanged", &[])
+                .with_signal("acceptableInputChanged", &[])
+                .with_signal("activeFocusChanged", &[])
+                .with_signal("stateChanged", &[])
+                .with_method("select", &["start", "end"], "Select a range of text")
+                .with_method("selectAll", &[], "Select all text")
+                .with_method("deselect", &[], "Clear the selection")
+                .with_method("copy", &[], "Copy selected text")
+                .with_method("cut", &[], "Cut selected text")
+                .with_method("paste", &[], "Paste clipboard text")
+                .with_method("insert", &["position", "text"], "Insert text at position")
+                .with_method("remove", &["start", "end"], "Remove text in range")
+                .with_method("positionToRectangle", &["position"], "Cursor rectangle for position")
+                .with_method("forceActiveFocus", &[], "Force active focus on the item")
+                .with_method("nextItemInFocusChain", &[], "Next item in the focus chain")
+                .with_method("contains", &["x", "y"], "Test whether a point is inside the item")
+                .with_method("mapToItem", &["item", "x", "y"], "Map a point to another item")
+                .with_method("mapFromItem", &["item", "x", "y"], "Map a point from another item")
+                .with_method("childAt", &["x", "y"], "Topmost child at a point")
+                .with_method("grabToImage", &[], "Grab the item headlessly")
                 .with_default_property("data"),
+        );
+
+        self.register(
+            TypeMetadata::new("State")
+                .with_property("name", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("when", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("extend", PropertyKind::String, QmlValue::String(String::new()))
+                .with_signal("whenChanged", &[])
+                .with_signal("nameChanged", &[]),
+        );
+        self.register(
+            TypeMetadata::new("PropertyChanges")
+                .with_property("target", PropertyKind::Var, QmlValue::Undefined)
+                .with_property("name", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("value", PropertyKind::Var, QmlValue::Undefined)
+                .with_property("restoreEntry", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_property("restoreEntryValues", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_property("explicit", PropertyKind::Bool, QmlValue::Bool(false)),
+        );
+        self.register(
+            TypeMetadata::new("Transition")
+                .with_property("from", PropertyKind::String, QmlValue::String("*".into()))
+                .with_property("to", PropertyKind::String, QmlValue::String("*".into()))
+                .with_property("running", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("enabled", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_property("animations", PropertyKind::List, QmlValue::Array(Vec::new()))
+                .with_signal("runningChanged", &[])
+                .with_signal("finished", &[]),
+        );
+        self.register(
+            TypeMetadata::new("Keys")
+                .with_property("enabled", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_property("forwardTo", PropertyKind::Var, QmlValue::Undefined)
+                .with_property("priority", PropertyKind::Int, QmlValue::Number(1.0))
+                .with_signal("pressed", &["event"])
+                .with_signal("released", &["event"])
+                .with_signal("returnPressed", &["event"])
+                .with_signal("enterPressed", &["event"])
+                .with_signal("spacePressed", &["event"])
+                .with_signal("escapePressed", &["event"])
+                .with_signal("tabPressed", &["event"])
+                .with_signal("backtabPressed", &["event"])
+                .with_signal("leftPressed", &["event"])
+                .with_signal("rightPressed", &["event"])
+                .with_signal("upPressed", &["event"])
+                .with_signal("downPressed", &["event"])
+                .with_signal("digitPressed", &["event"])
+                .with_signal("asteriskPressed", &["event"]),
+        );
+        let mut layout_meta = TypeMetadata::new("Layout");
+        for (name, kind, default) in [
+            ("fillWidth", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("fillHeight", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("preferredWidth", PropertyKind::Real, QmlValue::Number(-1.0)),
+            ("preferredHeight", PropertyKind::Real, QmlValue::Number(-1.0)),
+            ("minimumWidth", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("minimumHeight", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("maximumWidth", PropertyKind::Real, QmlValue::Number(f64::INFINITY)),
+            ("maximumHeight", PropertyKind::Real, QmlValue::Number(f64::INFINITY)),
+            ("alignment", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("topMargin", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("bottomMargin", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("leftMargin", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("rightMargin", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("margins", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("preferredSize", PropertyKind::Var, QmlValue::Undefined),
+            ("minimumSize", PropertyKind::Var, QmlValue::Undefined),
+            ("maximumSize", PropertyKind::Var, QmlValue::Undefined),
+            ("row", PropertyKind::Int, QmlValue::Number(-1.0)),
+            ("column", PropertyKind::Int, QmlValue::Number(-1.0)),
+        ] {
+            layout_meta = layout_meta.with_property(name, kind, default);
+        }
+        self.register(layout_meta);
+        self.register(
+            TypeMetadata::new("KeyEvent")
+                .with_property("key", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("text", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("modifiers", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("accepted", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("isAutoRepeat", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("nativeScanCode", PropertyKind::Int, QmlValue::Number(0.0)),
+        );
+        self.register(
+            TypeMetadata::new("ItemGrabResult")
+                .with_readonly_property("url", PropertyKind::String, QmlValue::String(String::new()))
+                .with_readonly_property("image", PropertyKind::Var, QmlValue::Undefined)
+                .with_readonly_property("ready", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_readonly_property("width", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_readonly_property("height", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_signal("ready", &[])
+                .with_method("saveToFile", &["filename"], "Save the grabbed image"),
         );
 
         self.register(
@@ -298,6 +500,7 @@ impl TypeRegistry {
                 .with_builtin(BuiltinKind::Animation)
                 .with_property("target", PropertyKind::Var, QmlValue::Undefined)
                 .with_property("property", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("properties", PropertyKind::String, QmlValue::String(String::new()))
                 .with_property("from", PropertyKind::Var, QmlValue::Undefined)
                 .with_property("to", PropertyKind::Var, QmlValue::Undefined)
                 .with_property("duration", PropertyKind::Int, QmlValue::Number(250.0))
@@ -561,6 +764,7 @@ impl TypeRegistry {
                 .with_builtin(BuiltinKind::Animation)
                 .with_property("target", PropertyKind::Var, QmlValue::Undefined)
                 .with_property("property", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("properties", PropertyKind::String, QmlValue::String(String::new()))
                 .with_property("from", PropertyKind::Var, QmlValue::Undefined)
                 .with_property("to", PropertyKind::Var, QmlValue::Undefined)
                 .with_property("duration", PropertyKind::Int, QmlValue::Number(250.0))

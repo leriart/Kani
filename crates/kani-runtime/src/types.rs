@@ -106,6 +106,11 @@ fn item_common(meta: &mut TypeMetadata) {
             PropertyKind::Bool,
             QmlValue::Bool(false),
         ),
+        ("focusScope", PropertyKind::Bool, QmlValue::Bool(false)),
+        ("activeFocusItem", PropertyKind::Var, QmlValue::Null),
+        ("states", PropertyKind::List, QmlValue::Array(Vec::new())),
+        ("state", PropertyKind::String, QmlValue::String(String::new())),
+        ("transitions", PropertyKind::List, QmlValue::Array(Vec::new())),
         (
             "transformOrigin",
             PropertyKind::Int,
@@ -137,6 +142,23 @@ fn item_common(meta: &mut TypeMetadata) {
             add_prop(meta, name, kind, default, false);
         }
     }
+    for (method, params) in [
+        ("forceActiveFocus", vec![]),
+        ("nextItemInFocusChain", vec![]),
+        ("contains", vec!["x", "y"]),
+        ("mapToItem", vec!["item", "x", "y"]),
+        ("mapFromItem", vec!["item", "x", "y"]),
+        ("childAt", vec!["x", "y"]),
+        ("grabToImage", vec![]),
+    ] {
+        if !meta.methods.iter().any(|m| m.name == method) {
+            meta.methods.push(qml_runtime::MethodMeta {
+                name: method.into(),
+                params: params.into_iter().map(str::to_string).collect(),
+                description: String::new(),
+            });
+        }
+    }
 }
 
 fn item_visual_type(engine: &mut Engine, name: &str) {
@@ -163,6 +185,9 @@ pub fn register_qtquick_types(engine: &mut Engine) {
         }
     });
     item_visual_type(engine, "Item");
+    for name in ["Window", "PanelWindow", "FloatingWindow", "PopupWindow"] {
+        item_visual_type(engine, name);
+    }
     for name in [
         "Rectangle",
         "Text",
@@ -868,14 +893,139 @@ pub fn register_qtquick_types(engine: &mut Engine) {
         }
     });
     mutate_type(engine, "TextInput", |meta| {
-        add_prop(
-            meta,
-            "acceptableInput",
-            PropertyKind::Bool,
-            QmlValue::Bool(true),
-            true,
-        );
+        for (name, kind, default, readonly) in [
+            ("displayText", PropertyKind::String, QmlValue::String(String::new()), true),
+            ("cursorPosition", PropertyKind::Int, QmlValue::Number(0.0), false),
+            ("selectionStart", PropertyKind::Int, QmlValue::Number(0.0), false),
+            ("selectionEnd", PropertyKind::Int, QmlValue::Number(0.0), false),
+            ("selectedText", PropertyKind::String, QmlValue::String(String::new()), true),
+            ("readOnly", PropertyKind::Bool, QmlValue::Bool(false), false),
+            ("maxLength", PropertyKind::Int, QmlValue::Number(32767.0), false),
+            ("inputMask", PropertyKind::String, QmlValue::String(String::new()), false),
+            ("acceptableInput", PropertyKind::Bool, QmlValue::Bool(true), true),
+        ] {
+            add_prop(meta, name, kind, default, readonly);
+        }
+        for (method, params) in [
+            ("select", vec!["start", "end"]),
+            ("selectAll", vec![]),
+            ("deselect", vec![]),
+            ("copy", vec![]),
+            ("cut", vec![]),
+            ("paste", vec![]),
+            ("insert", vec!["position", "text"]),
+            ("remove", vec!["start", "end"]),
+            ("positionToRectangle", vec!["position"]),
+        ] {
+            if !meta.methods.iter().any(|m| m.name == method) {
+                meta.methods.push(qml_runtime::MethodMeta {
+                    name: method.into(),
+                    params: params.into_iter().map(str::to_string).collect(),
+                    description: String::new(),
+                });
+            }
+        }
+        for signal in ["textEdited", "editingFinished", "accepted", "textChanged"] {
+            if !meta.signals.iter().any(|s| s.name == signal) {
+                meta.signals.push(qml_runtime::SignalMeta {
+                    name: signal.into(),
+                    params: if signal == "textEdited" { vec!["text".into()] } else { vec![] },
+                });
+            }
+        }
     });
+    // QtQuick states, transitions and attached Keys types.
+    for (name, props) in [
+        (
+            "State",
+            vec![
+                ("name", PropertyKind::String, QmlValue::String(String::new())),
+                ("when", PropertyKind::Bool, QmlValue::Bool(false)),
+                ("extend", PropertyKind::String, QmlValue::String(String::new())),
+            ],
+        ),
+        (
+            "PropertyChanges",
+            vec![
+                ("target", PropertyKind::Var, QmlValue::Undefined),
+                ("name", PropertyKind::String, QmlValue::String(String::new())),
+                ("value", PropertyKind::Var, QmlValue::Undefined),
+                ("restoreEntry", PropertyKind::Bool, QmlValue::Bool(true)),
+                ("restoreEntryValues", PropertyKind::Bool, QmlValue::Bool(true)),
+                ("explicit", PropertyKind::Bool, QmlValue::Bool(false)),
+            ],
+        ),
+        (
+            "Transition",
+            vec![
+                ("from", PropertyKind::String, QmlValue::String("*".into())),
+                ("to", PropertyKind::String, QmlValue::String("*".into())),
+                ("running", PropertyKind::Bool, QmlValue::Bool(false)),
+                ("enabled", PropertyKind::Bool, QmlValue::Bool(true)),
+                ("animations", PropertyKind::List, QmlValue::Array(Vec::new())),
+            ],
+        ),
+        (
+            "Keys",
+            vec![
+                ("enabled", PropertyKind::Bool, QmlValue::Bool(true)),
+                ("forwardTo", PropertyKind::Var, QmlValue::Undefined),
+                ("priority", PropertyKind::Int, QmlValue::Number(1.0)),
+                ("BeforeItem", PropertyKind::Int, QmlValue::Number(1.0)),
+                ("AfterItem", PropertyKind::Int, QmlValue::Number(2.0)),
+            ],
+        ),
+        (
+            "ItemGrabResult",
+            vec![
+                ("url", PropertyKind::String, QmlValue::String(String::new())),
+                ("image", PropertyKind::Var, QmlValue::Undefined),
+                ("ready", PropertyKind::Bool, QmlValue::Bool(true)),
+                ("width", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("height", PropertyKind::Real, QmlValue::Number(0.0)),
+            ],
+        ),
+        (
+            "KeyEvent",
+            vec![
+                ("key", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("text", PropertyKind::String, QmlValue::String(String::new())),
+                ("modifiers", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("accepted", PropertyKind::Bool, QmlValue::Bool(false)),
+                ("isAutoRepeat", PropertyKind::Bool, QmlValue::Bool(false)),
+            ],
+        ),
+    ] {
+        mutate_type(engine, name, |meta| {
+            for (prop, kind, default) in props {
+                if meta.property(prop).is_none() {
+                    add_prop(meta, prop, kind, default.clone(), false);
+                }
+            }
+        });
+    }
+    mutate_type(engine, "ItemGrabResult", |meta| {
+        if !meta.signals.iter().any(|s| s.name == "ready") {
+            meta.signals.push(qml_runtime::SignalMeta { name: "ready".into(), params: vec![] });
+        }
+        if !meta.methods.iter().any(|m| m.name == "saveToFile") {
+            meta.methods.push(qml_runtime::MethodMeta {
+                name: "saveToFile".into(),
+                params: vec!["filename".into()],
+                description: String::new(),
+            });
+        }
+    });
+    mutate_type(engine, "Transition", |meta| {
+        for signal in ["finished", "runningChanged"] {
+            if !meta.signals.iter().any(|s| s.name == signal) {
+                meta.signals.push(qml_runtime::SignalMeta { name: signal.into(), params: vec![] });
+            }
+        }
+    });
+    for name in ["PropertyAnimation", "NumberAnimation", "ColorAnimation", "RotationAnimation", "OpacityAnimator", "RotationAnimator", "ScaleAnimator"] {
+        with_props(engine, name, &[("properties", PropertyKind::String, QmlValue::String(String::new()))]);
+    }
     with_props(
         engine,
         "Matrix4x4",
@@ -1389,6 +1539,11 @@ pub fn register_qtquick_types(engine: &mut Engine) {
             ("FullScreen", 3.0),
         ],
     );
+    install_enum(
+        engine,
+        "Keys",
+        &[("BeforeItem", 1.0), ("AfterItem", 2.0)],
+    );
 }
 
 
@@ -1429,31 +1584,45 @@ pub fn register_qtquick_native_hooks(engine: &mut Engine) {
     ];
     for type_name in types {
         engine.register_native_factory(type_name, |engine, object| {
-            engine.register_native_method(object, "mapToItem", |_engine, _object, _args| {
+            engine.register_native_method(object, "mapToItem", |engine, object, args| {
+                let target = args.first().and_then(QmlValue::as_object);
+                let x = args.get(1).and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let y = args.get(2).and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let (mx, my) = engine.map_point_to_item(object, target, x, y);
                 let mut map = BTreeMap::new();
-                map.insert("x".into(), QmlValue::Number(0.0));
-                map.insert("y".into(), QmlValue::Number(0.0));
+                map.insert("x".into(), QmlValue::Number(mx));
+                map.insert("y".into(), QmlValue::Number(my));
                 Ok(QmlValue::Map(map))
             });
-            engine.register_native_method(object, "mapFromItem", |_engine, _object, _args| {
+            engine.register_native_method(object, "mapFromItem", |engine, object, args| {
+                let source = args.first().and_then(QmlValue::as_object);
+                let x = args.get(1).and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let y = args.get(2).and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let (mx, my) = engine.map_point_from_item(object, source, x, y);
                 let mut map = BTreeMap::new();
-                map.insert("x".into(), QmlValue::Number(0.0));
-                map.insert("y".into(), QmlValue::Number(0.0));
+                map.insert("x".into(), QmlValue::Number(mx));
+                map.insert("y".into(), QmlValue::Number(my));
                 Ok(QmlValue::Map(map))
             });
-            engine.register_native_method(object, "forceActiveFocus", |engine, object, _args| {
-                let _ = engine.set_property(object, "focus", QmlValue::Bool(true));
-                let _ = engine.set_property(object, "activeFocus", QmlValue::Bool(true));
+            engine.register_native_method(object, "forceActiveFocus", |engine, object, args| {
+                engine.force_active_focus(object, args.first().cloned());
                 Ok(QmlValue::Undefined)
             });
-            engine.register_native_method(object, "contains", |_engine, _object, _args| {
-                Ok(QmlValue::Bool(false))
+            engine.register_native_method(object, "contains", |engine, object, args| {
+                let x = args.first().and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let y = args.get(1).and_then(QmlValue::as_f64).unwrap_or(0.0);
+                Ok(QmlValue::Bool(engine.item_contains_point(object, x, y)))
             });
-            engine.register_native_method(object, "childAt", |_engine, _object, _args| {
-                Ok(QmlValue::Null)
+            engine.register_native_method(object, "childAt", |engine, object, args| {
+                let x = args.first().and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let y = args.get(1).and_then(QmlValue::as_f64).unwrap_or(0.0);
+                Ok(engine
+                    .item_child_at(object, x, y)
+                    .map(QmlValue::Object)
+                    .unwrap_or(QmlValue::Null))
             });
-            engine.register_native_method(object, "grabToImage", |_engine, _object, _args| {
-                Ok(QmlValue::Undefined)
+            engine.register_native_method(object, "grabToImage", |engine, object, _args| {
+                Ok(QmlValue::Object(engine.grab_item_to_image(object)))
             });
             engine.register_native_method(object, "requestPaint", |_engine, _object, _args| {
                 Ok(QmlValue::Undefined)
@@ -2136,6 +2305,23 @@ pub(crate) fn register_qtquick_metric_hooks(engine: &mut Engine, shared: SharedS
         let font = FontSpec::from_args(args, 2);
         Ok(font_metric_value(&kind, &font))
     });
+    engine.install_native_function("__kani_input_mask_complete", |_engine, args| {
+        let text = metric_string(args.first());
+        let mask = metric_string(args.get(1));
+        Ok(QmlValue::Bool(kani_input_mask_complete(&text, &mask)))
+    });
+    {
+        let shared_get = shared.clone();
+        engine.install_native_function("__kani_clipboard_get", move |_engine, _args| {
+            Ok(QmlValue::String(shared_get.borrow().clipboard.clone()))
+        });
+        let shared_set = shared.clone();
+        engine.install_native_function("__kani_clipboard_set", move |_engine, args| {
+            let text = metric_string(args.first());
+            shared_set.borrow_mut().clipboard = text.clone();
+            Ok(QmlValue::Undefined)
+        });
+    }
 
     engine.register_native_factory("TextMetrics", |engine, object| {
         let fields = font_fields_expr();
@@ -2250,7 +2436,7 @@ pub(crate) fn register_qtquick_metric_hooks(engine: &mut Engine, shared: SharedS
         let _ = engine.add_binding(
             object,
             "acceptableInput",
-            "validator ? (validator.validate ? (validator.bottom === validator.bottom && validator.top === validator.top && validator.validate(text) === 0) : true) : true",
+            "text.length <= maxLength && (inputMask.length === 0 || __kani_input_mask_complete(text, inputMask)) && (validator ? (validator.validate ? (validator.bottom === validator.bottom && validator.top === validator.top && validator.validate(text) === 0) : true) : true)",
         );
     });
 
@@ -2267,4 +2453,69 @@ pub(crate) fn register_qtquick_metric_hooks(engine: &mut Engine, shared: SharedS
             },
         );
     });
+}
+
+
+fn kani_input_mask_is_placeholder(ch: char) -> bool {
+    matches!(
+        ch,
+        '9' | '0' | 'A' | 'a' | 'N' | 'n' | 'X' | 'x' | 'D' | 'd' | '#' | 'H' | 'h' | 'B' | 'b'
+    )
+}
+
+fn kani_input_mask_char_matches(mask: char, ch: char) -> bool {
+    match mask {
+        '9' | '0' | 'D' | 'd' => ch.is_ascii_digit(),
+        'A' | 'a' => ch.is_ascii_alphabetic(),
+        'N' | 'n' => ch.is_ascii_alphanumeric(),
+        'X' | 'x' => !ch.is_control(),
+        '#' => ch.is_ascii_digit() || ch == '-' || ch == '+',
+        'H' | 'h' => ch.is_ascii_hexdigit(),
+        'B' | 'b' => ch == '0' || ch == '1',
+        _ => ch == mask,
+    }
+}
+
+fn kani_input_mask_complete(text: &str, mask: &str) -> bool {
+    if mask.is_empty() {
+        return true;
+    }
+    let mask_chars: Vec<char> = mask.chars().take_while(|ch| *ch != ';').collect();
+    let text_chars: Vec<char> = text.chars().collect();
+    if text_chars.len() != mask_chars.len() {
+        return false;
+    }
+    for (ch, mask_ch) in text_chars.iter().zip(mask_chars.iter()) {
+        if kani_input_mask_is_placeholder(*mask_ch) {
+            if !kani_input_mask_char_matches(*mask_ch, *ch) {
+                return false;
+            }
+        } else if mask_ch != ch {
+            return false;
+        }
+    }
+    true
+}
+
+
+impl crate::Runtime {
+    /// Advance the headless engine clock and fire due timers/animations.
+    pub fn tick(&mut self, dt_ms: f64) {
+        self.engine_mut().tick(dt_ms);
+    }
+
+    /// Dispatch a headless key press through the focused item.
+    pub fn dispatch_key(&mut self, key: u32, text: &str, modifiers: u32) -> bool {
+        self.engine_mut().dispatch_key(key, text, modifiers)
+    }
+
+    /// Alias for [`Runtime::dispatch_key`].
+    pub fn send_key_event(&mut self, key: u32, text: &str, modifiers: u32) -> bool {
+        self.engine_mut().send_key_event(key, text, modifiers)
+    }
+
+    /// Dispatch a headless key release event.
+    pub fn dispatch_key_release(&mut self, key: u32, text: &str, modifiers: u32) -> bool {
+        self.engine_mut().dispatch_key_release(key, text, modifiers)
+    }
 }

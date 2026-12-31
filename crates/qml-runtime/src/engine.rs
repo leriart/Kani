@@ -404,6 +404,17 @@ pub struct Engine {
     pub(crate) behaviors_running: FastMap<PropertyId, BehaviorRunState>,
     pub(crate) behavior_bypass: bool,
     pub(crate) suppress_behaviors: bool,
+    pub(crate) owner_states: FastMap<ObjectId, crate::states::OwnerState>,
+    pub(crate) active_state_transitions: Vec<crate::states::ActiveStateTransition>,
+    pub(crate) state_sync_needed: bool,
+    pub(crate) state_reapply_needed: HashSet<ObjectId>,
+    pub(crate) active_focus: Option<ObjectId>,
+    pub(crate) clipboard_text: String,
+    pub(crate) text_input_internal: HashSet<ObjectId>,
+    pub(crate) text_input_focus_was_active: HashSet<ObjectId>,
+    pub(crate) focus_updating: bool,
+    pub(crate) key_event_object: Option<ObjectId>,
+    pub(crate) timer_on_start_fired: HashSet<ObjectId>,
     pub(crate) group_objects: FastMap<(ObjectId, String), ObjectId>,
     pub(crate) group_owners: FastMap<ObjectId, ObjectId>,
     pub(crate) animation_groups: FastMap<ObjectId, TimelineNode>,
@@ -518,6 +529,17 @@ impl Engine {
             behaviors_running: FastMap::default(),
             behavior_bypass: false,
             suppress_behaviors: false,
+            owner_states: FastMap::default(),
+            active_state_transitions: Vec::new(),
+            state_sync_needed: false,
+            state_reapply_needed: HashSet::new(),
+            active_focus: None,
+            clipboard_text: String::new(),
+            text_input_internal: HashSet::new(),
+            text_input_focus_was_active: HashSet::new(),
+            focus_updating: false,
+            key_event_object: None,
+            timer_on_start_fired: HashSet::new(),
             group_objects: FastMap::default(),
             group_owners: FastMap::default(),
             animation_groups: FastMap::default(),
@@ -1341,6 +1363,20 @@ impl Engine {
                 },
             );
         }
+        if prefix == "Keys" {
+            for (name, value) in [("BeforeItem", 1.0), ("AfterItem", 2.0)] {
+                if !group.has_property(name) {
+                    group.add_property(
+                        name,
+                        PropertyKind::Int,
+                        QmlValue::Number(value),
+                        true,
+                        false,
+                        None,
+                    );
+                }
+            }
+        }
         self.insert_object(group);
         self.group_objects
             .insert((owner, prefix.to_string()), id);
@@ -1549,6 +1585,19 @@ impl Engine {
                 ("FullString", 0.0),
                 ("FirstCharacter", 1.0),
                 ("SectionOnly", 2.0),
+            ],
+            "Keys" => &[("BeforeItem", 1.0), ("AfterItem", 2.0)],
+            "TextInput" => &[
+                ("Normal", 0.0),
+                ("Password", 1.0),
+                ("NoEcho", 2.0),
+                ("PasswordEchoOnEdit", 3.0),
+            ],
+            "Text" => &[
+                ("ElideNone", 0.0),
+                ("ElideRight", 1.0),
+                ("ElideLeft", 2.0),
+                ("ElideMiddle", 3.0),
             ],
             _ => return None,
         };
@@ -1974,8 +2023,13 @@ impl Engine {
                 }
             }
         }
-        let (object_id, prop_name, builtin) = match self.property_info(pid) {
-            Some((obj, property)) => (obj.id, property.name.clone(), obj.builtin),
+        let (object_id, prop_name, builtin, type_name) = match self.property_info(pid) {
+            Some((obj, property)) => (
+                obj.id,
+                property.name.clone(),
+                obj.builtin,
+                obj.type_name.clone(),
+            ),
             None => return,
         };
         self.frame_dirty = true;
@@ -2017,16 +2071,56 @@ impl Engine {
                 }
             }
         }
+        // Focus, state and text input side effects.
+        if !self.focus_updating && prop_name == "focus" {
+            if new_value.is_truthy() {
+                self.request_active_focus(object_id);
+            } else {
+                self.release_focus(object_id);
+            }
+        }
+        if !self.focus_updating && prop_name == "activeFocus" && new_value.is_truthy() {
+            self.request_active_focus(object_id);
+        }
+        if prop_name == "state" && type_name != "State" {
+            if self.state_sync_needed {
+                // Initial load/state bindings are still settling; the flush
+                // state-sync pass will apply the final state once values and
+                // transition declarations are ready.
+            } else {
+                let new_state = new_value.to_js_string();
+                self.on_state_property_changed(object_id, &new_state);
+            }
+        }
+        if type_name == "State" && matches!(prop_name.as_str(), "when" | "name") {
+            self.state_sync_needed = true;
+        }
+        if type_name == "PropertyChanges" && prop_name != "objectName" {
+            if let Some(state) = self.objects.get(&object_id).and_then(|obj| obj.parent) {
+                if let Some(owner) = self.objects.get(&state).and_then(|obj| obj.parent) {
+                    self.state_reapply_needed.insert(owner);
+                    self.state_sync_needed = true;
+                }
+            }
+        }
+        if type_name == "TextInput" && !self.text_input_internal.contains(&object_id) {
+            self.on_text_input_property_changed(object_id, &prop_name);
+        }
+        if matches!(prop_name.as_str(), "activeFocus" | "focus") && type_name == "TextInput" {
+            self.refresh_text_input_display(object_id);
+        }
         match builtin {
             BuiltinKind::Timer => match prop_name.as_str() {
                 "running" => {
                     if new_value.is_truthy() {
                         self.timer_elapsed.insert(object_id, 0.0);
+                        self.timer_on_start_fired.remove(&object_id);
                         let triggered_on_start = self
                             .get_property(object_id, "triggeredOnStart")
                             .map(|value| value.is_truthy())
                             .unwrap_or(false);
                         if triggered_on_start && !old_value.is_truthy() {
+                            self.timer_on_start_fired.insert(object_id);
                             self.pending_signals.push_back(PendingSignal {
                                 object: object_id,
                                 signal: "triggered".to_string(),
@@ -2035,6 +2129,7 @@ impl Engine {
                         }
                     } else {
                         self.timer_elapsed.remove(&object_id);
+                        self.timer_on_start_fired.remove(&object_id);
                     }
                 }
                 "interval" => {
@@ -2058,7 +2153,12 @@ impl Engine {
                         .timer_elapsed
                         .get(&object_id)
                         .is_some_and(|elapsed| *elapsed == 0.0);
-                    if new_value.is_truthy() && !old_value.is_truthy() && running && just_started {
+                    if new_value.is_truthy()
+                        && !old_value.is_truthy()
+                        && running
+                        && just_started
+                        && self.timer_on_start_fired.insert(object_id)
+                    {
                         self.pending_signals.push_back(PendingSignal {
                             object: object_id,
                             signal: "triggered".to_string(),
@@ -2255,9 +2355,17 @@ impl Engine {
             self.connection_objects.push(id);
             self.connection_index_dirty = true;
         }
+        let is_state_related = matches!(
+            object.type_name.as_str(),
+            "State" | "PropertyChanges" | "Transition" | "AnchorChanges"
+        );
+        let has_state_property = object.property_index("state").is_some();
         self.objects.insert(id, object);
         self.geometry_dirty = true;
         self.frame_dirty = true;
+        if is_state_related || has_state_property {
+            self.state_sync_needed = true;
+        }
         if let Some(txn) = self.load_txn.as_mut() {
             txn.objects.push(id);
         }
@@ -2336,6 +2444,25 @@ impl Engine {
             if self.objects.contains_key(&group) {
                 self.destroy_object(group);
             }
+        }
+        if self.active_focus == Some(object)
+            || self
+                .active_focus
+                .map(|focused| self.focus_ancestors(focused).contains(&object))
+                .unwrap_or(false)
+        {
+            self.set_active_focus_internal(None);
+        }
+        self.owner_states.remove(&object);
+        self.state_reapply_needed.remove(&object);
+        self.active_state_transitions.retain(|transition| {
+            transition.owner != object && transition.transition != Some(object)
+        });
+        self.text_input_internal.remove(&object);
+        self.text_input_focus_was_active.remove(&object);
+        self.timer_on_start_fired.remove(&object);
+        if self.key_event_object == Some(object) {
+            self.key_event_object = None;
         }
         if let Some(obj) = self.objects.get_mut(&object) {
             obj.destroyed = true;
@@ -2441,6 +2568,12 @@ impl Engine {
             }
         }
         self.timer_elapsed.remove(&object);
+        self.timer_on_start_fired.remove(&object);
+        self.text_input_internal.remove(&object);
+        self.owner_states.remove(&object);
+        if self.key_event_object == Some(object) {
+            self.key_event_object = None;
+        }
         self.script_sources.remove(&object);
         self.frame_elapsed.remove(&object);
         self.animations.remove(&object);
@@ -2733,6 +2866,21 @@ impl Engine {
                         }
                         continue;
                     }
+                }
+                if self.state_sync_needed {
+                    self.state_sync_needed = false;
+                    steps += 1;
+                    if steps > max_steps {
+                        self.diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            "flush step limit exceeded (possible state loop)",
+                        ));
+                        self.pending_signals.clear();
+                        self.pending_completions.clear();
+                        break;
+                    }
+                    self.sync_states();
+                    continue;
                 }
                 if self.geometry_dirty {
                     self.geometry_dirty = false;
@@ -3293,9 +3441,20 @@ impl Engine {
         function: &str,
         args: Vec<QmlValue>,
     ) -> Result<QmlValue, RuntimeError> {
-        let info = self
-            .function_info(object, function)
-            .ok_or_else(|| RuntimeError::message(format!("unknown function '{function}'")))?;
+        let Some(info) = self.function_info(object, function) else {
+            if self.has_method(object, function) {
+                return match self.call_method(object, function, &args) {
+                    Some(Ok(value)) => Ok(value),
+                    Some(Err(error)) => Err(RuntimeError::message(error.to_string())),
+                    None => Err(RuntimeError::message(format!(
+                        "unknown function '{function}'"
+                    ))),
+                };
+            }
+            return Err(RuntimeError::message(format!(
+                "unknown function '{function}'"
+            )));
+        };
         let mut js = self
             .js
             .take()
@@ -3361,6 +3520,7 @@ impl Engine {
             }
         }
 
+        self.advance_state_transitions(dt);
         self.advance_animations(dt);
         self.advance_animation_groups(dt);
         self.advance_behaviors(dt);
@@ -5984,7 +6144,7 @@ fn adjust_rotation_target(from: &QmlValue, to: &QmlValue, direction: i32) -> Qml
     QmlValue::Number(from_value + delta)
 }
 
-fn interpolate_values(from: &QmlValue, to: &QmlValue, progress: f64) -> QmlValue {
+pub(crate) fn interpolate_values(from: &QmlValue, to: &QmlValue, progress: f64) -> QmlValue {
     match (from, to) {
         (QmlValue::Number(a), QmlValue::Number(b)) => {
             QmlValue::Number(a + (b - a) * progress)
@@ -6369,6 +6529,9 @@ impl JsHost for Engine {
         if self.native_methods.contains_key(&(object, name.to_string())) {
             return true;
         }
+        if self.has_quick_method(object, name) {
+            return true;
+        }
         match obj.builtin {
             BuiltinKind::Timer => matches!(name, "start" | "stop" | "restart"),
             BuiltinKind::Component => matches!(name, "createObject" | "destroy"),
@@ -6447,6 +6610,7 @@ impl JsHost for Engine {
             }
             return Some(Ok(QmlValue::Undefined));
         }
+        self.record_quick_method_dependencies(object, name, args);
         if let Some(handler) = self
             .native_methods
             .remove(&(object, name.to_string()))
@@ -6460,6 +6624,11 @@ impl JsHost for Engine {
                     .insert((object, name.to_string()), handler);
             }
             return Some(result);
+        }
+        if self.has_quick_method(object, name) {
+            if let Some(result) = self.call_quick_method(object, name, args) {
+                return Some(result);
+            }
         }
         match builtin {
             BuiltinKind::Timer => match name {
@@ -6841,12 +7010,15 @@ impl Engine {
     fn timer_start(&mut self, object: ObjectId) -> Result<(), JsError> {
         self.timer_elapsed.insert(object, 0.0);
         let was_running = self.read_bool_property(object, "running");
+        if was_running {
+            self.timer_on_start_fired.remove(&object);
+        }
         self.assign_named_property(object, "running", QmlValue::Bool(true), false, false)?;
         if was_running {
             // start() while running restarts the countdown; triggeredOnStart
             // still applies if requested.
             let triggered_on_start = self.read_bool_property(object, "triggeredOnStart");
-            if triggered_on_start {
+            if triggered_on_start && self.timer_on_start_fired.insert(object) {
                 self.pending_signals.push_back(PendingSignal {
                     object,
                     signal: "triggered".to_string(),
@@ -6859,3 +7031,2055 @@ impl Engine {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// QtQuick core additions: focus, keyboard, Keys, TextInput, geometry, grabbing
+// ---------------------------------------------------------------------------
+
+/// Headless keyboard event used by [`Engine::dispatch_key_event`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyEvent {
+    /// Qt-style key code (for example `16777220` for Return or an ASCII code).
+    pub key: u32,
+    pub text: String,
+    pub modifiers: u32,
+    pub is_auto_repeat: bool,
+    pub accepted: bool,
+}
+
+impl Default for KeyEvent {
+    fn default() -> Self {
+        Self {
+            key: 0,
+            text: String::new(),
+            modifiers: 0,
+            is_auto_repeat: false,
+            accepted: false,
+        }
+    }
+}
+
+impl KeyEvent {
+    pub fn new(key: u32, modifiers: u32) -> Self {
+        Self {
+            key,
+            modifiers,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_text(mut self, text: impl Into<String>) -> Self {
+        self.text = text.into();
+        self
+    }
+}
+
+/// Common Qt key codes (matching `Qt.Key_*`).
+pub const KEY_ESCAPE: u32 = 0x0100_0000;
+pub const KEY_TAB: u32 = 0x0100_0001;
+pub const KEY_BACKTAB: u32 = 0x0100_0002;
+pub const KEY_BACKSPACE: u32 = 0x0100_0003;
+pub const KEY_RETURN: u32 = 0x0100_0004;
+pub const KEY_ENTER: u32 = 0x0100_0005;
+pub const KEY_DELETE: u32 = 0x0100_0007;
+pub const KEY_HOME: u32 = 0x0100_0010;
+pub const KEY_END: u32 = 0x0100_0011;
+pub const KEY_LEFT: u32 = 0x0100_0012;
+pub const KEY_UP: u32 = 0x0100_0013;
+pub const KEY_RIGHT: u32 = 0x0100_0014;
+pub const KEY_DOWN: u32 = 0x0100_0015;
+pub const KEY_SPACE: u32 = 32;
+
+fn key_mods(modifiers: u32) -> (bool, bool, bool, bool) {
+    let high = modifiers & 0x1e00_0000 != 0;
+    if high {
+        (
+            modifiers & 0x0200_0000 != 0,
+            modifiers & 0x0400_0000 != 0,
+            modifiers & 0x0800_0000 != 0,
+            modifiers & 0x1000_0000 != 0,
+        )
+    } else {
+        (
+            modifiers & 1 != 0,
+            modifiers & 2 != 0,
+            modifiers & 4 != 0,
+            modifiers & 8 != 0,
+        )
+    }
+}
+
+fn input_mask_is_placeholder(ch: char) -> bool {
+    matches!(
+        ch,
+        '9' | '0' | 'A' | 'a' | 'N' | 'n' | 'X' | 'x' | 'D' | 'd' | '#' | 'H' | 'h' | 'B' | 'b'
+    )
+}
+
+fn input_mask_char_matches(mask: char, ch: char) -> bool {
+    match mask {
+        '9' | '0' | 'D' | 'd' => ch.is_ascii_digit(),
+        'A' | 'a' => ch.is_ascii_alphabetic(),
+        'N' | 'n' => ch.is_ascii_alphanumeric(),
+        'X' | 'x' => !ch.is_control(),
+        '#' => ch.is_ascii_digit() || ch == '-' || ch == '+',
+        'H' | 'h' => ch.is_ascii_hexdigit(),
+        'B' | 'b' => ch == '0' || ch == '1',
+        _ => ch == mask,
+    }
+}
+
+fn input_mask_prefix_ok(text: &str, mask: &str) -> bool {
+    if mask.is_empty() {
+        return true;
+    }
+    let mask_chars: Vec<char> = mask.chars().collect();
+    let text_chars: Vec<char> = text.chars().collect();
+    if text_chars.len() > mask_chars.len() {
+        return false;
+    }
+    for (index, ch) in text_chars.iter().enumerate() {
+        let mask_ch = mask_chars[index];
+        if input_mask_is_placeholder(mask_ch) {
+            if !input_mask_char_matches(mask_ch, *ch) {
+                return false;
+            }
+        } else if mask_ch == ';' {
+            break;
+        } else if mask_ch != *ch {
+            return false;
+        }
+    }
+    true
+}
+
+fn input_mask_complete(text: &str, mask: &str) -> bool {
+    if mask.is_empty() {
+        return true;
+    }
+    let mask_chars: Vec<char> = mask.chars().take_while(|ch| *ch != ';').collect();
+    let text_chars: Vec<char> = text.chars().collect();
+    if text_chars.len() != mask_chars.len() {
+        return false;
+    }
+    for (ch, mask_ch) in text_chars.iter().zip(mask_chars.iter()) {
+        if input_mask_is_placeholder(*mask_ch) {
+            if !input_mask_char_matches(*mask_ch, *ch) {
+                return false;
+            }
+        } else if mask_ch != ch {
+            return false;
+        }
+    }
+    true
+}
+
+impl Engine {
+    fn obj_type(&self, object: ObjectId) -> &str {
+        self.objects
+            .get(&object)
+            .map(|obj| obj.type_name.as_str())
+            .unwrap_or("")
+    }
+
+    fn record_quick_dependency(&mut self, object: ObjectId, name: &str) {
+        if let Some(pid) = self.property_id(object, name) {
+            if let Some(recorder) = self.dep_recorder.as_mut() {
+                recorder.push(pid);
+            }
+        }
+    }
+
+    fn record_transform_dependencies(&mut self, item: ObjectId) {
+        let mut cursor = Some(item);
+        let mut guard = 0;
+        while let Some(id) = cursor {
+            guard += 1;
+            if guard > 256 {
+                break;
+            }
+            let parent = self.objects.get(&id).and_then(|obj| obj.parent);
+            for name in ["x", "y", "scale"] {
+                self.record_quick_dependency(id, name);
+            }
+            cursor = parent;
+        }
+    }
+
+    fn record_quick_method_dependencies(
+        &mut self,
+        object: ObjectId,
+        name: &str,
+        args: &[QmlValue],
+    ) {
+        match name {
+            "contains" => {
+                self.record_quick_dependency(object, "width");
+                self.record_quick_dependency(object, "height");
+            }
+            "mapToItem" | "mapFromItem" => {
+                self.record_transform_dependencies(object);
+                if let Some(target) = args.first().and_then(QmlValue::as_object) {
+                    self.record_transform_dependencies(target);
+                }
+            }
+            "childAt" => {
+                let children = self
+                    .objects
+                    .get(&object)
+                    .map(|obj| obj.children.clone())
+                    .unwrap_or_default();
+                for child in children {
+                    for prop in ["x", "y", "width", "height", "scale", "visible", "z"] {
+                        self.record_quick_dependency(child, prop);
+                    }
+                }
+            }
+            "grabToImage" => {
+                self.record_quick_dependency(object, "width");
+                self.record_quick_dependency(object, "height");
+            }
+            "positionToRectangle" => {
+                self.record_quick_dependency(object, "cursorPosition");
+                if let Some(group) = self.group_objects.get(&(object, "font".to_string())).copied() {
+                    self.record_quick_dependency(group, "pixelSize");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn quick_number(&self, object: ObjectId, name: &str, fallback: f64) -> f64 {
+        self.get_property(object, name)
+            .ok()
+            .and_then(|value| value.as_f64())
+            .unwrap_or(fallback)
+    }
+
+    fn quick_int(&self, object: ObjectId, name: &str, fallback: i64) -> i64 {
+        self.quick_number(object, name, fallback as f64).round() as i64
+    }
+
+    fn quick_bool(&self, object: ObjectId, name: &str, fallback: bool) -> bool {
+        self.get_property(object, name)
+            .map(|value| value.is_truthy())
+            .unwrap_or(fallback)
+    }
+
+    fn quick_string(&self, object: ObjectId, name: &str) -> String {
+        self.get_property(object, name)
+            .map(|value| value.to_js_string())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn call_native_global(
+        &mut self,
+        name: &str,
+        args: &[QmlValue],
+    ) -> Option<Result<QmlValue, JsError>> {
+        let handler = self.native_functions.remove(name)?;
+        let result = {
+            let mut handler = handler.borrow_mut();
+            handler(self, args)
+        };
+        self.native_functions.insert(name.to_string(), handler);
+        Some(result)
+    }
+
+    pub fn clipboard_text(&self) -> String {
+        self.clipboard_text.clone()
+    }
+
+    pub fn set_clipboard_text(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.clipboard_text = text.clone();
+        let _ = self.call_native_global(
+            "__kani_clipboard_set",
+            &[QmlValue::String(text)],
+        );
+    }
+
+    fn clipboard_get(&mut self) -> String {
+        if let Some(Ok(QmlValue::String(text))) =
+            self.call_native_global("__kani_clipboard_get", &[])
+        {
+            self.clipboard_text = text.clone();
+            return text;
+        }
+        self.clipboard_text.clone()
+    }
+
+    fn clipboard_set(&mut self, text: String) {
+        self.clipboard_text = text.clone();
+        let _ = self.call_native_global(
+            "__kani_clipboard_set",
+            &[QmlValue::String(text)],
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Focus management
+    // ------------------------------------------------------------------
+
+    fn is_focus_scope(&self, object: ObjectId) -> bool {
+        let Some(obj) = self.objects.get(&object) else {
+            return false;
+        };
+        obj.type_name == "FocusScope"
+            || obj
+                .property("focusScope")
+                .map(|prop| prop.value.is_truthy())
+                .unwrap_or(false)
+            || obj
+                .dynamic_properties
+                .get("focusScope")
+                .map(QmlValue::is_truthy)
+                .unwrap_or(false)
+    }
+
+    fn find_focus_child(&self, scope: ObjectId) -> Option<ObjectId> {
+        fn descendant_with_focus(
+            engine: &Engine,
+            object: ObjectId,
+            depth: usize,
+        ) -> Option<ObjectId> {
+            if depth > 128 {
+                return None;
+            }
+            let obj = engine.objects.get(&object)?;
+            for child in &obj.children {
+                let Some(child_obj) = engine.objects.get(child) else {
+                    continue;
+                };
+                if child_obj.destroyed
+                    || matches!(
+                        child_obj.type_name.as_str(),
+                        "State"
+                            | "PropertyChanges"
+                            | "Transition"
+                            | "AnimatedImage"
+                            | "NumberAnimation"
+                            | "ColorAnimation"
+                            | "PropertyAnimation"
+                            | "SequentialAnimation"
+                            | "ParallelAnimation"
+                    )
+                {
+                    continue;
+                }
+                if child_obj
+                    .property("focus")
+                    .map(|p| p.value.is_truthy())
+                    .unwrap_or(false)
+                {
+                    if engine.is_focus_scope(*child) {
+                        if let Some(inner) = descendant_with_focus(engine, *child, depth + 1) {
+                            return Some(inner);
+                        }
+                    }
+                    return Some(*child);
+                }
+                if let Some(inner) = descendant_with_focus(engine, *child, depth + 1) {
+                    return Some(inner);
+                }
+            }
+            None
+        }
+        fn first_focusable(
+            engine: &Engine,
+            object: ObjectId,
+            depth: usize,
+        ) -> Option<ObjectId> {
+            if depth > 128 {
+                return None;
+            }
+            let obj = engine.objects.get(&object)?;
+            for child in &obj.children {
+                let Some(child_obj) = engine.objects.get(child) else {
+                    continue;
+                };
+                if child_obj.destroyed {
+                    continue;
+                }
+                let type_name = child_obj.type_name.as_str();
+                if matches!(
+                    type_name,
+                    "State" | "PropertyChanges" | "Transition" | "Keys"
+                ) {
+                    continue;
+                }
+                if child_obj
+                    .property("activeFocusOnTab")
+                    .map(|p| p.value.is_truthy())
+                    .unwrap_or(false)
+                    || type_name == "TextInput"
+                {
+                    return Some(*child);
+                }
+                if engine.is_focus_scope(*child) {
+                    if let Some(inner) = first_focusable(engine, *child, depth + 1) {
+                        return Some(inner);
+                    }
+                }
+            }
+            None
+        }
+        descendant_with_focus(self, scope, 0)
+            .or_else(|| first_focusable(self, scope, 0))
+    }
+
+    fn focus_ancestors(&self, item: ObjectId) -> Vec<ObjectId> {
+        let mut out = Vec::new();
+        let mut cursor = Some(item);
+        let mut guard = 0;
+        while let Some(id) = cursor {
+            guard += 1;
+            if guard > 256 {
+                break;
+            }
+            out.push(id);
+            cursor = self.objects.get(&id).and_then(|obj| obj.parent);
+        }
+        out
+    }
+
+    fn update_active_focus_items(&mut self, focused: Option<ObjectId>) {
+        let ancestors: HashSet<ObjectId> = focused
+            .map(|item| self.focus_ancestors(item).into_iter().collect())
+            .unwrap_or_default();
+        let ids: Vec<ObjectId> = self
+            .objects
+            .values()
+            .filter(|obj| !obj.destroyed && obj.property_index("activeFocusItem").is_some())
+            .map(|obj| obj.id)
+            .collect();
+        let prev_behavior = self.behavior_bypass;
+        self.behavior_bypass = true;
+        for id in ids {
+            let value = match focused {
+                Some(item) if ancestors.contains(&id) => QmlValue::Object(item),
+                _ => QmlValue::Null,
+            };
+            let _ = self.assign_named_property(id, "activeFocusItem", value, false, false);
+        }
+        self.behavior_bypass = prev_behavior;
+    }
+
+    fn set_active_focus_internal(&mut self, target: Option<ObjectId>) {
+        if self.focus_updating {
+            return;
+        }
+        let target = target.filter(|id| self.objects.get(id).is_some_and(|o| !o.destroyed));
+        if self.active_focus == target {
+            return;
+        }
+        let previous = self.active_focus;
+        let new_ancestors: HashSet<ObjectId> = target
+            .map(|item| self.focus_ancestors(item).into_iter().collect())
+            .unwrap_or_default();
+        self.focus_updating = true;
+        let prev_behavior = self.behavior_bypass;
+        self.behavior_bypass = true;
+        let ids: Vec<ObjectId> = self
+            .objects
+            .values()
+            .filter(|obj| !obj.destroyed)
+            .map(|obj| obj.id)
+            .collect();
+        for id in &ids {
+            let Some(obj) = self.objects.get(id) else {
+                continue;
+            };
+            let is_scope = self.is_focus_scope(*id);
+            let should_active = target.is_some_and(|target_id| {
+                target_id == *id || (is_scope && new_ancestors.contains(id))
+            });
+            if obj.property_index("activeFocus").is_some()
+                && obj.property("activeFocus").map(|p| p.value.is_truthy()).unwrap_or(false)
+                != should_active
+            {
+                let _ = self.assign_named_property(
+                    *id,
+                    "activeFocus",
+                    QmlValue::Bool(should_active),
+                    false,
+                    false,
+                );
+            }
+        }
+        if let Some(old) = previous {
+            if target != Some(old) {
+                if self.objects.get(&old).is_some_and(|obj| !obj.destroyed) {
+                    let _ = self.assign_named_property(
+                        old,
+                        "focus",
+                        QmlValue::Bool(false),
+                        false,
+                        false,
+                    );
+                }
+            }
+        }
+        if let Some(new) = target {
+            if self.objects.get(&new).is_some_and(|obj| !obj.destroyed) {
+                if self
+                    .objects
+                    .get(&new)
+                    .and_then(|obj| obj.property("focus"))
+                    .map(|p| !p.value.is_truthy())
+                    .unwrap_or(false)
+                {
+                    let _ = self.assign_named_property(
+                        new,
+                        "focus",
+                        QmlValue::Bool(true),
+                        false,
+                        false,
+                    );
+                }
+            }
+        }
+        self.behavior_bypass = prev_behavior;
+        self.active_focus = target;
+        self.focus_updating = false;
+        self.update_active_focus_items(target);
+        if let Some(old) = previous {
+            if target != Some(old) {
+                self.refresh_text_input_display(old);
+                if self
+                    .objects
+                    .get(&old)
+                    .is_some_and(|obj| obj.type_name == "TextInput" && !obj.destroyed)
+                {
+                    let acceptable = self.quick_bool(old, "acceptableInput", true);
+                    let _ = self.assign_named_property(
+                        old,
+                        "cursorVisible",
+                        QmlValue::Bool(false),
+                        false,
+                        false,
+                    );
+                    if acceptable {
+                        self.pending_signals.push_back(PendingSignal {
+                            object: old,
+                            signal: "editingFinished".to_string(),
+                            args: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(new) = target {
+            self.refresh_text_input_display(new);
+            if self
+                .objects
+                .get(&new)
+                .is_some_and(|obj| obj.type_name == "TextInput" && !obj.destroyed)
+            {
+                let _ = self.assign_named_property(
+                    new,
+                    "cursorVisible",
+                    QmlValue::Bool(true),
+                    false,
+                    false,
+                );
+            }
+        }
+        self.frame_dirty = true;
+    }
+
+    pub(crate) fn request_active_focus(&mut self, item: ObjectId) {
+        if self.focus_updating {
+            return;
+        }
+        if !self.objects.get(&item).is_some_and(|obj| !obj.destroyed) {
+            return;
+        }
+        let target = if self.is_focus_scope(item) {
+            self.find_focus_child(item).unwrap_or(item)
+        } else {
+            item
+        };
+        self.set_active_focus_internal(Some(target));
+    }
+
+    pub(crate) fn release_focus(&mut self, item: ObjectId) {
+        if self.focus_updating {
+            return;
+        }
+        let Some(current) = self.active_focus else {
+            return;
+        };
+        let descendants = self.focus_ancestors(current);
+        if current == item || descendants.contains(&item) {
+            self.set_active_focus_internal(None);
+        }
+    }
+
+    pub fn force_active_focus(&mut self, item: ObjectId, _reason: Option<QmlValue>) {
+        self.request_active_focus(item);
+    }
+
+    pub fn active_focus_item(&self) -> Option<ObjectId> {
+        self.active_focus
+            .filter(|id| self.objects.get(id).is_some_and(|obj| !obj.destroyed))
+    }
+
+    pub fn set_active_focus_item(&mut self, item: Option<ObjectId>) {
+        match item {
+            Some(id) => self.request_active_focus(id),
+            None => self.set_active_focus_internal(None),
+        }
+    }
+
+    /// Tab focus chain in document order (items with `activeFocusOnTab`).
+    pub fn focus_chain(&self) -> Vec<ObjectId> {
+        fn walk(engine: &Engine, object: ObjectId, out: &mut Vec<ObjectId>, depth: usize) {
+            if depth > 128 {
+                return;
+            }
+            let Some(obj) = engine.objects.get(&object) else {
+                return;
+            };
+            if obj.destroyed {
+                return;
+            }
+            if obj
+                .property("activeFocusOnTab")
+                .map(|p| p.value.is_truthy())
+                .unwrap_or(false)
+                && obj
+                    .property("visible")
+                    .map(|p| p.value.is_truthy())
+                    .unwrap_or(true)
+                && obj
+                    .property("enabled")
+                    .map(|p| p.value.is_truthy())
+                    .unwrap_or(true)
+            {
+                out.push(object);
+            }
+            for child in &obj.children {
+                let skip = engine.objects.get(child).is_some_and(|child_obj| {
+                    matches!(
+                        child_obj.type_name.as_str(),
+                        "State" | "PropertyChanges" | "Transition"
+                    )
+                });
+                if !skip {
+                    walk(engine, *child, out, depth + 1);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(root) = self.root.filter(|id| self.objects.contains_key(id)) {
+            walk(self, root, &mut out, 0);
+        } else {
+            let mut roots: Vec<ObjectId> = self
+                .objects
+                .values()
+                .filter(|obj| !obj.destroyed && obj.parent.is_none())
+                .map(|obj| obj.id)
+                .collect();
+            roots.sort();
+            for root in roots {
+                walk(self, root, &mut out, 0);
+            }
+        }
+        out
+    }
+
+    pub fn next_item_in_focus_chain(&self, from: ObjectId, forward: bool) -> Option<ObjectId> {
+        let chain = self.focus_chain();
+        if chain.is_empty() {
+            return None;
+        }
+        let position = chain.iter().position(|id| *id == from);
+        let next = match position {
+            Some(index) if forward => (index + 1) % chain.len(),
+            Some(index) => (index + chain.len() - 1) % chain.len(),
+            None if forward => 0,
+            None => chain.len() - 1,
+        };
+        chain.get(next).copied()
+    }
+
+    pub fn focus_next(&mut self) -> Option<ObjectId> {
+        let current = self.active_focus_item();
+        let next = match current {
+            Some(item) => self.next_item_in_focus_chain(item, true),
+            None => self.focus_chain().first().copied(),
+        };
+        if let Some(item) = next {
+            self.request_active_focus(item);
+        }
+        next
+    }
+
+    pub fn focus_previous(&mut self) -> Option<ObjectId> {
+        let current = self.active_focus_item();
+        let next = match current {
+            Some(item) => self.next_item_in_focus_chain(item, false),
+            None => self.focus_chain().last().copied(),
+        };
+        if let Some(item) = next {
+            self.request_active_focus(item);
+        }
+        next
+    }
+
+    // ------------------------------------------------------------------
+    // Keys attached handlers and event dispatch
+    // ------------------------------------------------------------------
+
+    fn ensure_key_event_object(&mut self) -> ObjectId {
+        if let Some(id) = self.key_event_object {
+            if self.objects.contains_key(&id) && !self.objects.get(&id).unwrap().destroyed {
+                return id;
+            }
+        }
+        let id = self.create_object("KeyEvent", None);
+        self.key_event_object = Some(id);
+        id
+    }
+
+    fn keys_group(&self, item: ObjectId) -> Option<ObjectId> {
+        self.group_objects
+            .get(&(item, "Keys".to_string()))
+            .copied()
+            .filter(|id| self.objects.contains_key(id))
+            .or_else(|| {
+                self.objects.get(&item).and_then(|obj| {
+                    obj.property("Keys")
+                        .and_then(|p| p.value.as_object())
+                        .or_else(|| {
+                            obj.dynamic_properties
+                                .get("Keys")
+                                .and_then(|v| v.as_object())
+                        })
+                })
+            })
+    }
+
+    fn keys_enabled(&self, item: ObjectId) -> bool {
+        self.keys_group(item)
+            .and_then(|group| self.get_property(group, "enabled").ok())
+            .map(|value| value.is_truthy())
+            .unwrap_or(true)
+    }
+
+    fn keys_priority(&self, item: ObjectId) -> i64 {
+        self.keys_group(item)
+            .and_then(|group| self.get_property(group, "priority").ok())
+            .and_then(|value| value.as_f64())
+            .map(|value| value.round() as i64)
+            .unwrap_or(1)
+    }
+
+    fn keys_forward_targets(&self, item: ObjectId) -> Vec<ObjectId> {
+        let Some(group) = self.keys_group(item) else {
+            return Vec::new();
+        };
+        match self.get_property(group, "forwardTo").ok() {
+            Some(QmlValue::Object(id)) if self.objects.contains_key(&id) => vec![id],
+            Some(QmlValue::Array(values)) => values
+                .into_iter()
+                .filter_map(|value| value.as_object())
+                .filter(|id| self.objects.contains_key(id))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn keys_specific_handler_name(key: u32) -> Option<&'static str> {
+        match key {
+            0x0100_0004 => Some("Keys.onReturnPressed"),
+            0x0100_0005 => Some("Keys.onEnterPressed"),
+            32 => Some("Keys.onSpacePressed"),
+            0x0100_0000 => Some("Keys.onEscapePressed"),
+            0x0100_0001 => Some("Keys.onTabPressed"),
+            0x0100_0002 => Some("Keys.onBacktabPressed"),
+            0x0100_0012 => Some("Keys.onLeftPressed"),
+            0x0100_0014 => Some("Keys.onRightPressed"),
+            0x0100_0013 => Some("Keys.onUpPressed"),
+            0x0100_0015 => Some("Keys.onDownPressed"),
+            42 => Some("Keys.onAsteriskPressed"),
+            _ if (48..=57).contains(&key) => match key {
+                48 => Some("Keys.onDigit0Pressed"),
+                49 => Some("Keys.onDigit1Pressed"),
+                50 => Some("Keys.onDigit2Pressed"),
+                51 => Some("Keys.onDigit3Pressed"),
+                52 => Some("Keys.onDigit4Pressed"),
+                53 => Some("Keys.onDigit5Pressed"),
+                54 => Some("Keys.onDigit6Pressed"),
+                55 => Some("Keys.onDigit7Pressed"),
+                56 => Some("Keys.onDigit8Pressed"),
+                57 => Some("Keys.onDigit9Pressed"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn dispatch_keys_handlers(
+        &mut self,
+        item: ObjectId,
+        key: u32,
+        pressed: bool,
+        event_object: ObjectId,
+    ) -> bool {
+        if !self.objects.get(&item).is_some_and(|obj| !obj.destroyed) {
+            return false;
+        }
+        if !self.keys_enabled(item) {
+            return false;
+        }
+        let mut handler_names: Vec<String> = Vec::new();
+        if pressed {
+            if let Some(specific) = Self::keys_specific_handler_name(key) {
+                handler_names.push(specific.to_string());
+            }
+            handler_names.push("Keys.onPressed".to_string());
+        } else {
+            handler_names.push("Keys.onReleased".to_string());
+        }
+        for name in handler_names {
+            let handlers = self
+                .objects
+                .get(&item)
+                .and_then(|obj| obj.handlers.get(&name))
+                .cloned()
+                .unwrap_or_default();
+            if handlers.is_empty() {
+                continue;
+            }
+            for handler in handlers {
+                self.execute_handler(&handler, &[QmlValue::Object(event_object)]);
+                if self.quick_bool(event_object, "accepted", false) {
+                    return true;
+                }
+            }
+        }
+        self.quick_bool(event_object, "accepted", false)
+    }
+
+    fn dispatch_key_internal(&mut self, event: &KeyEvent, pressed: bool) -> bool {
+        let event_object = self.ensure_key_event_object();
+        let prev_behavior = self.behavior_bypass;
+        self.behavior_bypass = true;
+        let _ = self.assign_named_property(
+            event_object,
+            "key",
+            QmlValue::Number(event.key as f64),
+            false,
+            false,
+        );
+        let _ = self.assign_named_property(
+            event_object,
+            "text",
+            QmlValue::String(event.text.clone()),
+            false,
+            false,
+        );
+        let _ = self.assign_named_property(
+            event_object,
+            "modifiers",
+            QmlValue::Number(event.modifiers as f64),
+            false,
+            false,
+        );
+        let _ = self.assign_named_property(
+            event_object,
+            "accepted",
+            QmlValue::Bool(false),
+            false,
+            false,
+        );
+        let _ = self.assign_named_property(
+            event_object,
+            "isAutoRepeat",
+            QmlValue::Bool(event.is_auto_repeat),
+            false,
+            false,
+        );
+        self.behavior_bypass = prev_behavior;
+
+        let Some(focused) = self.active_focus_item() else {
+            return false;
+        };
+        let chain = self.focus_ancestors(focused);
+        let priority = self.keys_priority(focused);
+        let mut accepted = false;
+        if priority != 2 {
+            accepted = self.dispatch_keys_handlers(focused, event.key, pressed, event_object);
+        }
+        if !accepted {
+            for target in self.keys_forward_targets(focused) {
+                accepted = self.dispatch_keys_handlers(target, event.key, pressed, event_object);
+                if !accepted
+                    && pressed
+                    && self
+                        .objects
+                        .get(&target)
+                        .is_some_and(|obj| obj.type_name == "TextInput" && !obj.destroyed)
+                {
+                    accepted = self.text_input_handle_key(target, event, event_object);
+                }
+                if accepted {
+                    break;
+                }
+            }
+        }
+        if !accepted && pressed && self.obj_type(focused) == "TextInput" {
+            accepted = self.text_input_handle_key(focused, event, event_object);
+        }
+        if !accepted && priority == 2 {
+            accepted = self.dispatch_keys_handlers(focused, event.key, pressed, event_object);
+        }
+        if !accepted {
+            for ancestor in chain.iter().skip(1) {
+                accepted =
+                    self.dispatch_keys_handlers(*ancestor, event.key, pressed, event_object);
+                if accepted {
+                    break;
+                }
+            }
+        }
+        if !accepted && pressed {
+            let (shift, _ctrl, _alt, _meta) = key_mods(event.modifiers);
+            if event.key == KEY_TAB {
+                if shift {
+                    let _ = self.focus_previous();
+                } else {
+                    let _ = self.focus_next();
+                }
+                accepted = true;
+            } else if event.key == KEY_BACKTAB {
+                let _ = self.focus_previous();
+                accepted = true;
+            }
+        }
+        accepted
+    }
+
+    /// Dispatch a key press event through focus, Keys handlers and TextInput.
+    pub fn dispatch_key_event(&mut self, event: KeyEvent) -> bool {
+        let accepted = self.dispatch_key_internal(&event, true);
+        self.flush();
+        accepted
+    }
+
+    /// Dispatch a key press given raw key code, text and modifier flags.
+    pub fn dispatch_key(&mut self, key: u32, text: &str, modifiers: u32) -> bool {
+        let mut event = KeyEvent::new(key, modifiers);
+        event.text = text.to_string();
+        self.dispatch_key_event(event)
+    }
+
+    /// Alias for [`Engine::dispatch_key`].
+    pub fn send_key_event(&mut self, key: u32, text: &str, modifiers: u32) -> bool {
+        self.dispatch_key(key, text, modifiers)
+    }
+
+    /// Alias for [`Engine::dispatch_key`].
+    pub fn send_key(&mut self, key: u32, text: &str, modifiers: u32) -> bool {
+        self.dispatch_key(key, text, modifiers)
+    }
+
+    /// Alias for [`Engine::dispatch_key`].
+    pub fn key_press(&mut self, key: u32, text: &str, modifiers: u32) -> bool {
+        self.dispatch_key(key, text, modifiers)
+    }
+
+    /// Dispatch a key release event (Keys.onReleased).
+    pub fn dispatch_key_release(&mut self, key: u32, text: &str, modifiers: u32) -> bool {
+        let mut event = KeyEvent::new(key, modifiers);
+        event.text = text.to_string();
+        let accepted = self.dispatch_key_internal(&event, false);
+        self.flush();
+        accepted
+    }
+
+    /// Alias for [`Engine::dispatch_key_release`].
+    pub fn send_key_release(&mut self, key: u32, text: &str, modifiers: u32) -> bool {
+        self.dispatch_key_release(key, text, modifiers)
+    }
+
+    /// Alias for [`Engine::dispatch_key_release`].
+    pub fn key_release(&mut self, key: u32, text: &str, modifiers: u32) -> bool {
+        self.dispatch_key_release(key, text, modifiers)
+    }
+
+    // ------------------------------------------------------------------
+    // TextInput editing
+    // ------------------------------------------------------------------
+
+    fn ti_assign(&mut self, object: ObjectId, name: &str, value: QmlValue, break_binding: bool) {
+        let prev_behavior = self.behavior_bypass;
+        self.behavior_bypass = true;
+        let _ = self.assign_named_property(object, name, value, break_binding, false);
+        self.behavior_bypass = prev_behavior;
+    }
+
+    fn ti_clamp_state(&mut self, object: ObjectId) {
+        let text = self.quick_string(object, "text");
+        let len = text.chars().count() as i64;
+        let cursor = self.quick_int(object, "cursorPosition", 0).clamp(0, len);
+        let mut start = self.quick_int(object, "selectionStart", cursor).clamp(0, len);
+        let mut end = self.quick_int(object, "selectionEnd", cursor).clamp(0, len);
+        if self.quick_int(object, "cursorPosition", 0) != cursor {
+            self.ti_assign(object, "cursorPosition", QmlValue::Number(cursor as f64), false);
+        }
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
+        if self.quick_int(object, "selectionStart", start) != start {
+            self.ti_assign(object, "selectionStart", QmlValue::Number(start as f64), false);
+        }
+        if self.quick_int(object, "selectionEnd", end) != end {
+            self.ti_assign(object, "selectionEnd", QmlValue::Number(end as f64), false);
+        }
+    }
+
+    fn ti_selected_text(&self, object: ObjectId) -> String {
+        let text = self.quick_string(object, "text");
+        let len = text.chars().count() as i64;
+        let start = self.quick_int(object, "selectionStart", 0).clamp(0, len) as usize;
+        let end = self.quick_int(object, "selectionEnd", 0).clamp(0, len) as usize;
+        if start == end {
+            return String::new();
+        }
+        let (lo, hi) = if start < end { (start, end) } else { (end, start) };
+        text.chars().skip(lo).take(hi - lo).collect()
+    }
+
+    fn ti_validator_accepts(&mut self, validator: ObjectId, candidate: &str) -> bool {
+        if !self.objects.contains_key(&validator) {
+            return true;
+        }
+        let args = vec![QmlValue::String(candidate.to_string())];
+        let result = if let Some(result) = self.call_method(validator, "validate", &args) {
+            match result {
+                Ok(value) => Some(value),
+                Err(_) => None,
+            }
+        } else if self.function_def(validator, "validate").is_some() {
+            self.invoke(validator, "validate", args).ok()
+        } else {
+            None
+        };
+        match result {
+            Some(QmlValue::Number(state)) => state.round() == 0.0,
+            Some(QmlValue::Bool(ok)) => ok,
+            _ => true,
+        }
+    }
+
+    fn ti_acceptable_input(&mut self, object: ObjectId, text: &str) -> bool {
+        let max_length = self.quick_int(object, "maxLength", 32767).max(0) as usize;
+        if text.chars().count() > max_length {
+            return false;
+        }
+        let mask = self.quick_string(object, "inputMask");
+        if !mask.is_empty() && !input_mask_complete(text, &mask) {
+            return false;
+        }
+        let validator = self
+            .get_property(object, "validator")
+            .ok()
+            .and_then(|value| value.as_object());
+        if let Some(validator) = validator {
+            if !self.ti_validator_accepts(validator, text) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn ti_display_text(&self, object: ObjectId) -> String {
+        let text = self.quick_string(object, "text");
+        let echo = self.quick_int(object, "echoMode", 0);
+        let mask_char = self
+            .quick_string(object, "passwordCharacter")
+            .chars()
+            .next()
+            .unwrap_or('*');
+        match echo {
+            1 => text.chars().map(|_| mask_char).collect(),
+            2 => String::new(),
+            3 => {
+                if self.quick_bool(object, "activeFocus", false) {
+                    text
+                } else {
+                    text.chars().map(|_| mask_char).collect()
+                }
+            }
+            _ => text,
+        }
+    }
+
+    fn refresh_text_input_display(&mut self, object: ObjectId) {
+        if !self
+            .objects
+            .get(&object)
+            .is_some_and(|obj| obj.type_name == "TextInput" && !obj.destroyed)
+        {
+            return;
+        }
+        let display = self.ti_display_text(object);
+        let text = self.quick_string(object, "text");
+        let acceptable = self.ti_acceptable_input(object, &text);
+        let was_internal = self.text_input_internal.insert(object);
+        let prev_behavior = self.behavior_bypass;
+        self.behavior_bypass = true;
+        let _ = self.assign_named_property(
+            object,
+            "displayText",
+            QmlValue::String(display),
+            false,
+            false,
+        );
+        let acceptable_bound = self
+            .property_id(object, "acceptableInput")
+            .is_some_and(|pid| self.target_bindings.contains_key(&pid));
+        if !acceptable_bound {
+            let _ = self.assign_named_property(
+                object,
+                "acceptableInput",
+                QmlValue::Bool(acceptable),
+                false,
+                false,
+            );
+        }
+        self.behavior_bypass = prev_behavior;
+        if !was_internal {
+            self.text_input_internal.remove(&object);
+        }
+    }
+
+    fn refresh_text_input_derived(&mut self, object: ObjectId) {
+        if !self
+            .objects
+            .get(&object)
+            .is_some_and(|obj| obj.type_name == "TextInput" && !obj.destroyed)
+        {
+            return;
+        }
+        let selected = self.ti_selected_text(object);
+        let display = self.ti_display_text(object);
+        let text = self.quick_string(object, "text");
+        let acceptable = self.ti_acceptable_input(object, &text);
+        let was_internal = self.text_input_internal.insert(object);
+        let prev_behavior = self.behavior_bypass;
+        self.behavior_bypass = true;
+        let _ = self.assign_named_property(
+            object,
+            "selectedText",
+            QmlValue::String(selected),
+            false,
+            false,
+        );
+        let _ = self.assign_named_property(
+            object,
+            "displayText",
+            QmlValue::String(display),
+            false,
+            false,
+        );
+        let acceptable_bound = self
+            .property_id(object, "acceptableInput")
+            .is_some_and(|pid| self.target_bindings.contains_key(&pid));
+        if !acceptable_bound {
+            let _ = self.assign_named_property(
+                object,
+                "acceptableInput",
+                QmlValue::Bool(acceptable),
+                false,
+                false,
+            );
+        }
+        self.behavior_bypass = prev_behavior;
+        if !was_internal {
+            self.text_input_internal.remove(&object);
+        }
+    }
+
+    pub(crate) fn on_text_input_property_changed(&mut self, object: ObjectId, prop_name: &str) {
+        if !self
+            .objects
+            .get(&object)
+            .is_some_and(|obj| obj.type_name == "TextInput" && !obj.destroyed)
+        {
+            return;
+        }
+        if matches!(
+            prop_name,
+            "selectedText" | "displayText" | "acceptableInput" | "selectionStart" | "selectionEnd"
+        ) && !self.text_input_internal.contains(&object)
+        {
+            if prop_name == "selectionStart" || prop_name == "selectionEnd" {
+                // Selection updates still need to refresh selectedText.
+            } else {
+                return;
+            }
+        }
+        let was_internal = self.text_input_internal.insert(object);
+        let len = self.quick_string(object, "text").chars().count() as i64;
+        match prop_name {
+            "text" => {
+                let cursor = self.quick_int(object, "cursorPosition", 0).clamp(0, len);
+                let start = self.quick_int(object, "selectionStart", cursor).clamp(0, len);
+                let end = self.quick_int(object, "selectionEnd", cursor).clamp(0, len);
+                self.ti_assign(object, "cursorPosition", QmlValue::Number(cursor as f64), false);
+                self.ti_assign(object, "selectionStart", QmlValue::Number(start as f64), false);
+                self.ti_assign(object, "selectionEnd", QmlValue::Number(end as f64), false);
+            }
+            "cursorPosition" => {
+                let cursor = self.quick_int(object, "cursorPosition", 0).clamp(0, len);
+                self.ti_assign(object, "cursorPosition", QmlValue::Number(cursor as f64), false);
+                self.ti_assign(object, "selectionStart", QmlValue::Number(cursor as f64), false);
+                self.ti_assign(object, "selectionEnd", QmlValue::Number(cursor as f64), false);
+            }
+            "selectionStart" | "selectionEnd" => {
+                let start = self
+                    .quick_int(object, "selectionStart", 0)
+                    .clamp(0, len);
+                let end = self.quick_int(object, "selectionEnd", 0).clamp(0, len);
+                self.ti_assign(object, "selectionStart", QmlValue::Number(start as f64), false);
+                self.ti_assign(object, "selectionEnd", QmlValue::Number(end as f64), false);
+                let cursor = self.quick_int(object, "cursorPosition", 0);
+                let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                if cursor < lo || cursor > hi {
+                    let new_cursor = if prop_name == "selectionStart" { end } else { start };
+                    self.ti_assign(
+                        object,
+                        "cursorPosition",
+                        QmlValue::Number(new_cursor as f64),
+                        false,
+                    );
+                }
+            }
+            "maxLength" => {
+                let max = self.quick_int(object, "maxLength", 32767).max(0) as usize;
+                let text = self.quick_string(object, "text");
+                if text.chars().count() > max {
+                    let short: String = text.chars().take(max).collect();
+                    self.ti_assign(object, "text", QmlValue::String(short), false);
+                    self.ti_clamp_state(object);
+                }
+            }
+            _ => {}
+        }
+        self.refresh_text_input_derived(object);
+        if !was_internal {
+            self.text_input_internal.remove(&object);
+        }
+    }
+
+    fn ti_apply_text_state(
+        &mut self,
+        object: ObjectId,
+        new_text: String,
+        cursor: usize,
+        selection_start: usize,
+        selection_end: usize,
+        emit_edited: bool,
+    ) {
+        let old_text = self.quick_string(object, "text");
+        let changed = old_text != new_text;
+        let was_internal = self.text_input_internal.insert(object);
+        if changed {
+            self.ti_assign(object, "text", QmlValue::String(new_text.clone()), true);
+        }
+        self.ti_assign(
+            object,
+            "cursorPosition",
+            QmlValue::Number(cursor as f64),
+            false,
+        );
+        self.ti_assign(
+            object,
+            "selectionStart",
+            QmlValue::Number(selection_start as f64),
+            false,
+        );
+        self.ti_assign(
+            object,
+            "selectionEnd",
+            QmlValue::Number(selection_end as f64),
+            false,
+        );
+        let selected = self.ti_selected_text(object);
+        self.ti_assign(object, "selectedText", QmlValue::String(selected), false);
+        let display = self.ti_display_text(object);
+        self.ti_assign(object, "displayText", QmlValue::String(display), false);
+        let acceptable_bound = self
+            .property_id(object, "acceptableInput")
+            .is_some_and(|pid| self.target_bindings.contains_key(&pid));
+        if !acceptable_bound {
+            let acceptable = self.ti_acceptable_input(object, &new_text);
+            self.ti_assign(
+                object,
+                "acceptableInput",
+                QmlValue::Bool(acceptable),
+                false,
+            );
+        }
+        if !was_internal {
+            self.text_input_internal.remove(&object);
+        }
+        if changed && emit_edited {
+            self.pending_signals.push_back(PendingSignal {
+                object,
+                signal: "textEdited".to_string(),
+                args: vec![QmlValue::String(new_text)],
+            });
+        }
+        self.frame_dirty = true;
+    }
+
+    fn ti_replace_range(
+        &mut self,
+        object: ObjectId,
+        start: usize,
+        end: usize,
+        replacement: &str,
+        from_user: bool,
+    ) -> bool {
+        let text = self.quick_string(object, "text");
+        let chars: Vec<char> = text.chars().collect();
+        let len = chars.len();
+        let start = start.min(len);
+        let end = end.min(len).max(start);
+        let max_length = self.quick_int(object, "maxLength", 32767).max(0) as usize;
+        let mask = self.quick_string(object, "inputMask");
+        let mut replacement_chars: Vec<char> = replacement.chars().collect();
+        if !mask.is_empty() && !replacement_chars.is_empty() && end == start {
+            let mask_chars: Vec<char> = mask.chars().take_while(|ch| *ch != ';').collect();
+            let mut formatted = Vec::new();
+            let mut mpos = start;
+            let mut rpos = 0usize;
+            while rpos < replacement_chars.len() && mpos < mask_chars.len() {
+                let mask_ch = mask_chars[mpos];
+                if input_mask_is_placeholder(mask_ch) {
+                    formatted.push(replacement_chars[rpos]);
+                    rpos += 1;
+                    mpos += 1;
+                } else if replacement_chars[rpos] == mask_ch {
+                    formatted.push(mask_ch);
+                    rpos += 1;
+                    mpos += 1;
+                } else {
+                    formatted.push(mask_ch);
+                    mpos += 1;
+                }
+            }
+            while rpos < replacement_chars.len() {
+                formatted.push(replacement_chars[rpos]);
+                rpos += 1;
+            }
+            replacement_chars = formatted;
+        }
+        let base_len = len - (end - start);
+        if base_len + replacement_chars.len() > max_length {
+            let available = max_length.saturating_sub(base_len);
+            replacement_chars.truncate(available);
+        }
+        let mut candidate: Vec<char> = Vec::with_capacity(len + replacement_chars.len());
+        candidate.extend_from_slice(&chars[..start]);
+        candidate.extend_from_slice(&replacement_chars);
+        candidate.extend_from_slice(&chars[end..]);
+        let candidate_text: String = candidate.iter().collect();
+        if !mask.is_empty() && !input_mask_prefix_ok(&candidate_text, &mask) {
+            return false;
+        }
+        let validator = self
+            .get_property(object, "validator")
+            .ok()
+            .and_then(|value| value.as_object());
+        if let Some(validator) = validator {
+            // Allow intermediate states; reject only Invalid (2).
+            let args = vec![QmlValue::String(candidate_text.clone())];
+            let result = if let Some(result) = self.call_method(validator, "validate", &args) {
+                result.ok()
+            } else if self.function_def(validator, "validate").is_some() {
+                self.invoke(validator, "validate", args).ok()
+            } else {
+                None
+            };
+            if let Some(QmlValue::Number(state)) = result {
+                if state.round() == 2.0 {
+                    return false;
+                }
+            }
+        }
+        let cursor = start + replacement_chars.len();
+        self.ti_apply_text_state(
+            object,
+            candidate_text,
+            cursor,
+            cursor,
+            cursor,
+            from_user,
+        );
+        true
+    }
+
+    fn text_input_handle_key(
+        &mut self,
+        object: ObjectId,
+        event: &KeyEvent,
+        _event_object: ObjectId,
+    ) -> bool {
+        let (shift, ctrl, alt, meta) = key_mods(event.modifiers);
+        let read_only = self.quick_bool(object, "readOnly", false);
+        let text = self.quick_string(object, "text");
+        let chars: Vec<char> = text.chars().collect();
+        let len = chars.len();
+        let cursor = self.quick_int(object, "cursorPosition", 0).clamp(0, len as i64) as usize;
+        let mut sel_start =
+            self.quick_int(object, "selectionStart", 0).clamp(0, len as i64) as usize;
+        let mut sel_end = self.quick_int(object, "selectionEnd", 0).clamp(0, len as i64) as usize;
+        if sel_start > sel_end {
+            std::mem::swap(&mut sel_start, &mut sel_end);
+        }
+        let has_selection = sel_start != sel_end;
+
+        if ctrl || meta {
+            return match event.key {
+                65 => {
+                    // Ctrl+A
+                    self.text_input_select_range(object, 0, len as i64);
+                    true
+                }
+                67 => {
+                    // Ctrl+C
+                    let selected = self.ti_selected_text(object);
+                    if !selected.is_empty() {
+                        self.clipboard_set(selected);
+                    }
+                    true
+                }
+                88 => {
+                    // Ctrl+X
+                    let selected = self.ti_selected_text(object);
+                    if !selected.is_empty() {
+                        self.clipboard_set(selected);
+                        if !read_only {
+                            self.ti_replace_range(object, sel_start, sel_end, "", true);
+                        }
+                    }
+                    true
+                }
+                86 => {
+                    // Ctrl+V
+                    if !read_only {
+                        let clip = self.clipboard_get();
+                        if !clip.is_empty() {
+                            self.ti_replace_range(object, sel_start, sel_end, &clip, true);
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            };
+        }
+        if alt {
+            return false;
+        }
+        if !shift && event.key == KEY_ESCAPE {
+            return false;
+        }
+        match event.key {
+            KEY_BACKSPACE => {
+                if !read_only {
+                    if has_selection {
+                        self.ti_replace_range(object, sel_start, sel_end, "", true);
+                    } else if cursor > 0 {
+                        self.ti_replace_range(object, cursor - 1, cursor, "", true);
+                    }
+                }
+                true
+            }
+            KEY_DELETE => {
+                if !read_only {
+                    if has_selection {
+                        self.ti_replace_range(object, sel_start, sel_end, "", true);
+                    } else if cursor < len {
+                        self.ti_replace_range(object, cursor, cursor + 1, "", true);
+                    }
+                }
+                true
+            }
+            KEY_LEFT => {
+                let anchor = if has_selection { sel_start } else { cursor };
+                let new_cursor = if has_selection && !shift {
+                    sel_start
+                } else {
+                    cursor.saturating_sub(1)
+                };
+                if shift {
+                    let (s, e) = if anchor <= new_cursor {
+                        (anchor, new_cursor)
+                    } else {
+                        (new_cursor, anchor)
+                    };
+                    self.ti_apply_text_state(object, text, new_cursor, s, e, false);
+                } else {
+                    self.ti_apply_text_state(
+                        object,
+                        text,
+                        new_cursor,
+                        new_cursor,
+                        new_cursor,
+                        false,
+                    );
+                }
+                true
+            }
+            KEY_RIGHT => {
+                let anchor = if has_selection { sel_end } else { cursor };
+                let new_cursor = if has_selection && !shift {
+                    sel_end
+                } else {
+                    (cursor + 1).min(len)
+                };
+                if shift {
+                    let (s, e) = if anchor <= new_cursor {
+                        (anchor, new_cursor)
+                    } else {
+                        (new_cursor, anchor)
+                    };
+                    self.ti_apply_text_state(object, text, new_cursor, s, e, false);
+                } else {
+                    self.ti_apply_text_state(
+                        object,
+                        text,
+                        new_cursor,
+                        new_cursor,
+                        new_cursor,
+                        false,
+                    );
+                }
+                true
+            }
+            KEY_HOME => {
+                let new_cursor = 0;
+                if shift {
+                    let (s, e) = if cursor <= new_cursor {
+                        (cursor, new_cursor)
+                    } else {
+                        (new_cursor, cursor)
+                    };
+                    self.ti_apply_text_state(object, text, new_cursor, s, e, false);
+                } else {
+                    self.ti_apply_text_state(object, text, 0, 0, 0, false);
+                }
+                true
+            }
+            KEY_END => {
+                let new_cursor = len;
+                if shift {
+                    let (s, e) = if cursor <= new_cursor {
+                        (cursor, new_cursor)
+                    } else {
+                        (new_cursor, cursor)
+                    };
+                    self.ti_apply_text_state(object, text, new_cursor, s, e, false);
+                } else {
+                    self.ti_apply_text_state(object, text, len, len, len, false);
+                }
+                true
+            }
+            KEY_RETURN | KEY_ENTER => {
+                let acceptable = self.quick_bool(object, "acceptableInput", true);
+                if acceptable {
+                    self.pending_signals.push_back(PendingSignal {
+                        object,
+                        signal: "accepted".to_string(),
+                        args: Vec::new(),
+                    });
+                    self.pending_signals.push_back(PendingSignal {
+                        object,
+                        signal: "editingFinished".to_string(),
+                        args: Vec::new(),
+                    });
+                }
+                true
+            }
+            KEY_TAB | KEY_BACKTAB => false,
+            _ => {
+                let mut insert = if !event.text.is_empty() {
+                    event.text.clone()
+                } else if (32..=126).contains(&event.key) {
+                    char::from_u32(event.key)
+                        .map(|ch| ch.to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                insert = insert
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .collect::<String>();
+                if insert.is_empty() {
+                    return false;
+                }
+                if read_only {
+                    return true;
+                }
+                let (start, end) = if has_selection {
+                    (sel_start, sel_end)
+                } else {
+                    (cursor, cursor)
+                };
+                if self.ti_replace_range(object, start, end, &insert, true) {
+                    true
+                } else {
+                    // Try inserting characters one at a time for paste-like
+                    // multi-character text; keep intermediate validator states.
+                    let mut inserted_any = false;
+                    if insert.chars().count() > 1 {
+                        for ch in insert.chars() {
+                            let current_text = self.quick_string(object, "text");
+                            let cur_len = current_text.chars().count();
+                            let cur_cursor = self
+                                .quick_int(object, "cursorPosition", 0)
+                                .clamp(0, cur_len as i64)
+                                as usize;
+                            let mut start_pos = cur_cursor;
+                            let mut end_pos = cur_cursor;
+                            let s = self.quick_int(object, "selectionStart", 0);
+                            let e = self.quick_int(object, "selectionEnd", 0);
+                            if s != e {
+                                start_pos = s.min(e).clamp(0, cur_len as i64) as usize;
+                                end_pos = s.max(e).clamp(0, cur_len as i64) as usize;
+                            }
+                            if self.ti_replace_range(
+                                object,
+                                start_pos,
+                                end_pos,
+                                &ch.to_string(),
+                                true,
+                            ) {
+                                inserted_any = true;
+                            }
+                        }
+                    }
+                    let _ = inserted_any;
+                    true
+                }
+            }
+        }
+    }
+
+    fn text_input_select_range(&mut self, object: ObjectId, start: i64, end: i64) {
+        let text = self.quick_string(object, "text");
+        let len = text.chars().count() as i64;
+        let start = start.clamp(0, len) as usize;
+        let end = end.clamp(0, len) as usize;
+        let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+        self.ti_apply_text_state(object, text, hi, lo, hi, false);
+    }
+
+    // ------------------------------------------------------------------
+    // Geometry / hit testing / grabbing
+    // ------------------------------------------------------------------
+
+    fn item_local_to_scene(&self, item: ObjectId, x: f64, y: f64) -> (f64, f64) {
+        let mut px = x;
+        let mut py = y;
+        let mut cursor = Some(item);
+        let mut guard = 0;
+        while let Some(id) = cursor {
+            guard += 1;
+            if guard > 256 {
+                break;
+            }
+            let Some(obj) = self.objects.get(&id) else {
+                break;
+            };
+            let scale = obj
+                .property("scale")
+                .and_then(|prop| prop.value.as_f64())
+                .filter(|scale| scale.is_finite() && *scale != 0.0)
+                .unwrap_or(1.0);
+            let ox = obj
+                .property("x")
+                .and_then(|prop| prop.value.as_f64())
+                .unwrap_or(0.0);
+            let oy = obj
+                .property("y")
+                .and_then(|prop| prop.value.as_f64())
+                .unwrap_or(0.0);
+            px = px * scale + ox;
+            py = py * scale + oy;
+            cursor = obj.parent;
+        }
+        (px, py)
+    }
+
+    fn item_scene_to_local(&self, item: ObjectId, x: f64, y: f64) -> (f64, f64) {
+        let mut chain = Vec::new();
+        let mut cursor = Some(item);
+        let mut guard = 0;
+        while let Some(id) = cursor {
+            guard += 1;
+            if guard > 256 {
+                break;
+            }
+            let Some(obj) = self.objects.get(&id) else {
+                break;
+            };
+            chain.push(id);
+            cursor = obj.parent;
+        }
+        let mut px = x;
+        let mut py = y;
+        for id in chain.into_iter().rev() {
+            let Some(obj) = self.objects.get(&id) else {
+                continue;
+            };
+            let scale = obj
+                .property("scale")
+                .and_then(|prop| prop.value.as_f64())
+                .filter(|scale| scale.is_finite() && *scale != 0.0)
+                .unwrap_or(1.0);
+            let ox = obj
+                .property("x")
+                .and_then(|prop| prop.value.as_f64())
+                .unwrap_or(0.0);
+            let oy = obj
+                .property("y")
+                .and_then(|prop| prop.value.as_f64())
+                .unwrap_or(0.0);
+            px = (px - ox) / scale;
+            py = (py - oy) / scale;
+        }
+        (px, py)
+    }
+
+    pub fn item_contains_point(&self, item: ObjectId, x: f64, y: f64) -> bool {
+        let width = self.quick_number(item, "width", 0.0);
+        let height = self.quick_number(item, "height", 0.0);
+        if width <= 0.0 || height <= 0.0 {
+            return false;
+        }
+        x >= 0.0 && y >= 0.0 && x < width && y < height
+    }
+
+    pub fn map_point_to_item(
+        &self,
+        from: ObjectId,
+        to: Option<ObjectId>,
+        x: f64,
+        y: f64,
+    ) -> (f64, f64) {
+        let (sx, sy) = self.item_local_to_scene(from, x, y);
+        match to {
+            Some(target) => self.item_scene_to_local(target, sx, sy),
+            None => (sx, sy),
+        }
+    }
+
+    pub fn map_point_from_item(
+        &self,
+        to: ObjectId,
+        from: Option<ObjectId>,
+        x: f64,
+        y: f64,
+    ) -> (f64, f64) {
+        let (sx, sy) = match from {
+            Some(source) => self.item_local_to_scene(source, x, y),
+            None => (x, y),
+        };
+        self.item_scene_to_local(to, sx, sy)
+    }
+
+    pub fn item_child_at(&self, item: ObjectId, x: f64, y: f64) -> Option<ObjectId> {
+        let obj = self.objects.get(&item)?;
+        let mut children: Vec<(f64, u64, ObjectId)> = obj
+            .children
+            .iter()
+            .filter_map(|child| {
+                let child_obj = self.objects.get(child)?;
+                if child_obj.destroyed
+                    || child_obj.property_index("width").is_none()
+                    || child_obj.property_index("height").is_none()
+                {
+                    return None;
+                }
+                if !child_obj
+                    .property("visible")
+                    .map(|p| p.value.is_truthy())
+                    .unwrap_or(true)
+                {
+                    return None;
+                }
+                let z = child_obj
+                    .property("z")
+                    .and_then(|p| p.value.as_f64())
+                    .unwrap_or(0.0);
+                Some((z, child.0, *child))
+            })
+            .collect();
+        children.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.1.cmp(&b.1))
+        });
+        for (_, _, child) in children.into_iter().rev() {
+            let (lx, ly) = self.map_point_to_item(item, Some(child), x, y);
+            if self.item_contains_point(child, lx, ly) {
+                return Some(child);
+            }
+        }
+        None
+    }
+
+    pub fn grab_item_to_image(&mut self, item: ObjectId) -> ObjectId {
+        let width = self.quick_number(item, "width", 0.0);
+        let height = self.quick_number(item, "height", 0.0);
+        let result = self.create_object("ItemGrabResult", None);
+        let url = format!("image://headless/{}.png", item.0);
+        let _ = self.set_property(
+            result,
+            "url",
+            QmlValue::String(url.clone()),
+        );
+        let _ = self.set_property(result, "ready", QmlValue::Bool(true));
+        let _ = self.set_property(result, "width", QmlValue::Number(width));
+        let _ = self.set_property(result, "height", QmlValue::Number(height));
+        let mut image = BTreeMap::new();
+        image.insert("url".to_string(), QmlValue::String(url));
+        image.insert("width".to_string(), QmlValue::Number(width));
+        image.insert("height".to_string(), QmlValue::Number(height));
+        let _ = self.set_property(result, "image", QmlValue::Map(image));
+        result
+    }
+
+    // ------------------------------------------------------------------
+    // Method dispatch for the newly implemented QtQuick methods
+    // ------------------------------------------------------------------
+
+    pub(crate) fn has_quick_method(&self, object: ObjectId, name: &str) -> bool {
+        let type_name = self.obj_type(object);
+        if type_name == "TextInput" {
+            if matches!(
+                name,
+                "select"
+                    | "selectAll"
+                    | "deselect"
+                    | "copy"
+                    | "cut"
+                    | "paste"
+                    | "insert"
+                    | "remove"
+                    | "positionToRectangle"
+            ) {
+                return true;
+            }
+        }
+        if type_name == "ItemGrabResult" && name == "saveToFile" {
+            return true;
+        }
+        matches!(
+            name,
+            "forceActiveFocus"
+                | "nextItemInFocusChain"
+                | "contains"
+                | "mapToItem"
+                | "mapFromItem"
+                | "childAt"
+                | "grabToImage"
+        )
+    }
+
+    pub(crate) fn call_quick_method(
+        &mut self,
+        object: ObjectId,
+        name: &str,
+        args: &[QmlValue],
+    ) -> Option<Result<QmlValue, JsError>> {
+        let type_name = self.obj_type(object).to_string();
+        self.record_quick_method_dependencies(object, name, args);
+        if type_name == "TextInput" {
+            match name {
+                "select" => {
+                    let start = args.first().and_then(QmlValue::as_f64).unwrap_or(0.0);
+                    let end = args
+                        .get(1)
+                        .and_then(QmlValue::as_f64)
+                        .unwrap_or(start);
+                    self.text_input_select_range(object, start as i64, end as i64);
+                    return Some(Ok(QmlValue::Undefined));
+                }
+                "selectAll" => {
+                    let len = self.quick_string(object, "text").chars().count() as i64;
+                    self.text_input_select_range(object, 0, len as i64);
+                    return Some(Ok(QmlValue::Undefined));
+                }
+                "deselect" => {
+                    let cursor = self.quick_int(object, "cursorPosition", 0);
+                    let text = self.quick_string(object, "text");
+                    self.ti_apply_text_state(object, text, cursor.max(0) as usize, cursor.max(0) as usize, cursor.max(0) as usize, false);
+                    return Some(Ok(QmlValue::Undefined));
+                }
+                "copy" => {
+                    let selected = self.ti_selected_text(object);
+                    if !selected.is_empty() {
+                        self.clipboard_set(selected);
+                    }
+                    return Some(Ok(QmlValue::Undefined));
+                }
+                "cut" => {
+                    let selected = self.ti_selected_text(object);
+                    if !selected.is_empty() {
+                        self.clipboard_set(selected);
+                        if !self.quick_bool(object, "readOnly", false) {
+                            let start = self.quick_int(object, "selectionStart", 0).max(0) as usize;
+                            let end = self.quick_int(object, "selectionEnd", 0).max(0) as usize;
+                            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                            self.ti_replace_range(object, lo, hi, "", true);
+                        }
+                    }
+                    return Some(Ok(QmlValue::Undefined));
+                }
+                "paste" => {
+                    if !self.quick_bool(object, "readOnly", false) {
+                        let clip = self.clipboard_get();
+                        if !clip.is_empty() {
+                            let start = self.quick_int(object, "selectionStart", 0).max(0) as usize;
+                            let end = self.quick_int(object, "selectionEnd", 0).max(0) as usize;
+                            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                            let cursor = self.quick_int(object, "cursorPosition", 0).max(0) as usize;
+                            let (s, e) = if lo != hi { (lo, hi) } else { (cursor, cursor) };
+                            self.ti_replace_range(object, s, e, &clip, true);
+                        }
+                    }
+                    return Some(Ok(QmlValue::Undefined));
+                }
+                "insert" => {
+                    let position = args
+                        .first()
+                        .and_then(QmlValue::as_f64)
+                        .unwrap_or(0.0)
+                        .max(0.0) as usize;
+                    let text = args.get(1).map(QmlValue::to_js_string).unwrap_or_default();
+                    if !self.quick_bool(object, "readOnly", false) {
+                        let old_cursor = self.quick_int(object, "cursorPosition", 0).max(0) as usize;
+                        let ok = self.ti_replace_range(object, position, position, &text, false);
+                        if ok {
+                            let inserted_len = text.chars().count();
+                            let new_cursor = if old_cursor >= position {
+                                old_cursor + inserted_len
+                            } else {
+                                old_cursor
+                            };
+                            let current_text = self.quick_string(object, "text");
+                            self.ti_apply_text_state(
+                                object,
+                                current_text,
+                                new_cursor,
+                                new_cursor,
+                                new_cursor,
+                                false,
+                            );
+                        }
+                    }
+                    return Some(Ok(QmlValue::Undefined));
+                }
+                "remove" => {
+                    let start = args
+                        .first()
+                        .and_then(QmlValue::as_f64)
+                        .unwrap_or(0.0)
+                        .max(0.0) as usize;
+                    let end = args
+                        .get(1)
+                        .and_then(QmlValue::as_f64)
+                        .unwrap_or(start as f64)
+                        .max(0.0) as usize;
+                    if !self.quick_bool(object, "readOnly", false) {
+                        let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                        self.ti_replace_range(object, lo, hi, "", false);
+                    }
+                    return Some(Ok(QmlValue::Undefined));
+                }
+                "positionToRectangle" => {
+                    let position = args
+                        .first()
+                        .and_then(QmlValue::as_f64)
+                        .unwrap_or_else(|| self.quick_int(object, "cursorPosition", 0) as f64)
+                        .max(0.0);
+                    let font_size = self
+                        .group_objects
+                        .get(&(object, "font".to_string()))
+                        .and_then(|group| self.get_property(*group, "pixelSize").ok())
+                        .and_then(|value| value.as_f64())
+                        .filter(|value| *value > 0.0)
+                        .unwrap_or(16.0);
+                    let char_width = (font_size * 0.6).max(1.0);
+                    let mut rect = BTreeMap::new();
+                    rect.insert("x".to_string(), QmlValue::Number(position * char_width));
+                    rect.insert("y".to_string(), QmlValue::Number(0.0));
+                    rect.insert("width".to_string(), QmlValue::Number(char_width));
+                    rect.insert("height".to_string(), QmlValue::Number((font_size * 1.2).max(1.0)));
+                    return Some(Ok(QmlValue::Map(rect)));
+                }
+                _ => {}
+            }
+        }
+        if type_name == "ItemGrabResult" && name == "saveToFile" {
+            return Some(Ok(QmlValue::Bool(true)));
+        }
+        match name {
+            "forceActiveFocus" => {
+                let reason = args.first().cloned();
+                self.force_active_focus(object, reason);
+                Some(Ok(QmlValue::Undefined))
+            }
+            "nextItemInFocusChain" => {
+                let forward = args.first().map(QmlValue::is_truthy).unwrap_or(true);
+                let next = self.next_item_in_focus_chain(object, forward);
+                Some(Ok(next.map(QmlValue::Object).unwrap_or(QmlValue::Null)))
+            }
+            "contains" => {
+                let x = args.first().and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let y = args.get(1).and_then(QmlValue::as_f64).unwrap_or(0.0);
+                Some(Ok(QmlValue::Bool(self.item_contains_point(object, x, y))))
+            }
+            "mapToItem" => {
+                let target = args.first().and_then(QmlValue::as_object);
+                let x = args.get(1).and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let y = args.get(2).and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let (mx, my) = self.map_point_to_item(object, target, x, y);
+                let mut map = BTreeMap::new();
+                map.insert("x".to_string(), QmlValue::Number(mx));
+                map.insert("y".to_string(), QmlValue::Number(my));
+                Some(Ok(QmlValue::Map(map)))
+            }
+            "mapFromItem" => {
+                let source = args.first().and_then(QmlValue::as_object);
+                let x = args.get(1).and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let y = args.get(2).and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let (mx, my) = self.map_point_from_item(object, source, x, y);
+                let mut map = BTreeMap::new();
+                map.insert("x".to_string(), QmlValue::Number(mx));
+                map.insert("y".to_string(), QmlValue::Number(my));
+                Some(Ok(QmlValue::Map(map)))
+            }
+            "childAt" => {
+                let x = args.first().and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let y = args.get(1).and_then(QmlValue::as_f64).unwrap_or(0.0);
+                let child = self.item_child_at(object, x, y);
+                Some(Ok(child.map(QmlValue::Object).unwrap_or(QmlValue::Null)))
+            }
+            "grabToImage" => {
+                let result = self.grab_item_to_image(object);
+                Some(Ok(QmlValue::Object(result)))
+            }
+            _ => None,
+        }
+    }
+}
