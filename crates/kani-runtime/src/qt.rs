@@ -133,8 +133,20 @@ pub fn install_qt_singleton(engine: &mut Engine) -> ObjectId {
         map.insert("name".into(), QmlValue::String("es_MX".into()));
         Ok(QmlValue::Map(map))
     });
-    engine.register_native_method(qt, "formatTime", |_engine, _object, _args| {
-        Ok(QmlValue::String("00:00".into()))
+    engine.register_native_method(qt, "formatTime", |engine, _object, args| {
+        let ms = resolve_date_ms(args.first(), engine.clock_ms());
+        let format = format_arg(args.get(1), "hh:mm:ss");
+        Ok(QmlValue::String(format_date_ms(ms, &format)))
+    });
+    engine.register_native_method(qt, "formatDate", |engine, _object, args| {
+        let ms = resolve_date_ms(args.first(), engine.clock_ms());
+        let format = format_arg(args.get(1), "yyyy-MM-dd");
+        Ok(QmlValue::String(format_date_ms(ms, &format)))
+    });
+    engine.register_native_method(qt, "formatDateTime", |engine, _object, args| {
+        let ms = resolve_date_ms(args.first(), engine.clock_ms());
+        let format = format_arg(args.get(1), "yyyy-MM-dd hh:mm:ss");
+        Ok(QmlValue::String(format_date_ms(ms, &format)))
     });
     qt
 }
@@ -422,4 +434,270 @@ fn hsl_to_rgb_unit(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
         _ => (c, 0.0, x),
     };
     (r + m, g + m, b + m)
+}
+
+
+fn format_arg(value: Option<&QmlValue>, default: &str) -> String {
+    match value {
+        Some(QmlValue::String(text)) if !text.is_empty() => text.clone(),
+        Some(QmlValue::String(_)) | Some(QmlValue::Null) | Some(QmlValue::Undefined) | None => {
+            default.to_string()
+        }
+        Some(other) => other.to_js_string(),
+    }
+}
+
+fn resolve_date_ms(value: Option<&QmlValue>, now_ms: f64) -> f64 {
+    match value {
+        Some(QmlValue::Map(map)) => map
+            .get("__date_ms")
+            .and_then(QmlValue::as_f64)
+            .filter(|ms| ms.is_finite())
+            .unwrap_or(f64::NAN),
+        Some(QmlValue::Number(ms)) if ms.is_finite() => *ms,
+        Some(QmlValue::String(text)) => parse_qt_date_string(text).unwrap_or(f64::NAN),
+        Some(QmlValue::Null) | Some(QmlValue::Undefined) | None => now_ms,
+        Some(other) => other.as_f64().unwrap_or(f64::NAN),
+    }
+}
+
+fn parse_qt_date_string(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    if let Ok(number) = trimmed.parse::<f64>() {
+        return number.is_finite().then_some(number);
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i64 = trimmed[0..4].parse().ok()?;
+    let month: i64 = trimmed[5..7].parse().ok()?;
+    let day: f64 = trimmed[8..10].parse().ok()?;
+    let mut hours = 0.0f64;
+    let mut minutes = 0.0f64;
+    let mut seconds = 0.0f64;
+    let mut millis = 0.0f64;
+    if bytes.len() > 10 && (bytes[10] == b'T' || bytes[10] == b't' || bytes[10] == b' ') {
+        let time_part = trimmed[11..].trim_end_matches(['Z', 'z']);
+        let mut pieces = time_part.split(':');
+        if let Some(hour) = pieces.next() {
+            hours = hour.parse().ok()?;
+        }
+        if let Some(minute) = pieces.next() {
+            minutes = minute.parse().ok()?;
+        }
+        if let Some(second) = pieces.next() {
+            if let Some((whole, frac)) = second.split_once('.') {
+                seconds = whole.parse().ok()?;
+                let digits: String = frac.chars().take(3).collect();
+                let padded = format!("{digits:0<3}");
+                millis = padded.parse().ok()?;
+            } else {
+                seconds = second.parse().ok()?;
+            }
+        }
+    }
+    Some(qt_date_parts_to_ms(year, month - 1, day, hours, minutes, seconds, millis))
+}
+
+fn qt_date_parts_to_ms(
+    year: i64,
+    month_index: i64,
+    day: f64,
+    hours: f64,
+    minutes: f64,
+    seconds: f64,
+    millis: f64,
+) -> f64 {
+    let total_months = year * 12 + month_index;
+    let normalized_year = total_months.div_euclid(12);
+    let normalized_month = total_months.rem_euclid(12) + 1;
+    let days = qt_days_from_civil(normalized_year, normalized_month, 1) as f64 + (day - 1.0);
+    days * 86_400_000.0
+        + hours * 3_600_000.0
+        + minutes * 60_000.0
+        + seconds * 1000.0
+        + millis
+}
+
+fn qt_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn qt_civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+struct QtDateParts {
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    millis: u32,
+    weekday: u32,
+}
+
+fn qt_date_parts(ms: f64) -> QtDateParts {
+    let total = ms.floor() as i64;
+    let days = total.div_euclid(86_400_000);
+    let day_ms = total.rem_euclid(86_400_000);
+    let (year, month, day) = qt_civil_from_days(days);
+    let hour = (day_ms / 3_600_000) as u32;
+    let minute = ((day_ms % 3_600_000) / 60_000) as u32;
+    let second = ((day_ms % 60_000) / 1000) as u32;
+    let millis = (day_ms % 1000) as u32;
+    let weekday = (days + 4).rem_euclid(7) as u32;
+    QtDateParts {
+        year,
+        month: month.max(1) as u32,
+        day: day.max(1) as u32,
+        hour,
+        minute,
+        second,
+        millis,
+        weekday,
+    }
+}
+
+fn format_date_ms(ms: f64, format: &str) -> String {
+    if !ms.is_finite() {
+        return String::new();
+    }
+    let parts = qt_date_parts(ms);
+    let has_ampm = format.contains("AP") || format.contains("ap");
+    let month_names = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let month_short = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let weekday_names = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let weekday_short = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let hour12 = {
+        let h = parts.hour % 12;
+        if h == 0 { 12 } else { h }
+    };
+    let mut out = String::new();
+    let chars: Vec<char> = format.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\'' {
+            i += 1;
+            if i < chars.len() && chars[i] == '\'' {
+                out.push('\'');
+                i += 1;
+                continue;
+            }
+            while i < chars.len() && chars[i] != '\'' {
+                out.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let remaining: String = chars[i..].iter().collect();
+        let token = [
+            "yyyy", "MMMM", "dddd", "MMM", "ddd", "zzz", "AP", "ap", "yy", "MM", "dd", "hh",
+            "HH", "mm", "ss", "M", "d", "h", "H", "m", "s",
+        ]
+        .into_iter()
+        .find(|token| remaining.starts_with(token));
+        let consumed;
+        if let Some(token) = token {
+            consumed = token.chars().count();
+            match token {
+                "yyyy" => out.push_str(&format!("{:04}", parts.year)),
+                "yy" => out.push_str(&format!("{:02}", parts.year.rem_euclid(100))),
+                "MMMM" => out.push_str(
+                    month_names
+                        .get((parts.month as usize).saturating_sub(1))
+                        .copied()
+                        .unwrap_or(""),
+                ),
+                "MMM" => out.push_str(
+                    month_short
+                        .get((parts.month as usize).saturating_sub(1))
+                        .copied()
+                        .unwrap_or(""),
+                ),
+                "MM" => out.push_str(&format!("{:02}", parts.month)),
+                "M" => out.push_str(&format!("{}", parts.month)),
+                "dddd" => out.push_str(
+                    weekday_names
+                        .get(parts.weekday as usize)
+                        .copied()
+                        .unwrap_or(""),
+                ),
+                "ddd" => out.push_str(
+                    weekday_short
+                        .get(parts.weekday as usize)
+                        .copied()
+                        .unwrap_or(""),
+                ),
+                "dd" => out.push_str(&format!("{:02}", parts.day)),
+                "d" => out.push_str(&format!("{}", parts.day)),
+                "AP" => out.push_str(if parts.hour >= 12 { "PM" } else { "AM" }),
+                "ap" => out.push_str(if parts.hour >= 12 { "pm" } else { "am" }),
+                "hh" => {
+                    let hour = if has_ampm { hour12 } else { parts.hour };
+                    out.push_str(&format!("{hour:02}"));
+                }
+                "h" => {
+                    let hour = if has_ampm { hour12 } else { parts.hour };
+                    out.push_str(&format!("{hour}"));
+                }
+                "HH" => out.push_str(&format!("{:02}", parts.hour)),
+                "H" => out.push_str(&format!("{}", parts.hour)),
+                "mm" => out.push_str(&format!("{:02}", parts.minute)),
+                "m" => out.push_str(&format!("{}", parts.minute)),
+                "ss" => out.push_str(&format!("{:02}", parts.second)),
+                "s" => out.push_str(&format!("{}", parts.second)),
+                "zzz" => out.push_str(&format!("{:03}", parts.millis)),
+                _ => {}
+            }
+        } else {
+            out.push(chars[i]);
+            consumed = 1;
+        }
+        i += consumed;
+    }
+    out
 }

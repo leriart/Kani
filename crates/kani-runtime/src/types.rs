@@ -6,9 +6,12 @@
 //! Layout, Timer, ...) are preserved.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
-use qml_runtime::{Engine, QmlValue, TypeMetadata};
+use qml_runtime::{Engine, ObjectId, QmlValue, TypeMetadata};
 use qml_syntax::PropertyKind;
+
+use crate::state::{LoadedFont, SharedState};
 
 pub fn coerce_kind(kind: PropertyKind) -> QmlValue {
     QmlValue::default_for_kind(kind)
@@ -771,50 +774,108 @@ pub fn register_qtquick_types(engine: &mut Engine) {
             ("color", PropertyKind::Color, QmlValue::String("black".into())),
         ],
     );
-    with_props(
-        engine,
-        "TextMetrics",
-        &[
-            ("text", PropertyKind::String, QmlValue::String(String::new())),
-            ("font", PropertyKind::Var, QmlValue::Undefined),
-            ("width", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("height", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("advanceWidth", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("boundingRect", PropertyKind::Var, QmlValue::Undefined),
-            ("elide", PropertyKind::Int, QmlValue::Number(0.0)),
-            ("elideWidth", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("truncated", PropertyKind::Bool, QmlValue::Bool(false)),
-            ("horizontalAlignment", PropertyKind::Int, QmlValue::Number(0.0)),
-        ],
-    );
-    with_props(
-        engine,
-        "FontLoader",
-        &[
-            ("source", PropertyKind::String, QmlValue::String(String::new())),
-            ("status", PropertyKind::Int, QmlValue::Number(0.0)),
-            ("name", PropertyKind::String, QmlValue::String(String::new())),
-        ],
-    );
-    with_props(
-        engine,
-        "FontMetrics",
-        &[
-            ("font", PropertyKind::Var, QmlValue::Undefined),
-            ("height", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("ascent", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("descent", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("leading", PropertyKind::Real, QmlValue::Number(0.0)),
-        ],
-    );
-    with_props(
-        engine,
-        "IntValidator",
-        &[
-            ("bottom", PropertyKind::Int, QmlValue::Number(i32::MIN as f64)),
-            ("top", PropertyKind::Int, QmlValue::Number(i32::MAX as f64)),
-        ],
-    );
+    mutate_type(engine, "TextMetrics", |meta| {
+        let zero_rect = QmlValue::Map(
+            [
+                ("x", QmlValue::Number(0.0)),
+                ("y", QmlValue::Number(0.0)),
+                ("width", QmlValue::Number(0.0)),
+                ("height", QmlValue::Number(0.0)),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        );
+        for (name, kind, default, readonly) in [
+            ("text", PropertyKind::String, QmlValue::String(String::new()), false),
+            ("font", PropertyKind::Var, default_font_map(), false),
+            ("width", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("height", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("advanceWidth", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("advanceHeight", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("boundingRect", PropertyKind::Var, zero_rect.clone(), true),
+            ("tightBoundingRect", PropertyKind::Var, zero_rect, true),
+            ("elide", PropertyKind::Int, QmlValue::Number(0.0), false),
+            ("elideWidth", PropertyKind::Real, QmlValue::Number(0.0), false),
+            ("elidedText", PropertyKind::String, QmlValue::String(String::new()), true),
+            ("truncated", PropertyKind::Bool, QmlValue::Bool(false), true),
+            ("horizontalAlignment", PropertyKind::Int, QmlValue::Number(0.0), false),
+        ] {
+            add_prop(meta, name, kind, default, readonly);
+        }
+    });
+    mutate_type(engine, "FontLoader", |meta| {
+        for (name, kind, default, readonly) in [
+            ("source", PropertyKind::String, QmlValue::String(String::new()), false),
+            ("status", PropertyKind::Int, QmlValue::Number(0.0), true),
+            ("name", PropertyKind::String, QmlValue::String(String::new()), true),
+        ] {
+            add_prop(meta, name, kind, default, readonly);
+        }
+    });
+    mutate_type(engine, "FontMetrics", |meta| {
+        for (name, kind, default, readonly) in [
+            ("font", PropertyKind::Var, default_font_map(), false),
+            ("height", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("ascent", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("descent", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("leading", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("averageCharacterWidth", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("lineSpacing", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("underlinePosition", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("overlinePosition", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("strikeOutPosition", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("lineWidth", PropertyKind::Real, QmlValue::Number(0.0), true),
+        ] {
+            add_prop(meta, name, kind, default, readonly);
+        }
+        for method in [
+            "advanceWidth",
+            "horizontalAdvance",
+            "boundingRect",
+            "tightBoundingRect",
+            "elidedText",
+        ] {
+            if !meta.methods.iter().any(|m| m.name == method) {
+                meta.methods.push(qml_runtime::MethodMeta {
+                    name: method.into(),
+                    params: vec![],
+                    description: String::new(),
+                });
+            }
+        }
+    });
+    mutate_type(engine, "IntValidator", |meta| {
+        for (name, kind, default, readonly) in [
+            ("bottom", PropertyKind::Int, QmlValue::Number(i32::MIN as f64), false),
+            ("top", PropertyKind::Int, QmlValue::Number(i32::MAX as f64), false),
+            ("locale", PropertyKind::Var, QmlValue::Undefined, false),
+        ] {
+            add_prop(meta, name, kind, default, readonly);
+        }
+        for method in ["validate", "hasPartial"] {
+            if !meta.methods.iter().any(|m| m.name == method) {
+                meta.methods.push(qml_runtime::MethodMeta {
+                    name: method.into(),
+                    params: if method == "validate" || method == "hasPartial" {
+                        vec!["input".into()]
+                    } else {
+                        vec![]
+                    },
+                    description: String::new(),
+                });
+            }
+        }
+    });
+    mutate_type(engine, "TextInput", |meta| {
+        add_prop(
+            meta,
+            "acceptableInput",
+            PropertyKind::Bool,
+            QmlValue::Bool(true),
+            true,
+        );
+    });
     with_props(
         engine,
         "Matrix4x4",
@@ -1025,6 +1086,25 @@ pub fn register_qtquick_types(engine: &mut Engine) {
         ],
     );
     // Enum namespaces used directly from QML bindings.
+    install_enum(
+        engine,
+        "FontLoader",
+        &[
+            ("Null", 0.0),
+            ("Loading", 1.0),
+            ("Ready", 2.0),
+            ("Error", 3.0),
+        ],
+    );
+    install_enum(
+        engine,
+        "IntValidator",
+        &[
+            ("Acceptable", 0.0),
+            ("Intermediate", 1.0),
+            ("Invalid", 2.0),
+        ],
+    );
     install_enum(
         engine,
         "Font",
@@ -1387,5 +1467,804 @@ pub fn register_qtquick_native_hooks(engine: &mut Engine) {
             QmlValue::Number(engine.clock_ms()),
         );
         let _ = engine.set_property(object, "date", QmlValue::Map(date));
+    });
+}
+
+
+const FONT_LOADER_NULL: f64 = 0.0;
+const FONT_LOADER_READY: f64 = 2.0;
+const FONT_LOADER_ERROR: f64 = 3.0;
+
+fn default_font_map() -> QmlValue {
+    let mut map = BTreeMap::new();
+    map.insert("family".into(), QmlValue::String("sans-serif".into()));
+    map.insert("pixelSize".into(), QmlValue::Number(16.0));
+    map.insert("pointSize".into(), QmlValue::Number(-1.0));
+    map.insert("weight".into(), QmlValue::Number(400.0));
+    map.insert("bold".into(), QmlValue::Bool(false));
+    map.insert("italic".into(), QmlValue::Bool(false));
+    map.insert("letterSpacing".into(), QmlValue::Number(0.0));
+    map.insert("wordSpacing".into(), QmlValue::Number(0.0));
+    map.insert("capitalization".into(), QmlValue::Number(0.0));
+    QmlValue::Map(map)
+}
+
+fn metric_number(value: Option<&QmlValue>) -> Option<f64> {
+    match value? {
+        QmlValue::Number(number) if number.is_finite() => Some(*number),
+        QmlValue::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
+        QmlValue::String(text) => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+fn metric_bool(value: Option<&QmlValue>) -> bool {
+    match value {
+        Some(QmlValue::Bool(flag)) => *flag,
+        Some(QmlValue::Number(number)) => *number != 0.0,
+        Some(QmlValue::String(text)) => text == "true" || text == "1",
+        _ => false,
+    }
+}
+
+fn metric_string(value: Option<&QmlValue>) -> String {
+    value
+        .map(QmlValue::to_js_string)
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone)]
+struct FontSpec {
+    pixel_size: f64,
+    weight: f64,
+    italic: bool,
+    letter_spacing: f64,
+    word_spacing: f64,
+    mono: bool,
+}
+
+impl Default for FontSpec {
+    fn default() -> Self {
+        Self::from_parts(
+            String::new(),
+            Some(16.0),
+            Some(-1.0),
+            Some(400.0),
+            false,
+            false,
+            Some(0.0),
+            Some(0.0),
+        )
+    }
+}
+
+impl FontSpec {
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        family: String,
+        pixel_size: Option<f64>,
+        point_size: Option<f64>,
+        weight: Option<f64>,
+        bold: bool,
+        italic: bool,
+        letter_spacing: Option<f64>,
+        word_spacing: Option<f64>,
+    ) -> Self {
+        let pixel_size = pixel_size
+            .filter(|size| *size > 0.0)
+            .or_else(|| {
+                point_size
+                    .filter(|size| *size > 0.0)
+                    .map(|size| size * 4.0 / 3.0)
+            })
+            .unwrap_or(16.0);
+        let weight = weight
+            .filter(|weight| (100.0..=900.0).contains(weight))
+            .unwrap_or(if bold { 700.0 } else { 400.0 });
+        let lower = family.to_ascii_lowercase();
+        let mono = lower.contains("mono")
+            || lower.contains("code")
+            || lower.contains("consol")
+            || lower.contains("courier")
+            || lower.contains("fixed");
+        Self {
+            pixel_size,
+            weight,
+            italic,
+            letter_spacing: letter_spacing.unwrap_or(0.0),
+            word_spacing: word_spacing.unwrap_or(0.0),
+            mono,
+        }
+    }
+
+    fn from_args(args: &[QmlValue], start: usize) -> Self {
+        let family = metric_string(args.get(start));
+        let pixel_size = metric_number(args.get(start + 1));
+        let point_size = metric_number(args.get(start + 2));
+        let weight = metric_number(args.get(start + 3));
+        let bold = metric_bool(args.get(start + 4));
+        let italic = metric_bool(args.get(start + 5));
+        let letter_spacing = metric_number(args.get(start + 6));
+        let word_spacing = metric_number(args.get(start + 7));
+        Self::from_parts(
+            family,
+            pixel_size,
+            point_size,
+            weight,
+            bold,
+            italic,
+            letter_spacing,
+            word_spacing,
+        )
+    }
+
+    fn from_object(engine: &Engine, id: ObjectId) -> Self {
+        let get = |name: &str| engine.get_property(id, name).ok();
+        let family = get("family").map(|v| v.to_js_string()).unwrap_or_default();
+        let pixel_size = metric_number(get("pixelSize").as_ref());
+        let point_size = metric_number(get("pointSize").as_ref());
+        let bold_value = get("bold");
+        let bold = metric_bool(bold_value.as_ref());
+        let weight = metric_number(get("weight").as_ref());
+        let italic_value = get("italic");
+        let italic = metric_bool(italic_value.as_ref());
+        let letter_spacing = metric_number(get("letterSpacing").as_ref());
+        let word_spacing = metric_number(get("wordSpacing").as_ref());
+        Self::from_parts(
+            family,
+            pixel_size,
+            point_size,
+            weight,
+            bold,
+            italic,
+            letter_spacing,
+            word_spacing,
+        )
+    }
+
+    fn from_map(map: &BTreeMap<String, QmlValue>) -> Self {
+        let family = map
+            .get("family")
+            .map(QmlValue::to_js_string)
+            .unwrap_or_default();
+        let pixel_size = metric_number(map.get("pixelSize"));
+        let point_size = metric_number(map.get("pointSize"));
+        let bold = metric_bool(map.get("bold"));
+        let weight = metric_number(map.get("weight"));
+        let italic = metric_bool(map.get("italic"));
+        let letter_spacing = metric_number(map.get("letterSpacing"));
+        let word_spacing = metric_number(map.get("wordSpacing"));
+        Self::from_parts(
+            family,
+            pixel_size,
+            point_size,
+            weight,
+            bold,
+            italic,
+            letter_spacing,
+            word_spacing,
+        )
+    }
+}
+
+fn font_from_property(engine: &Engine, object: ObjectId, property: &str) -> FontSpec {
+    match engine.get_property(object, property).ok() {
+        Some(QmlValue::Object(id)) => FontSpec::from_object(engine, id),
+        Some(QmlValue::Map(map)) => FontSpec::from_map(&map),
+        _ => FontSpec::default(),
+    }
+}
+
+fn font_fields_expr() -> &'static str {
+    r#"font, (font ? font.family : ""), (font ? font.pixelSize : 16), (font ? font.pointSize : -1), (font ? font.weight : 400), (font ? font.bold : false), (font ? font.italic : false), (font ? font.letterSpacing : 0), (font ? font.wordSpacing : 0)"#
+}
+
+fn glyph_advance(ch: char, font: &FontSpec) -> f64 {
+    let em = font.pixel_size.max(1.0);
+    let factor = if font.mono {
+        0.6
+    } else if ch == ' ' {
+        0.30
+    } else if ch == '\t' {
+        1.20
+    } else if ch.is_ascii_digit() {
+        0.56
+    } else if matches!(
+        ch,
+        'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '\'' | '|' | '`'
+    ) {
+        0.28
+    } else if matches!(ch, 'm' | 'w' | 'M' | 'W' | '@' | '#' | '%' | '&') {
+        0.85
+    } else if ch.is_ascii_uppercase() {
+        0.64
+    } else if ch.is_ascii_lowercase() {
+        0.50
+    } else if ch.is_ascii_punctuation() {
+        0.35
+    } else if (ch as u32) > 0x2E80 {
+        1.0
+    } else {
+        0.55
+    };
+    let weight = if font.weight >= 600.0 { 1.04 } else { 1.0 };
+    let slant = if font.italic { 1.01 } else { 1.0 };
+    let mut advance = em * factor * weight * slant + font.letter_spacing;
+    if ch == ' ' {
+        advance += font.word_spacing;
+    }
+    advance.max(0.0)
+}
+
+fn text_line_width(line: &str, font: &FontSpec) -> f64 {
+    line.chars().map(|ch| glyph_advance(ch, font)).sum()
+}
+
+fn advance_width(text: &str, font: &FontSpec) -> f64 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    text.split('\n')
+        .map(|line| text_line_width(line.trim_end_matches('\r'), font))
+        .fold(0.0, f64::max)
+}
+
+fn font_line_height(font: &FontSpec) -> f64 {
+    font.pixel_size.max(1.0) * 1.2
+}
+
+fn advance_height(text: &str, font: &FontSpec) -> f64 {
+    let lines = if text.is_empty() {
+        1
+    } else {
+        text.split('\n').count().max(1)
+    };
+    lines as f64 * font_line_height(font)
+}
+
+fn rect_map(width: f64, height: f64) -> QmlValue {
+    let mut map = BTreeMap::new();
+    map.insert("x".into(), QmlValue::Number(0.0));
+    map.insert("y".into(), QmlValue::Number(0.0));
+    map.insert("width".into(), QmlValue::Number(width.max(0.0)));
+    map.insert("height".into(), QmlValue::Number(height.max(0.0)));
+    QmlValue::Map(map)
+}
+
+fn elide_text(text: &str, mode: i32, max_width: f64, font: &FontSpec) -> String {
+    if mode == 0 || max_width <= 0.0 || text.is_empty() {
+        return text.to_string();
+    }
+    let flat = text.replace('\n', " ");
+    if advance_width(&flat, font) <= max_width {
+        return flat;
+    }
+    let ellipsis = "…";
+    let budget = max_width - text_line_width(ellipsis, font);
+    if budget <= 0.0 {
+        return ellipsis.to_string();
+    }
+    let chars: Vec<char> = flat.chars().collect();
+    match mode {
+        1 => {
+            let mut out = String::new();
+            let mut used = 0.0;
+            for ch in chars {
+                let width = glyph_advance(ch, font);
+                if used + width > budget {
+                    break;
+                }
+                used += width;
+                out.push(ch);
+            }
+            out.push_str(ellipsis);
+            out
+        }
+        2 => {
+            let mut suffix = Vec::new();
+            let mut used = 0.0;
+            for ch in chars.iter().rev() {
+                let width = glyph_advance(*ch, font);
+                if used + width > budget {
+                    break;
+                }
+                used += width;
+                suffix.push(*ch);
+            }
+            suffix.reverse();
+            let mut out = String::from(ellipsis);
+            out.extend(suffix);
+            out
+        }
+        3 => {
+            let mut left = String::new();
+            let mut left_width = 0.0;
+            let mut li = 0;
+            while li < chars.len() {
+                let width = glyph_advance(chars[li], font);
+                if left_width + width > budget * 0.5 {
+                    break;
+                }
+                left_width += width;
+                left.push(chars[li]);
+                li += 1;
+            }
+            let mut right = Vec::new();
+            let mut right_width = 0.0;
+            let mut ri = chars.len();
+            while ri > li {
+                let width = glyph_advance(chars[ri - 1], font);
+                if left_width + right_width + width > budget {
+                    break;
+                }
+                right_width += width;
+                right.push(chars[ri - 1]);
+                ri -= 1;
+            }
+            right.reverse();
+            left.push_str(ellipsis);
+            left.extend(right);
+            left
+        }
+        _ => flat,
+    }
+}
+
+fn font_metric_value(kind: &str, font: &FontSpec) -> QmlValue {
+    let height = font_line_height(font);
+    let ascent = height * 0.8;
+    let descent = height - ascent;
+    let leading = font.pixel_size * 0.15;
+    let value = match kind {
+        "height" => height,
+        "ascent" => ascent,
+        "descent" => descent,
+        "leading" => leading,
+        "averageCharacterWidth" => font.pixel_size * if font.mono { 0.6 } else { 0.55 },
+        "lineSpacing" => height + leading,
+        "underlinePosition" => (font.pixel_size * 0.1).max(1.0),
+        "overlinePosition" => ascent + leading,
+        "strikeOutPosition" => ascent * 0.5,
+        "lineWidth" => (font.pixel_size / 16.0).max(1.0),
+        _ => 0.0,
+    };
+    QmlValue::Number(value.max(0.0))
+}
+
+fn text_metric_value(
+    kind: &str,
+    text: &str,
+    elide: i32,
+    elide_width: f64,
+    font: &FontSpec,
+) -> QmlValue {
+    let width = advance_width(text, font);
+    let height = advance_height(text, font);
+    match kind {
+        "width" => QmlValue::Number(width),
+        "height" => QmlValue::Number(height),
+        "advanceWidth" => QmlValue::Number(width),
+        "advanceHeight" => QmlValue::Number(height),
+        "boundingRect" | "tightBoundingRect" => rect_map(width, height),
+        "elidedText" => QmlValue::String(elide_text(text, elide, elide_width, font)),
+        "truncated" => QmlValue::Bool(
+            elide != 0
+                && elide_width > 0.0
+                && elide_text(text, elide, elide_width, font) != text,
+        ),
+        _ => QmlValue::Undefined,
+    }
+}
+
+fn int_validator_state(bottom: i64, top: i64, input: &str) -> f64 {
+    let text = input;
+    if text.is_empty() {
+        return 1.0; // Intermediate
+    }
+    if text.trim() != text {
+        return 2.0; // Invalid
+    }
+    if text == "+" || text == "-" {
+        return if text == "-" && bottom < 0 { 1.0 } else { 2.0 };
+    }
+    let negative = text.starts_with('-');
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if digits.is_empty() || digits.chars().any(|ch| !ch.is_ascii_digit()) {
+        return 2.0;
+    }
+    let parsed = match text.parse::<i64>() {
+        Ok(value) => value,
+        Err(_) => return 2.0,
+    };
+    if parsed >= bottom && parsed <= top {
+        return 0.0; // Acceptable
+    }
+    // A value outside the range is still a plausible prefix if appending
+    // digits could bring it into [bottom, top].
+    let can_prefix = if parsed < bottom {
+        if negative {
+            parsed.saturating_mul(10) <= top && parsed.saturating_mul(10) >= bottom
+        } else {
+            let candidate = parsed.saturating_mul(10);
+            candidate >= bottom && candidate <= top
+        }
+    } else {
+        // parsed > top
+        if negative {
+            let candidate = parsed.saturating_mul(10);
+            candidate >= bottom && candidate <= top
+        } else {
+            false
+        }
+    };
+    if can_prefix {
+        1.0
+    } else {
+        2.0
+    }
+}
+
+fn decode_percent(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let hex = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn source_to_path(source: &str) -> String {
+    let trimmed = source.trim();
+    let without_scheme = if let Some(rest) = trimmed.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            format!("/{rest}")
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("file:") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    decode_percent(&without_scheme)
+}
+
+fn resolve_font_path(engine: &Engine, source: &str) -> PathBuf {
+    let decoded = source_to_path(source);
+    let raw = PathBuf::from(&decoded);
+    if raw.is_absolute() {
+        return raw;
+    }
+    let mut candidates = Vec::new();
+    if let Some(base) = engine.current_base_dir() {
+        candidates.push(base.join(&raw));
+    }
+    if let Some(root) = engine.shell_root() {
+        candidates.push(root.join(&raw));
+    }
+    candidates.push(raw.clone());
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(&raw));
+    }
+    candidates
+        .iter()
+        .find(|path| path.is_file())
+        .cloned()
+        .unwrap_or(raw)
+}
+
+fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset + 2)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes([
+        slice[0], slice[1], slice[2], slice[3],
+    ]))
+}
+
+fn decode_utf16_be(bytes: &[u8]) -> String {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        units.push(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        i += 2;
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn font_name_table_family(bytes: &[u8], table_offset: usize, table_len: usize) -> Option<String> {
+    let end = table_offset.saturating_add(table_len).min(bytes.len());
+    if table_offset + 6 > end {
+        return None;
+    }
+    let count = read_u16_be(bytes, table_offset + 2)? as usize;
+    let string_offset = table_offset + read_u16_be(bytes, table_offset + 4)? as usize;
+    let mut best: Option<(u8, String)> = None;
+    for index in 0..count {
+        let record = table_offset + 6 + index * 12;
+        if record + 12 > end {
+            break;
+        }
+        let platform = read_u16_be(bytes, record)?;
+        let encoding = read_u16_be(bytes, record + 2)?;
+        let language = read_u16_be(bytes, record + 4)?;
+        let name_id = read_u16_be(bytes, record + 6)?;
+        let length = read_u16_be(bytes, record + 8)? as usize;
+        let offset = read_u16_be(bytes, record + 10)? as usize;
+        if name_id != 1 && name_id != 4 {
+            continue;
+        }
+        let start = string_offset.saturating_add(offset);
+        let Some(raw) = bytes.get(start..start.saturating_add(length)) else {
+            continue;
+        };
+        let decoded = if platform == 3 || platform == 0 {
+            decode_utf16_be(raw)
+        } else if platform == 1 && encoding == 0 {
+            raw.iter().map(|byte| *byte as char).collect::<String>()
+        } else {
+            String::from_utf8_lossy(raw).into_owned()
+        };
+        let decoded = decoded.trim_matches('\0').trim().to_string();
+        if decoded.is_empty() {
+            continue;
+        }
+        let priority = match (name_id, platform, language) {
+            (1, 3, 0x0409) => 0,
+            (1, 3, _) => 1,
+            (1, 0, _) => 2,
+            (1, 1, 0) => 3,
+            (1, 1, _) => 4,
+            (4, 3, 0x0409) => 5,
+            _ => 6,
+        };
+        if best.as_ref().is_none_or(|(best_priority, _)| priority < *best_priority) {
+            best = Some((priority, decoded));
+            if priority == 0 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+fn font_family_from_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let magic = &bytes[0..4];
+    let valid = magic == [0x00, 0x01, 0x00, 0x00]
+        || magic == b"OTTO"
+        || magic == b"true"
+        || magic == b"typ1";
+    if !valid {
+        return None;
+    }
+    let num_tables = read_u16_be(bytes, 4)? as usize;
+    for index in 0..num_tables {
+        let record = 12 + index * 16;
+        if record + 16 > bytes.len() {
+            break;
+        }
+        if &bytes[record..record + 4] == b"name" {
+            let offset = read_u32_be(bytes, record + 8)? as usize;
+            let length = read_u32_be(bytes, record + 12)? as usize;
+            return font_name_table_family(bytes, offset, length);
+        }
+    }
+    None
+}
+
+fn load_font_source(
+    engine: &Engine,
+    shared: &SharedState,
+    source: &str,
+) -> (f64, String) {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return (FONT_LOADER_NULL, String::new());
+    }
+    let decoded = source_to_path(trimmed);
+    let path = resolve_font_path(engine, trimmed);
+    let path_key = path.to_string_lossy().into_owned();
+    let virtual_bytes = {
+        let state = shared.borrow();
+        state
+            .files
+            .get(trimmed)
+            .or_else(|| state.files.get(&decoded))
+            .or_else(|| state.files.get(&path_key))
+            .cloned()
+    };
+    let bytes = virtual_bytes.or_else(|| std::fs::read(&path).ok());
+    let Some(bytes) = bytes else {
+        return (FONT_LOADER_ERROR, String::new());
+    };
+    let name_from_meta = font_family_from_bytes(&bytes);
+    let stem = path
+        .file_stem()
+        .or_else(|| Path::new(&decoded).file_stem())
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| trimmed.to_string());
+    let name = name_from_meta.unwrap_or(stem);
+    shared.borrow_mut().fonts.insert(
+        path_key,
+        LoadedFont {
+            name: name.clone(),
+            source: trimmed.to_string(),
+            bytes,
+        },
+    );
+    (FONT_LOADER_READY, name)
+}
+
+/// Install native behavior for QtQuick text/font metrics, FontLoader,
+/// IntValidator and TextInput validation.
+pub(crate) fn register_qtquick_metric_hooks(engine: &mut Engine, shared: SharedState) {
+    engine.install_native_function("__kani_text_metric", |_engine, args| {
+        let kind = metric_string(args.first());
+        let text = metric_string(args.get(1));
+        let elide = metric_number(args.get(2)).unwrap_or(0.0).round() as i32;
+        let elide_width = metric_number(args.get(3)).unwrap_or(0.0);
+        let font = FontSpec::from_args(args, 6);
+        Ok(text_metric_value(&kind, &text, elide, elide_width, &font))
+    });
+    engine.install_native_function("__kani_font_metric", |_engine, args| {
+        let kind = metric_string(args.first());
+        let font = FontSpec::from_args(args, 2);
+        Ok(font_metric_value(&kind, &font))
+    });
+
+    engine.register_native_factory("TextMetrics", |engine, object| {
+        let fields = font_fields_expr();
+        for property in [
+            "width",
+            "height",
+            "advanceWidth",
+            "advanceHeight",
+            "boundingRect",
+            "tightBoundingRect",
+            "elidedText",
+            "truncated",
+        ] {
+            let expression = format!(
+                "__kani_text_metric(\"{property}\", text, elide, elideWidth, horizontalAlignment, {fields})"
+            );
+            let _ = engine.add_binding(object, property, expression);
+        }
+    });
+
+    engine.register_native_factory("FontMetrics", |engine, object| {
+        let fields = font_fields_expr();
+        for property in [
+            "height",
+            "ascent",
+            "descent",
+            "leading",
+            "averageCharacterWidth",
+            "lineSpacing",
+            "underlinePosition",
+            "overlinePosition",
+            "strikeOutPosition",
+            "lineWidth",
+        ] {
+            let expression = format!("__kani_font_metric(\"{property}\", {fields})");
+            let _ = engine.add_binding(object, property, expression);
+        }
+        for method in ["advanceWidth", "horizontalAdvance"] {
+            engine.register_native_method(object, method, move |engine, object, args| {
+                let font = font_from_property(engine, object, "font");
+                let text = metric_string(args.first());
+                Ok(QmlValue::Number(advance_width(&text, &font)))
+            });
+        }
+        for method in ["boundingRect", "tightBoundingRect"] {
+            engine.register_native_method(object, method, move |engine, object, args| {
+                let font = font_from_property(engine, object, "font");
+                let text = metric_string(args.first());
+                Ok(rect_map(
+                    advance_width(&text, &font),
+                    advance_height(&text, &font),
+                ))
+            });
+        }
+        engine.register_native_method(object, "elidedText", move |engine, object, args| {
+            let font = font_from_property(engine, object, "font");
+            let text = metric_string(args.first());
+            let mode = metric_number(args.get(1)).unwrap_or(0.0).round() as i32;
+            let width = metric_number(args.get(2)).unwrap_or(0.0);
+            Ok(QmlValue::String(elide_text(&text, mode, width, &font)))
+        });
+    });
+
+    engine.register_native_factory("IntValidator", |engine, object| {
+        engine.register_native_method(object, "validate", |engine, object, args| {
+            let bottom = engine
+                .get_property(object, "bottom")
+                .ok()
+                .and_then(|value| metric_number(Some(&value)))
+                .unwrap_or(i32::MIN as f64)
+                .trunc() as i64;
+            let top = engine
+                .get_property(object, "top")
+                .ok()
+                .and_then(|value| metric_number(Some(&value)))
+                .unwrap_or(i32::MAX as f64)
+                .trunc() as i64;
+            let input = metric_string(args.first());
+            let (bottom, top) = if bottom <= top {
+                (bottom, top)
+            } else {
+                (top, bottom)
+            };
+            Ok(QmlValue::Number(int_validator_state(bottom, top, &input)))
+        });
+        engine.register_native_method(object, "hasPartial", |engine, object, args| {
+            let bottom = engine
+                .get_property(object, "bottom")
+                .ok()
+                .and_then(|value| metric_number(Some(&value)))
+                .unwrap_or(i32::MIN as f64)
+                .trunc() as i64;
+            let top = engine
+                .get_property(object, "top")
+                .ok()
+                .and_then(|value| metric_number(Some(&value)))
+                .unwrap_or(i32::MAX as f64)
+                .trunc() as i64;
+            let input = metric_string(args.first());
+            let (bottom, top) = if bottom <= top {
+                (bottom, top)
+            } else {
+                (top, bottom)
+            };
+            Ok(QmlValue::Bool(
+                int_validator_state(bottom, top, &input).round() as i32 == 1,
+            ))
+        });
+    });
+
+    engine.register_native_factory("TextInput", |engine, object| {
+        let _ = engine.add_binding(
+            object,
+            "acceptableInput",
+            "validator ? (validator.validate ? (validator.bottom === validator.bottom && validator.top === validator.top && validator.validate(text) === 0) : true) : true",
+        );
+    });
+
+    engine.register_native_factory("FontLoader", move |engine, object| {
+        let shared = shared.clone();
+        engine.register_native_property_listener(
+            object,
+            "source",
+            move |engine, object, _name, value| {
+                let source = value.to_js_string();
+                let (status, name) = load_font_source(engine, &shared, &source);
+                let _ = engine.set_property(object, "status", QmlValue::Number(status));
+                let _ = engine.set_property(object, "name", QmlValue::String(name));
+            },
+        );
     });
 }

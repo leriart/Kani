@@ -87,6 +87,7 @@ impl Runtime {
         kani_shell::register_engine_types(&mut engine);
         types::register_qtquick_types(&mut engine);
         types::register_qtquick_native_hooks(&mut engine);
+        types::register_qtquick_metric_hooks(&mut engine, shared.clone());
         quickshell::install_quickshell_types(&mut engine);
         io::install_io_types(&mut engine);
         services::install_service_types(&mut engine);
@@ -349,6 +350,29 @@ impl Runtime {
 
     pub fn kabuto_minimum(&self) -> Vec<ManifestWindow> {
         self.manifest().kabuto_minimum()
+    }
+
+    /// Bytes of a font loaded through a QML `FontLoader`, looked up by its
+    /// resolved source path or family name. Returns `None` when no FontLoader
+    /// loaded a matching local font.
+    pub fn font_bytes(&self, name_or_path: &str) -> Option<Vec<u8>> {
+        let state = self.shared.borrow();
+        state
+            .fonts
+            .iter()
+            .find(|(path, font)| {
+                path.as_str() == name_or_path || font.name == name_or_path || font.source == name_or_path
+            })
+            .map(|(_, font)| font.bytes.clone())
+    }
+
+    /// Names of fonts loaded through QML `FontLoader` objects so far.
+    pub fn loaded_font_names(&self) -> Vec<String> {
+        let state = self.shared.borrow();
+        let mut names: Vec<String> = state.fonts.values().map(|font| font.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// Inspect an injected FileView virtual file (after reload/writes).

@@ -258,8 +258,17 @@ pub(crate) struct RuntimeState {
     pub exec_log: Vec<Vec<String>>,
     pub process_log: Vec<Vec<String>>,
     pub files: BTreeMap<String, Vec<u8>>,
+    /// Fonts loaded by QML `FontLoader` objects, keyed by resolved source.
+    pub fonts: BTreeMap<String, LoadedFont>,
     pub raw_levels: HashMap<ObjectId, kani_shell::io::RawLevelSource>,
     pub variants: HashMap<ObjectId, VariantNativeState>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LoadedFont {
+    pub name: String,
+    pub source: String,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -287,6 +296,7 @@ impl RuntimeState {
             exec_log: Vec::new(),
             process_log: Vec::new(),
             files,
+            fonts: BTreeMap::new(),
             raw_levels: HashMap::new(),
             variants: HashMap::new(),
         }
