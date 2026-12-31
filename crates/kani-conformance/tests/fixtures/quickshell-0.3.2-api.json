@@ -1,0 +1,2601 @@
+{
+  "schema_version": 1,
+  "quickshell_version": "0.3.2",
+  "source": "Quickshell 0.3.2 qmltypes",
+  "module_count": 29,
+  "type_count": 145,
+  "modules": {
+    "Quickshell": {
+      "BoundComponent": {
+        "internal_name": "BoundComponent",
+        "properties": [
+          "bindValues",
+          "implicitHeight*",
+          "implicitWidth*",
+          "item*",
+          "source",
+          "sourceComponent"
+        ],
+        "signals": [
+          "bindValuesChanged",
+          "loaded",
+          "sourceChanged",
+          "sourceComponentChanged"
+        ],
+        "methods": [
+          "onComponentDestroyed",
+          "onIncubationCompleted",
+          "onIncubationFailed",
+          "updateImplicitSize",
+          "updateSize"
+        ]
+      },
+      "ColorQuantizer": {
+        "internal_name": "ColorQuantizer",
+        "properties": [
+          "colors*[]",
+          "depth",
+          "imageRect",
+          "rescaleSize",
+          "source"
+        ],
+        "signals": [
+          "colorsChanged",
+          "depthChanged",
+          "imageRectChanged",
+          "rescaleSizeChanged",
+          "sourceChanged"
+        ],
+        "methods": [
+          "operationFinished"
+        ]
+      },
+      "DesktopAction": {
+        "internal_name": "DesktopAction",
+        "properties": [
+          "command[]",
+          "execString",
+          "icon",
+          "id"
+        ],
+        "signals": [
+          "commandChanged",
+          "execStringChanged",
+          "iconChanged",
+          "nameChanged"
+        ],
+        "methods": [
+          "execute"
+        ]
+      },
+      "DesktopEntries": {
+        "internal_name": "DesktopEntries",
+        "properties": [
+          "applications*"
+        ],
+        "signals": [
+          "applicationsChanged"
+        ],
+        "methods": [
+          "byId",
+          "heuristicLookup"
+        ]
+      },
+      "DesktopEntry": {
+        "internal_name": "DesktopEntry",
+        "properties": [
+          "actions*",
+          "categories[]",
+          "command[]",
+          "comment",
+          "execString",
+          "genericName",
+          "icon",
+          "id",
+          "keywords[]",
+          "noDisplay",
+          "runInTerminal",
+          "startupClass",
+          "workingDirectory"
+        ],
+        "signals": [
+          "categoriesChanged",
+          "commandChanged",
+          "commentChanged",
+          "execStringChanged",
+          "genericNameChanged",
+          "iconChanged",
+          "keywordsChanged",
+          "nameChanged",
+          "noDisplayChanged",
+          "runInTerminalChanged",
+          "startupClassChanged",
+          "workingDirectoryChanged"
+        ],
+        "methods": [
+          "execute"
+        ]
+      },
+      "EasingCurve": {
+        "internal_name": "EasingCurve",
+        "properties": [
+          "curve"
+        ],
+        "signals": [
+          "curveChanged"
+        ],
+        "methods": [
+          "interpolate",
+          "valueAt"
+        ]
+      },
+      "Edges": {
+        "internal_name": "Edges",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "ElapsedTimer": {
+        "internal_name": "ElapsedTimer",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "elapsed",
+          "elapsedMs",
+          "elapsedNs",
+          "restart",
+          "restartMs",
+          "restartNs"
+        ]
+      },
+      "Intersection": {
+        "internal_name": "Intersection",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "LazyLoader": {
+        "internal_name": "LazyLoader",
+        "properties": [
+          "active",
+          "activeAsync",
+          "component",
+          "item*",
+          "loading",
+          "source"
+        ],
+        "signals": [
+          "activeChanged",
+          "componentChanged",
+          "itemChanged",
+          "loadingChanged",
+          "sourceChanged"
+        ],
+        "methods": [
+          "onComponentDestroyed",
+          "onIncubationCompleted",
+          "onIncubationFailed"
+        ]
+      },
+      "ObjectModel": {
+        "internal_name": "UntypedObjectModel",
+        "properties": [
+          "values*"
+        ],
+        "signals": [
+          "objectInsertedPost",
+          "objectRemovedPost",
+          "objectRemovedPre",
+          "valuesChanged"
+        ],
+        "methods": [
+          "indexOf"
+        ]
+      },
+      "PersistentProperties": {
+        "internal_name": "PersistentProperties",
+        "properties": [],
+        "signals": [
+          "loaded",
+          "reloaded"
+        ],
+        "methods": []
+      },
+      "PopupAdjustment": {
+        "internal_name": "PopupAdjustment",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "PopupAnchor": {
+        "internal_name": "PopupAnchor",
+        "properties": [
+          "adjustment",
+          "edges",
+          "gravity",
+          "item",
+          "margins",
+          "rect",
+          "window"
+        ],
+        "signals": [
+          "adjustmentChanged",
+          "anchoring",
+          "backingWindowVisibilityChanged",
+          "edgesChanged",
+          "gravityChanged",
+          "itemChanged",
+          "marginsChanged",
+          "rectChanged",
+          "windowChanged",
+          "windowRectChanged"
+        ],
+        "methods": [
+          "onItemDestroyed",
+          "onItemWindowChanged",
+          "onWindowDestroyed",
+          "updateAnchor"
+        ]
+      },
+      "QsMenuAnchor": {
+        "internal_name": "qs::menu::QsMenuAnchor",
+        "properties": [
+          "anchor*",
+          "menu",
+          "visible*"
+        ],
+        "signals": [
+          "closed",
+          "menuChanged",
+          "opened",
+          "visibleChanged"
+        ],
+        "methods": [
+          "close",
+          "onMenuChanged",
+          "onMenuDestroyed",
+          "open"
+        ]
+      },
+      "QsMenuButtonType": {
+        "internal_name": "qs::menu::QsMenuButtonType",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "QsMenuEntry": {
+        "internal_name": "qs::menu::QsMenuEntry",
+        "properties": [
+          "buttonType*",
+          "checkState*",
+          "enabled*",
+          "hasChildren*",
+          "icon*",
+          "isSeparator*",
+          "text*"
+        ],
+        "signals": [
+          "buttonTypeChanged",
+          "checkStateChanged",
+          "closed",
+          "enabledChanged",
+          "hasChildrenChanged",
+          "iconChanged",
+          "isSeparatorChanged",
+          "opened",
+          "textChanged",
+          "triggered"
+        ],
+        "methods": [
+          "display"
+        ]
+      },
+      "QsMenuHandle": {
+        "internal_name": "qs::menu::QsMenuHandle",
+        "properties": [],
+        "signals": [
+          "menuChanged"
+        ],
+        "methods": []
+      },
+      "QsMenuOpener": {
+        "internal_name": "qs::menu::QsMenuOpener",
+        "properties": [
+          "children*",
+          "menu"
+        ],
+        "signals": [
+          "childrenChanged",
+          "menuChanged"
+        ],
+        "methods": [
+          "onMenuDestroyed"
+        ]
+      },
+      "Quickshell": {
+        "internal_name": "QuickshellGlobal",
+        "properties": [
+          "appId*",
+          "cacheDir*",
+          "clipboardText",
+          "configDir*",
+          "dataDir*",
+          "instanceId*",
+          "launchTime*",
+          "processId*",
+          "screens*[]",
+          "shellDir*",
+          "shellId*",
+          "shellRoot*",
+          "stateDir*",
+          "watchFiles",
+          "workingDirectory"
+        ],
+        "signals": [
+          "clipboardTextChanged",
+          "lastWindowClosed",
+          "reloadCompleted",
+          "screensChanged",
+          "watchFilesChanged",
+          "workingDirectoryChanged"
+        ],
+        "methods": [
+          "cachePath",
+          "configPath",
+          "dataPath",
+          "env",
+          "execDetached",
+          "hasQtVersion",
+          "hasThemeIcon",
+          "hasVersion",
+          "iconPath",
+          "inhibitReloadPopup",
+          "onClipboardChanged",
+          "reload",
+          "shellPath",
+          "statePath"
+        ]
+      },
+      "QuickshellSettings": {
+        "internal_name": "QuickshellSettings",
+        "properties": [
+          "watchFiles",
+          "workingDirectory"
+        ],
+        "signals": [
+          "lastWindowClosed",
+          "watchFilesChanged",
+          "workingDirectoryChanged"
+        ],
+        "methods": []
+      },
+      "Region": {
+        "internal_name": "PendingRegion",
+        "properties": [
+          "bottomLeftRadius",
+          "bottomRightRadius",
+          "intersection",
+          "item",
+          "regions*[]",
+          "shape",
+          "topLeftRadius",
+          "topRightRadius",
+          "x"
+        ],
+        "signals": [
+          "bottomLeftRadiusChanged",
+          "bottomRightRadiusChanged",
+          "changed",
+          "childrenChanged",
+          "heightChanged",
+          "intersectionChanged",
+          "itemChanged",
+          "radiusChanged",
+          "shapeChanged",
+          "topLeftRadiusChanged",
+          "topRightRadiusChanged",
+          "widthChanged",
+          "xChanged",
+          "yChanged"
+        ],
+        "methods": [
+          "onChildDestroyed",
+          "onItemDestroyed"
+        ]
+      },
+      "RegionShape": {
+        "internal_name": "RegionShape",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "Reloadable": {
+        "internal_name": "Reloadable",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "onGenerationDestroyed",
+          "onReloadFinished"
+        ]
+      },
+      "Retainable": {
+        "internal_name": "RetainableHook",
+        "properties": [
+          "retained*"
+        ],
+        "signals": [
+          "aboutToDestroy",
+          "dropped",
+          "retainedChanged"
+        ],
+        "methods": [
+          "forceUnlock",
+          "lock",
+          "unlock"
+        ]
+      },
+      "RetainableLock": {
+        "internal_name": "RetainableLock",
+        "properties": [
+          "locked",
+          "object",
+          "retained*"
+        ],
+        "signals": [
+          "aboutToDestroy",
+          "dropped",
+          "lockedChanged",
+          "objectChanged",
+          "retainedChanged"
+        ],
+        "methods": [
+          "onObjectDestroyed"
+        ]
+      },
+      "Scope": {
+        "internal_name": "ReloadPropagator",
+        "properties": [
+          "children*[]"
+        ],
+        "signals": [],
+        "methods": []
+      },
+      "ScriptModel": {
+        "internal_name": "ScriptModel",
+        "properties": [
+          "objectProp",
+          "values"
+        ],
+        "signals": [
+          "objectPropChanged",
+          "valuesChanged"
+        ],
+        "methods": []
+      },
+      "ShellRoot": {
+        "internal_name": "ShellRoot",
+        "properties": [
+          "settings*"
+        ],
+        "signals": [],
+        "methods": []
+      },
+      "ShellScreen": {
+        "internal_name": "QuickshellScreenInfo",
+        "properties": [
+          "devicePixelRatio*",
+          "height*",
+          "logicalPixelDensity*",
+          "model*",
+          "name*",
+          "orientation*",
+          "physicalPixelDensity*",
+          "primaryOrientation*",
+          "serialNumber*",
+          "width*",
+          "x*",
+          "y*"
+        ],
+        "signals": [
+          "geometryChanged",
+          "logicalPixelDensityChanged",
+          "orientationChanged",
+          "physicalPixelDensityChanged",
+          "primaryOrientationChanged"
+        ],
+        "methods": [
+          "screenDestroyed",
+          "toString"
+        ]
+      },
+      "Singleton": {
+        "internal_name": "Singleton",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "SystemClock": {
+        "internal_name": "SystemClock",
+        "properties": [
+          "date*",
+          "enabled",
+          "hours*",
+          "minutes*",
+          "precision",
+          "seconds*"
+        ],
+        "signals": [
+          "dateChanged",
+          "enabledChanged",
+          "precisionChanged"
+        ],
+        "methods": [
+          "onTimeout"
+        ]
+      },
+      "TransformWatcher": {
+        "internal_name": "TransformWatcher",
+        "properties": [
+          "a",
+          "b",
+          "commonParent",
+          "transform*"
+        ],
+        "signals": [
+          "aChanged",
+          "bChanged",
+          "commonParentChanged",
+          "transformChanged"
+        ],
+        "methods": [
+          "aDestroyed",
+          "bDestroyed",
+          "itemDestroyed",
+          "recalcChains"
+        ]
+      },
+      "Variants": {
+        "internal_name": "Variants",
+        "properties": [
+          "delegate",
+          "instances*[]"
+        ],
+        "signals": [
+          "instancesChanged",
+          "modelChanged"
+        ],
+        "methods": []
+      },
+      "box": {
+        "internal_name": "Box",
+        "properties": [
+          "x"
+        ],
+        "signals": [],
+        "methods": [
+          "Box"
+        ]
+      },
+      "margins": {
+        "internal_name": "Margins",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      }
+    },
+    "Quickshell.Bluetooth": {
+      "Bluetooth": {
+        "internal_name": "qs::bluetooth::BluezQml",
+        "properties": [
+          "adapters*",
+          "defaultAdapter*",
+          "devices*"
+        ],
+        "signals": [
+          "defaultAdapterChanged"
+        ],
+        "methods": []
+      },
+      "BluetoothAdapter": {
+        "internal_name": "qs::bluetooth::BluetoothAdapter",
+        "properties": [
+          "adapterId*",
+          "dbusPath*",
+          "devices*",
+          "discoverable",
+          "discoverableTimeout",
+          "discovering",
+          "enabled",
+          "name*",
+          "pairable",
+          "pairableTimeout",
+          "state*"
+        ],
+        "signals": [
+          "discoverableChanged",
+          "discoverableTimeoutChanged",
+          "discoveringChanged",
+          "enabledChanged",
+          "nameChanged",
+          "pairableChanged",
+          "pairableTimeoutChanged",
+          "stateChanged"
+        ],
+        "methods": []
+      },
+      "BluetoothAdapterState": {
+        "internal_name": "qs::bluetooth::BluetoothAdapterState",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "BluetoothDevice": {
+        "internal_name": "qs::bluetooth::BluetoothDevice",
+        "properties": [
+          "adapter*",
+          "address*",
+          "battery*",
+          "batteryAvailable*",
+          "blocked",
+          "bonded*",
+          "connected",
+          "dbusPath*",
+          "deviceName*",
+          "icon*",
+          "name",
+          "paired*",
+          "pairing*",
+          "state*",
+          "trusted",
+          "wakeAllowed"
+        ],
+        "signals": [
+          "adapterChanged",
+          "addressChanged",
+          "batteryAvailableChanged",
+          "batteryChanged",
+          "blockedChanged",
+          "bondedChanged",
+          "connectedChanged",
+          "deviceNameChanged",
+          "iconChanged",
+          "nameChanged",
+          "pairedChanged",
+          "pairingChanged",
+          "stateChanged",
+          "trustedChanged",
+          "wakeAllowedChanged"
+        ],
+        "methods": [
+          "cancelPair",
+          "connect",
+          "disconnect",
+          "forget",
+          "pair"
+        ]
+      },
+      "BluetoothDeviceState": {
+        "internal_name": "qs::bluetooth::BluetoothDeviceState",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      }
+    },
+    "Quickshell.DBusMenu": {
+      "DBusMenuHandle": {
+        "internal_name": "qs::dbus::dbusmenu::DBusMenu",
+        "properties": [
+          "menu*"
+        ],
+        "signals": [
+          "iconThemePathChanged"
+        ],
+        "methods": [
+          "onItemPropertiesUpdated",
+          "onLayoutUpdated"
+        ]
+      },
+      "DBusMenuItem": {
+        "internal_name": "qs::dbus::dbusmenu::DBusMenuItem",
+        "properties": [
+          "menuHandle*"
+        ],
+        "signals": [
+          "layoutUpdated"
+        ],
+        "methods": [
+          "sendClosed",
+          "sendOpened",
+          "sendTriggered",
+          "updateLayout"
+        ]
+      }
+    },
+    "Quickshell.Hyprland._FocusGrab": {
+      "HyprlandFocusGrab": {
+        "internal_name": "qs::hyprland::HyprlandFocusGrab",
+        "properties": [
+          "active",
+          "windows"
+        ],
+        "signals": [
+          "activeChanged",
+          "cleared",
+          "windowsChanged"
+        ],
+        "methods": [
+          "onGrabActivated",
+          "onGrabCleared",
+          "onProxyConnected"
+        ]
+      }
+    },
+    "Quickshell.Hyprland._GlobalShortcuts": {
+      "GlobalShortcut": {
+        "internal_name": "qs::hyprland::global_shortcuts::GlobalShortcut",
+        "properties": [
+          "appid",
+          "description",
+          "name",
+          "pressed*",
+          "triggerDescription"
+        ],
+        "signals": [
+          "appidChanged",
+          "descriptionChanged",
+          "nameChanged",
+          "pressed",
+          "pressedChanged",
+          "released",
+          "triggerDescriptionChanged"
+        ],
+        "methods": [
+          "onPressed",
+          "onReleased"
+        ]
+      }
+    },
+    "Quickshell.Hyprland._Ipc": {
+      "Hyprland": {
+        "internal_name": "qs::hyprland::ipc::HyprlandIpcQml",
+        "properties": [
+          "activeToplevel*",
+          "eventSocketPath*",
+          "focusedMonitor*",
+          "focusedWorkspace*",
+          "monitors*",
+          "requestSocketPath*",
+          "toplevels*",
+          "usingLua*",
+          "workspaces*"
+        ],
+        "signals": [
+          "activeToplevelChanged",
+          "focusedMonitorChanged",
+          "focusedWorkspaceChanged",
+          "rawEvent",
+          "usingLuaChanged"
+        ],
+        "methods": [
+          "dispatch",
+          "monitorFor",
+          "refreshMonitors",
+          "refreshToplevels",
+          "refreshWorkspaces"
+        ]
+      },
+      "HyprlandEvent": {
+        "internal_name": "qs::hyprland::ipc::HyprlandIpcEvent",
+        "properties": [
+          "data*",
+          "name*"
+        ],
+        "signals": [],
+        "methods": [
+          "parse"
+        ]
+      },
+      "HyprlandMonitor": {
+        "internal_name": "qs::hyprland::ipc::HyprlandMonitor",
+        "properties": [
+          "activeWorkspace*",
+          "description*",
+          "focused*",
+          "height*",
+          "id*",
+          "lastIpcObject*",
+          "name*",
+          "scale*",
+          "width*",
+          "x*",
+          "y*"
+        ],
+        "signals": [
+          "activeWorkspaceChanged",
+          "descriptionChanged",
+          "focusedChanged",
+          "heightChanged",
+          "idChanged",
+          "lastIpcObjectChanged",
+          "nameChanged",
+          "scaleChanged",
+          "widthChanged",
+          "xChanged",
+          "yChanged"
+        ],
+        "methods": [
+          "onActiveWorkspaceDestroyed"
+        ]
+      },
+      "HyprlandToplevel": {
+        "internal_name": "qs::hyprland::ipc::HyprlandToplevel",
+        "properties": [
+          "activated*",
+          "address*",
+          "handle*",
+          "lastIpcObject*",
+          "monitor*",
+          "title*",
+          "urgent*",
+          "wayland*",
+          "workspace*"
+        ],
+        "signals": [
+          "activatedChanged",
+          "addressChanged",
+          "hyprlandHandleChanged",
+          "lastIpcObjectChanged",
+          "monitorChanged",
+          "titleChanged",
+          "urgentChanged",
+          "waylandHandleChanged",
+          "workspaceChanged"
+        ],
+        "methods": [
+          "onActivatedChanged"
+        ]
+      },
+      "HyprlandWorkspace": {
+        "internal_name": "qs::hyprland::ipc::HyprlandWorkspace",
+        "properties": [
+          "active*",
+          "focused*",
+          "hasFullscreen*",
+          "id*",
+          "lastIpcObject*",
+          "monitor*",
+          "name*",
+          "toplevels*",
+          "urgent*"
+        ],
+        "signals": [
+          "activeChanged",
+          "focusedChanged",
+          "hasFullscreenChanged",
+          "idChanged",
+          "lastIpcObjectChanged",
+          "monitorChanged",
+          "nameChanged",
+          "urgentChanged"
+        ],
+        "methods": [
+          "activate",
+          "onMonitorDestroyed",
+          "updateUrgent"
+        ]
+      }
+    },
+    "Quickshell.Hyprland._SurfaceExtensions": {
+      "HyprlandWindow": {
+        "internal_name": "qs::hyprland::surface::HyprlandWindow",
+        "properties": [
+          "opacity",
+          "visibleMask"
+        ],
+        "signals": [
+          "opacityChanged",
+          "visibleMaskChanged"
+        ],
+        "methods": [
+          "onProxyWindowDestroyed",
+          "onVisibleMaskDestroyed",
+          "onWaylandSurfaceCreated",
+          "onWaylandSurfaceDestroyed",
+          "onWaylandWindowDestroyed",
+          "onWindowConnected",
+          "onWindowPolished",
+          "onWindowVisibleChanged",
+          "updateVisibleMask"
+        ]
+      }
+    },
+    "Quickshell.I3._Ipc": {
+      "I3": {
+        "internal_name": "qs::i3::ipc::I3IpcQml",
+        "properties": [
+          "focusedMonitor*",
+          "focusedWorkspace*",
+          "monitors*",
+          "socketPath*",
+          "workspaces*"
+        ],
+        "signals": [
+          "connected",
+          "focusedMonitorChanged",
+          "focusedWorkspaceChanged",
+          "rawEvent"
+        ],
+        "methods": [
+          "dispatch",
+          "findMonitorByName",
+          "monitorFor",
+          "refreshMonitors",
+          "refreshWorkspaces"
+        ]
+      },
+      "I3Event": {
+        "internal_name": "qs::i3::ipc::I3IpcEvent",
+        "properties": [
+          "data*",
+          "type*"
+        ],
+        "signals": [],
+        "methods": []
+      },
+      "I3IpcListener": {
+        "internal_name": "qs::i3::ipc::I3IpcListener",
+        "properties": [
+          "subscriptions[]"
+        ],
+        "signals": [
+          "ipcEvent",
+          "subscriptionsChanged"
+        ],
+        "methods": []
+      },
+      "I3Monitor": {
+        "internal_name": "qs::i3::ipc::I3Monitor",
+        "properties": [
+          "activeWorkspace*",
+          "focused*",
+          "focusedWorkspace*",
+          "height*",
+          "id*",
+          "lastIpcObject*",
+          "name*",
+          "power*",
+          "scale*",
+          "width*",
+          "x*",
+          "y*"
+        ],
+        "signals": [
+          "activeWorkspaceChanged",
+          "focusedChanged",
+          "heightChanged",
+          "idChanged",
+          "lastIpcObjectChanged",
+          "nameChanged",
+          "powerChanged",
+          "scaleChanged",
+          "widthChanged",
+          "xChanged",
+          "yChanged"
+        ],
+        "methods": [
+          "onActiveWorkspaceDestroyed"
+        ]
+      },
+      "I3Workspace": {
+        "internal_name": "qs::i3::ipc::I3Workspace",
+        "properties": [
+          "active*",
+          "focused*",
+          "id*",
+          "lastIpcObject*",
+          "monitor*",
+          "name*",
+          "num*",
+          "number*",
+          "urgent*"
+        ],
+        "signals": [
+          "activeChanged",
+          "focusedChanged",
+          "idChanged",
+          "lastIpcObjectChanged",
+          "monitorChanged",
+          "nameChanged",
+          "numberChanged",
+          "urgentChanged"
+        ],
+        "methods": [
+          "activate",
+          "onMonitorDestroyed"
+        ]
+      }
+    },
+    "Quickshell.Io": {
+      "DataStream": {
+        "internal_name": "DataStream",
+        "properties": [
+          "parser"
+        ],
+        "signals": [
+          "readerChanged"
+        ],
+        "methods": [
+          "onBytesAvailable",
+          "onReaderDestroyed"
+        ]
+      },
+      "DataStreamParser": {
+        "internal_name": "DataStreamParser",
+        "properties": [],
+        "signals": [
+          "read"
+        ],
+        "methods": []
+      },
+      "FileViewAdapter": {
+        "internal_name": "qs::io::FileViewAdapter",
+        "properties": [],
+        "signals": [
+          "adapterUpdated"
+        ],
+        "methods": [
+          "onDataChanged"
+        ]
+      },
+      "FileViewError": {
+        "internal_name": "qs::io::FileViewError",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "FileViewInternal": {
+        "internal_name": "qs::io::FileView",
+        "properties": [
+          "__blockAllReads",
+          "__blockLoading",
+          "__data*",
+          "__path",
+          "__preload",
+          "__printErrors",
+          "__text*",
+          "adapter",
+          "atomicWrites",
+          "blockWrites",
+          "loaded*",
+          "watchChanges"
+        ],
+        "signals": [
+          "adapterChanged",
+          "adapterUpdated",
+          "atomicWritesChanged",
+          "blockAllReadsChanged",
+          "blockLoadingChanged",
+          "blockWritesChanged",
+          "dataChanged",
+          "fileChanged",
+          "internalDataChanged",
+          "internalTextChanged",
+          "loaded",
+          "loadedOrAsyncChanged",
+          "pathChanged",
+          "preloadChanged",
+          "printErrorsChanged",
+          "saved",
+          "textChanged",
+          "watchChangesChanged"
+        ],
+        "methods": [
+          "onAdapterDestroyed",
+          "operationFinished",
+          "reload",
+          "setText",
+          "waitForJob",
+          "writeAdapter"
+        ]
+      },
+      "IpcHandler": {
+        "internal_name": "qs::io::ipc::IpcHandler",
+        "properties": [
+          "enabled",
+          "target"
+        ],
+        "signals": [
+          "enabledChanged",
+          "targetChanged"
+        ],
+        "methods": [
+          "onSignalTriggered"
+        ]
+      },
+      "JsonAdapter": {
+        "internal_name": "qs::io::JsonAdapter",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "onPropertyChanged"
+        ]
+      },
+      "JsonObject": {
+        "internal_name": "qs::io::JsonObject",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "Process": {
+        "internal_name": "Process",
+        "properties": [
+          "clearEnvironment",
+          "command[]",
+          "environment",
+          "processId*",
+          "running",
+          "stderr",
+          "stdinEnabled",
+          "stdout",
+          "workingDirectory"
+        ],
+        "signals": [
+          "commandChanged",
+          "environmentChanged",
+          "environmentClearChanged",
+          "processIdChanged",
+          "runningChanged",
+          "started",
+          "stderrParserChanged",
+          "stdinEnabledChanged",
+          "stdoutParserChanged",
+          "workingDirectoryChanged"
+        ],
+        "methods": [
+          "exec",
+          "onErrorOccurred",
+          "onGlobalWorkingDirectoryChanged",
+          "onStarted",
+          "onStderrParserDestroyed",
+          "onStderrReadyRead",
+          "onStdoutParserDestroyed",
+          "onStdoutReadyRead",
+          "signal",
+          "startDetached",
+          "write"
+        ]
+      },
+      "Socket": {
+        "internal_name": "Socket",
+        "properties": [
+          "connected",
+          "path"
+        ],
+        "signals": [
+          "connectionStateChanged",
+          "error",
+          "pathChanged"
+        ],
+        "methods": [
+          "flush",
+          "onSocketConnected",
+          "onSocketDisconnected",
+          "write"
+        ]
+      },
+      "SocketServer": {
+        "internal_name": "SocketServer",
+        "properties": [
+          "active",
+          "handler",
+          "path"
+        ],
+        "signals": [
+          "activeStatusChanged",
+          "handlerChanged",
+          "pathChanged"
+        ],
+        "methods": [
+          "onNewConnection"
+        ]
+      },
+      "SplitParser": {
+        "internal_name": "SplitParser",
+        "properties": [
+          "splitMarker"
+        ],
+        "signals": [
+          "splitMarkerChanged"
+        ],
+        "methods": []
+      },
+      "StdioCollector": {
+        "internal_name": "StdioCollector",
+        "properties": [
+          "data*",
+          "text*",
+          "waitForEnd"
+        ],
+        "signals": [
+          "dataChanged",
+          "streamFinished",
+          "waitForEndChanged"
+        ],
+        "methods": []
+      },
+      "processContext": {
+        "internal_name": "qs::io::process::ProcessContext",
+        "properties": [
+          "clearEnvironment",
+          "command[]",
+          "environment",
+          "workingDirectory"
+        ],
+        "signals": [],
+        "methods": []
+      }
+    },
+    "Quickshell.Networking": {
+      "ConnectionFailReason": {
+        "internal_name": "qs::network::ConnectionFailReason",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "ConnectionState": {
+        "internal_name": "qs::network::ConnectionState",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "DeviceType": {
+        "internal_name": "qs::network::DeviceType",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "Network": {
+        "internal_name": "qs::network::Network",
+        "properties": [
+          "connected*",
+          "device*",
+          "known*",
+          "name*",
+          "nmSettings*",
+          "state*",
+          "stateChanging*"
+        ],
+        "signals": [
+          "connectedChanged",
+          "connectionFailed",
+          "knownChanged",
+          "nameChanged",
+          "nmSettingsChanged",
+          "requestConnect",
+          "requestDisconnect",
+          "requestForget",
+          "stateChanged",
+          "stateChangingChanged"
+        ],
+        "methods": [
+          "connect",
+          "disconnect",
+          "forget"
+        ]
+      },
+      "NetworkBackendType": {
+        "internal_name": "qs::network::NetworkBackendType",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "NetworkConnectivity": {
+        "internal_name": "qs::network::NetworkConnectivity",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "NetworkDevice": {
+        "internal_name": "qs::network::NetworkDevice",
+        "properties": [
+          "address*",
+          "autoconnect",
+          "connected*",
+          "name*",
+          "networks*",
+          "nmManaged",
+          "state*",
+          "type*"
+        ],
+        "signals": [
+          "addressChanged",
+          "autoconnectChanged",
+          "connectedChanged",
+          "nameChanged",
+          "nmManagedChanged",
+          "requestDisconnect",
+          "requestSetNmManaged",
+          "stateChanged"
+        ],
+        "methods": [
+          "disconnect"
+        ]
+      },
+      "Networking": {
+        "internal_name": "qs::network::NetworkingQml",
+        "properties": [
+          "backend*",
+          "canCheckConnectivity*",
+          "connectivity*",
+          "connectivityCheckEnabled",
+          "devices*",
+          "wifiEnabled",
+          "wifiHardwareEnabled*"
+        ],
+        "signals": [
+          "canCheckConnectivityChanged",
+          "connectivityChanged",
+          "connectivityCheckEnabledChanged",
+          "wifiEnabledChanged",
+          "wifiHardwareEnabledChanged"
+        ],
+        "methods": [
+          "checkConnectivity"
+        ]
+      },
+      "WifiDevice": {
+        "internal_name": "qs::network::WifiDevice",
+        "properties": [
+          "mode*",
+          "scannerEnabled"
+        ],
+        "signals": [
+          "modeChanged"
+        ],
+        "methods": []
+      },
+      "WifiDeviceMode": {
+        "internal_name": "qs::network::WifiDeviceMode",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "WifiNetwork": {
+        "internal_name": "qs::network::WifiNetwork",
+        "properties": [
+          "security*",
+          "signalStrength*"
+        ],
+        "signals": [
+          "requestConnectWithPsk",
+          "securityChanged",
+          "signalStrengthChanged"
+        ],
+        "methods": [
+          "connectWithPsk"
+        ]
+      },
+      "WifiSecurityType": {
+        "internal_name": "qs::network::WifiSecurityType",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "WiredDevice": {
+        "internal_name": "qs::network::WiredDevice",
+        "properties": [
+          "hasLink*",
+          "linkSpeed*",
+          "network*"
+        ],
+        "signals": [
+          "hasLinkChanged",
+          "linkSpeedChanged",
+          "networkChanged"
+        ],
+        "methods": []
+      }
+    },
+    "Quickshell.Services.Greetd": {
+      "Greetd": {
+        "internal_name": "Greetd",
+        "properties": [
+          "available*",
+          "state*",
+          "user*"
+        ],
+        "signals": [
+          "authFailure",
+          "authMessage",
+          "launched",
+          "readyToLaunch",
+          "stateChanged",
+          "userChanged"
+        ],
+        "methods": [
+          "cancelSession",
+          "createSession",
+          "launch"
+        ]
+      },
+      "GreetdState": {
+        "internal_name": "GreetdState",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      }
+    },
+    "Quickshell.Services.Mpris": {
+      "Mpris": {
+        "internal_name": "qs::service::mpris::MprisQml",
+        "properties": [
+          "players*"
+        ],
+        "signals": [],
+        "methods": []
+      },
+      "MprisLoopState": {
+        "internal_name": "qs::service::mpris::MprisLoopState",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "MprisPlaybackState": {
+        "internal_name": "qs::service::mpris::MprisPlaybackState",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "MprisPlayer": {
+        "internal_name": "qs::service::mpris::MprisPlayer",
+        "properties": [
+          "canControl*",
+          "canGoNext*",
+          "canGoPrevious*",
+          "canPause*",
+          "canPlay*",
+          "canQuit*",
+          "canRaise*",
+          "canSeek*",
+          "canSetFullscreen*",
+          "canTogglePlaying*",
+          "dbusName*",
+          "desktopEntry*",
+          "fullscreen",
+          "identity*",
+          "isPlaying",
+          "length*",
+          "lengthSupported*",
+          "loopState",
+          "loopSupported*",
+          "maxRate*",
+          "metadata*",
+          "minRate*",
+          "playbackState",
+          "position",
+          "positionSupported*",
+          "rate",
+          "shuffle",
+          "shuffleSupported*",
+          "supportedMimeTypes*[]",
+          "supportedUriSchemes*[]",
+          "trackAlbum*",
+          "trackAlbumArtist*",
+          "trackArtUrl*",
+          "trackArtist*",
+          "trackArtists*",
+          "trackTitle*",
+          "uniqueId*",
+          "volume",
+          "volumeSupported*"
+        ],
+        "signals": [
+          "canControlChanged",
+          "canGoNextChanged",
+          "canGoPreviousChanged",
+          "canPauseChanged",
+          "canPlayChanged",
+          "canQuitChanged",
+          "canRaiseChanged",
+          "canSeekChanged",
+          "canSetFullscreenChanged",
+          "canTogglePlayingChanged",
+          "desktopEntryChanged",
+          "fullscreenChanged",
+          "identityChanged",
+          "isPlayingChanged",
+          "lengthChanged",
+          "lengthSupportedChanged",
+          "loopStateChanged",
+          "loopSupportedChanged",
+          "maxRateChanged",
+          "metadataChanged",
+          "minRateChanged",
+          "playbackStateChanged",
+          "positionChanged",
+          "positionSupportedChanged",
+          "postTrackChanged",
+          "rateChanged",
+          "ready",
+          "shuffleChanged",
+          "shuffleSupportedChanged",
+          "supportedMimeTypesChanged",
+          "supportedUriSchemesChanged",
+          "trackAlbumArtistChanged",
+          "trackAlbumChanged",
+          "trackArtUrlChanged",
+          "trackArtistChanged",
+          "trackChanged",
+          "trackTitleChanged",
+          "uniqueIdChanged",
+          "volumeChanged",
+          "volumeSupportedChanged"
+        ],
+        "methods": [
+          "next",
+          "onExportedPositionChanged",
+          "onGetAllFinished",
+          "pause",
+          "play",
+          "previous",
+          "quit",
+          "raise",
+          "stop",
+          "togglePlaying"
+        ]
+      }
+    },
+    "Quickshell.Services.Notifications": {
+      "Notification": {
+        "internal_name": "qs::service::notifications::Notification",
+        "properties": [
+          "actions*",
+          "appIcon*",
+          "appName*",
+          "body*",
+          "desktopEntry*",
+          "expireTimeout*",
+          "hasActionIcons*",
+          "hasInlineReply*",
+          "hints*",
+          "id*",
+          "image*",
+          "inlineReplyPlaceholder*",
+          "lastGeneration*",
+          "resident*",
+          "summary*",
+          "tracked",
+          "transient*",
+          "urgency*"
+        ],
+        "signals": [
+          "actionsChanged",
+          "appIconChanged",
+          "appNameChanged",
+          "bodyChanged",
+          "closed",
+          "desktopEntryChanged",
+          "expireTimeoutChanged",
+          "hasActionIconsChanged",
+          "hasInlineReplyChanged",
+          "hintsChanged",
+          "imageChanged",
+          "inlineReplyPlaceholderChanged",
+          "residentChanged",
+          "summaryChanged",
+          "trackedChanged",
+          "transientChanged",
+          "urgencyChanged"
+        ],
+        "methods": [
+          "dismiss",
+          "expire"
+        ]
+      },
+      "NotificationAction": {
+        "internal_name": "qs::service::notifications::NotificationAction",
+        "properties": [
+          "identifier*",
+          "text*"
+        ],
+        "signals": [
+          "textChanged"
+        ],
+        "methods": [
+          "invoke"
+        ]
+      },
+      "NotificationServer": {
+        "internal_name": "qs::service::notifications::NotificationServerQml",
+        "properties": [
+          "actionIconsSupported",
+          "actionsSupported",
+          "bodyHyperlinksSupported",
+          "bodyImagesSupported",
+          "bodyMarkupSupported",
+          "bodySupported",
+          "extraHints[]",
+          "imageSupported",
+          "inlineReplySupported",
+          "keepOnReload",
+          "persistenceSupported",
+          "trackedNotifications*"
+        ],
+        "signals": [
+          "actionIconsSupportedChanged",
+          "actionsSupportedChanged",
+          "bodyHyperlinksSupportedChanged",
+          "bodyImagesSupportedChanged",
+          "bodyMarkupSupportedChanged",
+          "bodySupportedChanged",
+          "extraHintsChanged",
+          "imageSupportedChanged",
+          "inlineReplySupportedChanged",
+          "keepOnReloadChanged",
+          "notification",
+          "persistenceSupportedChanged",
+          "trackedNotificationsChanged"
+        ],
+        "methods": []
+      },
+      "NotificationUrgency": {
+        "internal_name": "qs::service::notifications::NotificationUrgency",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      }
+    },
+    "Quickshell.Services.Pam": {
+      "PamContext": {
+        "internal_name": "PamContext",
+        "properties": [
+          "active",
+          "config",
+          "configDirectory",
+          "message*",
+          "messageIsError*",
+          "responseRequired*",
+          "responseVisible*",
+          "user"
+        ],
+        "signals": [
+          "activeChanged",
+          "completed",
+          "configChanged",
+          "configDirectoryChanged",
+          "error",
+          "messageChanged",
+          "messageIsErrorChanged",
+          "pamMessage",
+          "responseRequiredChanged",
+          "responseVisibleChanged",
+          "userChanged"
+        ],
+        "methods": [
+          "abort",
+          "onCompleted",
+          "onError",
+          "onMessage",
+          "start"
+        ]
+      },
+      "PamError": {
+        "internal_name": "PamError",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "PamResult": {
+        "internal_name": "PamResult",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      }
+    },
+    "Quickshell.Services.Pipewire": {
+      "Pipewire": {
+        "internal_name": "qs::service::pipewire::Pipewire",
+        "properties": [
+          "defaultAudioSink*",
+          "defaultAudioSource*",
+          "linkGroups*",
+          "links*",
+          "nodes*",
+          "preferredDefaultAudioSink",
+          "preferredDefaultAudioSource",
+          "ready*"
+        ],
+        "signals": [
+          "defaultAudioSinkChanged",
+          "defaultAudioSourceChanged",
+          "defaultConfiguredAudioSinkChanged",
+          "defaultConfiguredAudioSourceChanged",
+          "readyChanged"
+        ],
+        "methods": [
+          "onLinkAdded",
+          "onLinkGroupAdded",
+          "onLinkGroupRemoved",
+          "onLinkRemoved",
+          "onNodeAdded",
+          "onNodeRemoved"
+        ]
+      },
+      "PwAudioChannel": {
+        "internal_name": "qs::service::pipewire::PwAudioChannel",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "PwLink": {
+        "internal_name": "qs::service::pipewire::PwLinkIface",
+        "properties": [
+          "id*",
+          "source*",
+          "state*",
+          "target*"
+        ],
+        "signals": [
+          "stateChanged"
+        ],
+        "methods": []
+      },
+      "PwLinkGroup": {
+        "internal_name": "qs::service::pipewire::PwLinkGroupIface",
+        "properties": [
+          "source*",
+          "state*",
+          "target*"
+        ],
+        "signals": [
+          "stateChanged"
+        ],
+        "methods": []
+      },
+      "PwLinkState": {
+        "internal_name": "qs::service::pipewire::PwLinkState",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "PwNode": {
+        "internal_name": "qs::service::pipewire::PwNodeIface",
+        "properties": [
+          "audio*",
+          "description*",
+          "id*",
+          "isSink*",
+          "isStream*",
+          "name*",
+          "nickname*",
+          "properties*",
+          "ready*",
+          "type*"
+        ],
+        "signals": [
+          "propertiesChanged",
+          "readyChanged"
+        ],
+        "methods": []
+      },
+      "PwNodeAudio": {
+        "internal_name": "qs::service::pipewire::PwNodeAudioIface",
+        "properties": [
+          "channels*[]",
+          "muted",
+          "volume",
+          "volumes[]"
+        ],
+        "signals": [
+          "channelsChanged",
+          "mutedChanged",
+          "volumesChanged"
+        ],
+        "methods": []
+      },
+      "PwNodeLinkTracker": {
+        "internal_name": "qs::service::pipewire::PwNodeLinkTracker",
+        "properties": [
+          "linkGroups*[]",
+          "node"
+        ],
+        "signals": [
+          "linkGroupsChanged",
+          "nodeChanged"
+        ],
+        "methods": [
+          "onLinkGroupDestroyed",
+          "onNodeDestroyed"
+        ]
+      },
+      "PwNodePeakMonitor": {
+        "internal_name": "qs::service::pipewire::PwNodePeakMonitor",
+        "properties": [
+          "channels*[]",
+          "enabled",
+          "node",
+          "peak*",
+          "peaks*[]"
+        ],
+        "signals": [
+          "channelsChanged",
+          "enabledChanged",
+          "nodeChanged",
+          "peakChanged",
+          "peaksChanged"
+        ],
+        "methods": [
+          "onNodeDestroyed"
+        ]
+      },
+      "PwNodeType": {
+        "internal_name": "qs::service::pipewire::PwNodeType",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "PwObjectTracker": {
+        "internal_name": "qs::service::pipewire::PwObjectTracker",
+        "properties": [
+          "objects"
+        ],
+        "signals": [
+          "objectsChanged"
+        ],
+        "methods": [
+          "objectDestroyed"
+        ]
+      }
+    },
+    "Quickshell.Services.Polkit": {
+      "AuthFlow": {
+        "internal_name": "qs::service::polkit::AuthFlow",
+        "properties": [
+          "actionId*",
+          "cookie*",
+          "failed*",
+          "iconName*",
+          "identities*",
+          "inputPrompt*",
+          "isCancelled*",
+          "isCompleted*",
+          "isResponseRequired*",
+          "isSuccessful*",
+          "message*",
+          "responseVisible*",
+          "selectedIdentity",
+          "supplementaryIsError*",
+          "supplementaryMessage*"
+        ],
+        "signals": [
+          "authenticationFailed",
+          "authenticationRequestCancelled",
+          "authenticationSucceeded",
+          "failedChanged",
+          "inputPromptChanged",
+          "isCancelledChanged",
+          "isCompletedChanged",
+          "isResponseRequiredChanged",
+          "isSuccessfulChanged",
+          "responseVisibleChanged",
+          "selectedIdentityChanged",
+          "supplementaryIsErrorChanged",
+          "supplementaryMessageChanged"
+        ],
+        "methods": [
+          "cancelAuthenticationRequest",
+          "completed",
+          "request",
+          "showError",
+          "showInfo",
+          "submit"
+        ]
+      },
+      "PolkitAgent": {
+        "internal_name": "qs::service::polkit::PolkitAgent",
+        "properties": [
+          "flow*",
+          "isActive*",
+          "path*"
+        ],
+        "signals": [
+          "authenticationRequestStarted",
+          "flowChanged",
+          "isActiveChanged",
+          "isRegisteredChanged"
+        ],
+        "methods": []
+      }
+    },
+    "Quickshell.Services.SystemTray": {
+      "Category": {
+        "internal_name": "qs::service::sni::Category",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "Status": {
+        "internal_name": "qs::service::sni::Status",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "SystemTray": {
+        "internal_name": "SystemTray",
+        "properties": [
+          "items*"
+        ],
+        "signals": [],
+        "methods": [
+          "onItemRegistered",
+          "onItemUnregistered"
+        ]
+      },
+      "SystemTrayItem": {
+        "internal_name": "qs::service::sni::StatusNotifierItem",
+        "properties": [
+          "category*",
+          "hasMenu*",
+          "icon*",
+          "id*",
+          "menu*",
+          "onlyMenu*",
+          "status*",
+          "title*",
+          "tooltipDescription*",
+          "tooltipTitle*"
+        ],
+        "signals": [
+          "categoryChanged",
+          "hasMenuChanged",
+          "iconChanged",
+          "idChanged",
+          "onlyMenuChanged",
+          "ready",
+          "statusChanged",
+          "titleChanged",
+          "tooltipDescriptionChanged",
+          "tooltipTitleChanged"
+        ],
+        "methods": [
+          "activate",
+          "display",
+          "onGetAllFailed",
+          "onGetAllFinished",
+          "secondaryActivate"
+        ]
+      }
+    },
+    "Quickshell.Services.UPower": {
+      "PowerProfile": {
+        "internal_name": "qs::service::upower::PowerProfile",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "PowerProfiles": {
+        "internal_name": "qs::service::upower::PowerProfilesQml",
+        "properties": [
+          "degradationReason*",
+          "hasPerformanceProfile*",
+          "holds*[]",
+          "profile"
+        ],
+        "signals": [
+          "degradationReasonChanged",
+          "hasPerformanceProfileChanged",
+          "holdsChanged",
+          "profileChanged"
+        ],
+        "methods": []
+      },
+      "UPower": {
+        "internal_name": "qs::service::upower::UPowerQml",
+        "properties": [
+          "devices*",
+          "displayDevice*",
+          "onBattery*"
+        ],
+        "signals": [
+          "onBatteryChanged"
+        ],
+        "methods": []
+      },
+      "UPowerDevice": {
+        "internal_name": "qs::service::upower::UPowerDevice",
+        "properties": [
+          "changeRate*",
+          "energy*",
+          "energyCapacity*",
+          "healthPercentage*",
+          "healthSupported*",
+          "iconName*",
+          "isLaptopBattery*",
+          "isPresent*",
+          "model*",
+          "nativePath*",
+          "percentage*",
+          "powerSupply*",
+          "ready*",
+          "state*",
+          "timeToEmpty*",
+          "timeToFull*",
+          "type*"
+        ],
+        "signals": [
+          "changeRateChanged",
+          "energyCapacityChanged",
+          "energyChanged",
+          "healthPercentageChanged",
+          "healthSupportedChanged",
+          "iconNameChanged",
+          "isLaptopBatteryChanged",
+          "isPresentChanged",
+          "modelChanged",
+          "nativePathChanged",
+          "percentageChanged",
+          "powerSupplyChanged",
+          "readyChanged",
+          "stateChanged",
+          "timeToEmptyChanged",
+          "timeToFullChanged",
+          "typeChanged"
+        ],
+        "methods": [
+          "onGetAllFinished"
+        ]
+      },
+      "UPowerDeviceState": {
+        "internal_name": "qs::service::upower::UPowerDeviceState",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "UPowerDeviceType": {
+        "internal_name": "qs::service::upower::UPowerDeviceType",
+        "properties": [],
+        "signals": [],
+        "methods": [
+          "toString"
+        ]
+      },
+      "powerProfileHold": {
+        "internal_name": "qs::service::upower::PowerProfileHold",
+        "properties": [
+          "applicationId",
+          "profile"
+        ],
+        "signals": [],
+        "methods": []
+      }
+    },
+    "Quickshell.Wayland": {
+      "WlSessionLock": {
+        "internal_name": "WlSessionLock",
+        "properties": [
+          "locked",
+          "secure*",
+          "surface"
+        ],
+        "signals": [
+          "lockStateChanged",
+          "secureStateChanged",
+          "surfaceComponentChanged"
+        ],
+        "methods": [
+          "onScreensChanged",
+          "unlock"
+        ]
+      },
+      "WlSessionLockSurface": {
+        "internal_name": "WlSessionLockSurface",
+        "properties": [
+          "color",
+          "contentItem*",
+          "data*[]",
+          "height*",
+          "screen*",
+          "visible*",
+          "width*"
+        ],
+        "signals": [
+          "colorChanged",
+          "heightChanged",
+          "screenChanged",
+          "visibleChanged",
+          "widthChanged"
+        ],
+        "methods": [
+          "onHeightChanged",
+          "onScreenDestroyed",
+          "onWidthChanged"
+        ]
+      }
+    },
+    "Quickshell.Wayland._BackgroundEffect": {
+      "BackgroundEffect": {
+        "internal_name": "qs::wayland::background_effect::BackgroundEffect",
+        "properties": [
+          "blurRegion"
+        ],
+        "signals": [
+          "blurRegionChanged"
+        ],
+        "methods": [
+          "onBlurRegionDestroyed",
+          "onProxyWindowDestroyed",
+          "onWaylandSurfaceCreated",
+          "onWaylandSurfaceDestroyed",
+          "onWaylandWindowDestroyed",
+          "onWindowConnected",
+          "onWindowPolished",
+          "onWindowVisibleChanged",
+          "updateBlurRegion"
+        ]
+      }
+    },
+    "Quickshell.Wayland._IdleInhibitor": {
+      "IdleInhibitor": {
+        "internal_name": "qs::wayland::idle_inhibit::IdleInhibitor",
+        "properties": [
+          "enabled",
+          "window"
+        ],
+        "signals": [
+          "enabledChanged",
+          "windowChanged"
+        ],
+        "methods": [
+          "onWaylandSurfaceCreated",
+          "onWaylandSurfaceDestroyed",
+          "onWaylandWindowDestroyed",
+          "onWindowDestroyed",
+          "onWindowVisibilityChanged"
+        ]
+      }
+    },
+    "Quickshell.Wayland._IdleNotify": {
+      "IdleMonitor": {
+        "internal_name": "qs::wayland::idle_notify::IdleMonitor",
+        "properties": [
+          "enabled",
+          "isIdle*",
+          "respectInhibitors",
+          "timeout"
+        ],
+        "signals": [
+          "enabledChanged",
+          "isIdleChanged",
+          "respectInhibitorsChanged",
+          "timeoutChanged"
+        ],
+        "methods": []
+      }
+    },
+    "Quickshell.Wayland._Screencopy": {
+      "ScreencopyView": {
+        "internal_name": "qs::wayland::screencopy::ScreencopyView",
+        "properties": [
+          "captureSource",
+          "constraintSize",
+          "hasContent*",
+          "live",
+          "paintCursor",
+          "sourceSize*"
+        ],
+        "signals": [
+          "captureSourceChanged",
+          "constraintSizeChanged",
+          "hasContentChanged",
+          "liveChanged",
+          "paintCursorsChanged",
+          "sourceSizeChanged",
+          "stopped"
+        ],
+        "methods": [
+          "captureFrame",
+          "destroyContextWithUpdate",
+          "onBuffersReady",
+          "onCaptureSourceDestroyed",
+          "onFrameCaptured"
+        ]
+      }
+    },
+    "Quickshell.Wayland._ToplevelManagement": {
+      "Toplevel": {
+        "internal_name": "qs::wayland::toplevel_management::Toplevel",
+        "properties": [
+          "activated*",
+          "appId*",
+          "fullscreen",
+          "maximized",
+          "minimized",
+          "parent*",
+          "screens*",
+          "title*"
+        ],
+        "signals": [
+          "activatedChanged",
+          "appIdChanged",
+          "closed",
+          "fullscreenChanged",
+          "maximizedChanged",
+          "minimizedChanged",
+          "parentChanged",
+          "screensChanged",
+          "titleChanged"
+        ],
+        "methods": [
+          "activate",
+          "close",
+          "onClosed",
+          "onRectangleProxyConnected",
+          "onRectangleProxyDestroyed",
+          "setRectangle",
+          "unsetRectangle"
+        ]
+      }
+    },
+    "Quickshell.Wayland._WlrLayerShell": {
+      "WlrKeyboardFocus": {
+        "internal_name": "qs::wayland::layershell::WlrKeyboardFocus",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "WlrLayer": {
+        "internal_name": "qs::wayland::layershell::WlrLayer",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "WlrLayershell": {
+        "internal_name": "qs::wayland::layershell::WlrLayershell",
+        "properties": [
+          "aboveWindows",
+          "anchors",
+          "exclusionMode",
+          "exclusiveZone",
+          "focusable",
+          "keyboardFocus",
+          "layer",
+          "margins",
+          "namespace"
+        ],
+        "signals": [
+          "anchorsChanged",
+          "exclusionModeChanged",
+          "exclusiveZoneChanged",
+          "keyboardFocusChanged",
+          "layerChanged",
+          "marginsChanged",
+          "namespaceChanged"
+        ],
+        "methods": [
+          "onBridgeDestroyed",
+          "updateAutoExclusion"
+        ]
+      }
+    },
+    "Quickshell.Widgets": {
+      "MarginWrapperManager": {
+        "internal_name": "qs::widgets::MarginWrapperManager",
+        "properties": [
+          "bottomMargin",
+          "extraMargin",
+          "implicitHeight",
+          "implicitWidth",
+          "leftMargin",
+          "margin",
+          "resizeChild",
+          "rightMargin",
+          "topMargin"
+        ],
+        "signals": [
+          "baseMarginChanged",
+          "bottomMarginChanged",
+          "implicitHeightChanged",
+          "implicitWidthChanged",
+          "leftMarginChanged",
+          "marginChanged",
+          "resizeChildChanged",
+          "rightMarginChanged",
+          "topMarginChanged"
+        ],
+        "methods": [
+          "onChildImplicitHeightChanged",
+          "onChildImplicitWidthChanged",
+          "setWrapperImplicitHeight",
+          "setWrapperImplicitWidth"
+        ]
+      },
+      "WrapperManager": {
+        "internal_name": "qs::widgets::WrapperManager",
+        "properties": [
+          "child",
+          "wrapper"
+        ],
+        "signals": [
+          "childChanged",
+          "initializedChildChanged",
+          "wrapperChanged"
+        ],
+        "methods": [
+          "onChildDestroyed"
+        ]
+      },
+      "clippingRectangleBorder": {
+        "internal_name": "ClippingRectangleBorder",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      }
+    },
+    "Quickshell.WindowManager": {
+      "ScreenProjection": {
+        "internal_name": "qs::wm::ScreenProjection",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "WindowManager": {
+        "internal_name": "qs::wm::WindowManagerQml",
+        "properties": [
+          "windowsetProjections*",
+          "windowsets*"
+        ],
+        "signals": [],
+        "methods": [
+          "screenProjection"
+        ]
+      },
+      "Windowset": {
+        "internal_name": "qs::wm::Windowset",
+        "properties": [
+          "active*",
+          "canActivate*",
+          "canDeactivate*",
+          "canRemove*",
+          "canSetProjection*",
+          "coordinates*[]",
+          "id*",
+          "name*",
+          "projection*",
+          "shouldDisplay*",
+          "urgent*"
+        ],
+        "signals": [
+          "activeChanged",
+          "canActivateChanged",
+          "canDeactivateChanged",
+          "canRemoveChanged",
+          "canSetProjectionChanged",
+          "coordinatesChanged",
+          "idChanged",
+          "nameChanged",
+          "projectionChanged",
+          "shouldDisplayChanged",
+          "urgentChanged"
+        ],
+        "methods": [
+          "activate",
+          "deactivate",
+          "remove"
+        ]
+      },
+      "WindowsetProjection": {
+        "internal_name": "qs::wm::WindowsetProjection",
+        "properties": [
+          "screens*",
+          "windowsets*"
+        ],
+        "signals": [
+          "screensChanged",
+          "windowsetsChanged"
+        ],
+        "methods": []
+      }
+    },
+    "Quickshell.X11": {
+      "XPanelWindow": {
+        "internal_name": "XPanelWindow",
+        "properties": [
+          "aboveWindows",
+          "anchors",
+          "exclusionMode",
+          "exclusiveZone",
+          "focusable",
+          "margins"
+        ],
+        "signals": [
+          "aboveWindowsChanged",
+          "anchorsChanged",
+          "exclusionModeChanged",
+          "exclusiveZoneChanged",
+          "focusableChanged",
+          "marginsChanged"
+        ],
+        "methods": [
+          "onScreenVirtualGeometryChanged",
+          "updateDimensionsSlot",
+          "updatePanelStack",
+          "xInit"
+        ]
+      }
+    },
+    "Quickshell._Window": {
+      "ExclusionMode": {
+        "internal_name": "ExclusionMode",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "FloatingWindow": {
+        "internal_name": "FloatingWindowInterface",
+        "properties": [
+          "fullscreen",
+          "maximized",
+          "maximumSize",
+          "minimized",
+          "minimumSize",
+          "parentWindow",
+          "title"
+        ],
+        "signals": [
+          "fullscreenChanged",
+          "maximizedChanged",
+          "maximumSizeChanged",
+          "minimizedChanged",
+          "minimumSizeChanged",
+          "parentWindowChanged",
+          "titleChanged"
+        ],
+        "methods": [
+          "onWindowConnected",
+          "onWindowStateChanged",
+          "startSystemMove"
+        ]
+      },
+      "PanelWindow": {
+        "internal_name": "PanelWindowInterface",
+        "properties": [
+          "aboveWindows",
+          "anchors",
+          "exclusionMode",
+          "exclusiveZone",
+          "focusable",
+          "margins"
+        ],
+        "signals": [
+          "aboveWindowsChanged",
+          "anchorsChanged",
+          "exclusionModeChanged",
+          "exclusiveZoneChanged",
+          "focusableChanged",
+          "marginsChanged"
+        ],
+        "methods": []
+      },
+      "PopupWindow": {
+        "internal_name": "ProxyPopupWindow",
+        "properties": [
+          "anchor*",
+          "grabFocus",
+          "parentWindow",
+          "relativeX",
+          "relativeY"
+        ],
+        "signals": [
+          "grabFocusChanged",
+          "parentWindowChanged",
+          "relativeXChanged",
+          "relativeYChanged"
+        ],
+        "methods": [
+          "onClosed",
+          "onParentWindowChanged",
+          "reposition"
+        ]
+      },
+      "QsWindow": {
+        "internal_name": "WindowInterface",
+        "properties": [
+          "backingWindowVisible*",
+          "color",
+          "contentItem*",
+          "data*[]",
+          "devicePixelRatio*",
+          "height",
+          "implicitHeight",
+          "implicitWidth",
+          "mask",
+          "screen",
+          "surfaceFormat",
+          "updatesEnabled",
+          "visible",
+          "width",
+          "windowTransform*"
+        ],
+        "signals": [
+          "backingWindowVisibleChanged",
+          "closed",
+          "colorChanged",
+          "devicePixelRatioChanged",
+          "heightChanged",
+          "implicitHeightChanged",
+          "implicitWidthChanged",
+          "maskChanged",
+          "resourcesLost",
+          "screenChanged",
+          "surfaceFormatChanged",
+          "updatesEnabledChanged",
+          "visibleChanged",
+          "widthChanged",
+          "windowConnected",
+          "windowTransformChanged"
+        ],
+        "methods": [
+          "itemPosition",
+          "itemRect",
+          "mapFromItem"
+        ]
+      },
+      "panelAnchors": {
+        "internal_name": "Anchors",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      },
+      "surfaceFormat": {
+        "internal_name": "QsSurfaceFormat",
+        "properties": [],
+        "signals": [],
+        "methods": []
+      }
+    }
+  }
+}
