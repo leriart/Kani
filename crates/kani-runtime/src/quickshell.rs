@@ -180,16 +180,23 @@ pub fn install_quickshell_types(engine: &mut Engine) {
     // model item (Kabuto uses it with `model: Quickshell.screens`).
     mutate_type(engine, "Variants", |meta| {
         meta.builtin = BuiltinKind::Repeater;
+        meta.default_property = Some("delegate".into());
         for (name, kind, default, readonly) in [
             ("model", PropertyKind::Var, QmlValue::Array(Vec::new()), false),
             ("delegate", PropertyKind::Var, QmlValue::Undefined, false),
             ("currentIndex", PropertyKind::Int, QmlValue::Number(-1.0), false),
             ("availableWidth", PropertyKind::Real, QmlValue::Number(0.0), false),
             ("count", PropertyKind::Int, QmlValue::Number(0.0), true),
+            ("instances", PropertyKind::List, QmlValue::Array(Vec::new()), true),
         ] {
             add_prop(meta, name, kind, default, readonly);
         }
-        for signal in ["currentIndexChanged", "countChanged"] {
+        for signal in [
+            "currentIndexChanged",
+            "countChanged",
+            "modelChanged",
+            "instancesChanged",
+        ] {
             if !meta.signals.iter().any(|s| s.name == signal) {
                 meta.signals.push(qml_runtime::SignalMeta {
                     name: signal.into(),
@@ -205,6 +212,79 @@ pub fn install_quickshell_types(engine: &mut Engine) {
             });
         }
     });
+
+    new_type(engine, "ObjectModel", |meta| {
+        meta.builtin = BuiltinKind::ObjectModel;
+        add_prop(meta, "values", PropertyKind::List, QmlValue::Array(Vec::new()), true);
+        for signal in [
+            "valuesChanged",
+            "objectInsertedPre",
+            "objectInsertedPost",
+            "objectRemovedPre",
+            "objectRemovedPost",
+        ] {
+            let params: &[&str] = if signal == "valuesChanged" {
+                &[]
+            } else {
+                &["object", "index"]
+            };
+            meta.signals.push(qml_runtime::SignalMeta {
+                name: signal.into(),
+                params: params.iter().map(|value| value.to_string()).collect(),
+            });
+        }
+        meta.methods.push(qml_runtime::MethodMeta {
+            name: "indexOf".into(),
+            params: vec!["object".into()],
+            description: "Return the index of an object".into(),
+        });
+    });
+    new_type(engine, "UntypedObjectModel", |meta| {
+        meta.builtin = BuiltinKind::ObjectModel;
+        add_prop(meta, "values", PropertyKind::List, QmlValue::Array(Vec::new()), true);
+        for signal in [
+            "valuesChanged",
+            "objectInsertedPre",
+            "objectInsertedPost",
+            "objectRemovedPre",
+            "objectRemovedPost",
+        ] {
+            let params: &[&str] = if signal == "valuesChanged" {
+                &[]
+            } else {
+                &["object", "index"]
+            };
+            meta.signals.push(qml_runtime::SignalMeta {
+                name: signal.into(),
+                params: params.iter().map(|value| value.to_string()).collect(),
+            });
+        }
+        meta.methods.push(qml_runtime::MethodMeta {
+            name: "indexOf".into(),
+            params: vec!["object".into()],
+            description: "Return the index of an object".into(),
+        });
+    });
+
+    new_type(engine, "ScriptModel", |meta| {
+        meta.builtin = BuiltinKind::ScriptModel;
+        add_prop(meta, "values", PropertyKind::Var, QmlValue::Array(Vec::new()), false);
+        add_prop(meta, "objectProp", PropertyKind::String, QmlValue::String(String::new()), false);
+        add_prop(meta, "comparisonMode", PropertyKind::Int, QmlValue::Number(1.0), false);
+        for signal in ["valuesChanged", "objectPropChanged", "comparisonModeChanged"] {
+            meta.signals.push(qml_runtime::SignalMeta {
+                name: signal.into(),
+                params: vec![],
+            });
+        }
+        meta.methods.push(qml_runtime::MethodMeta {
+            name: "rowCount".into(),
+            params: vec![],
+            description: "Return the number of rows".into(),
+        });
+    });
+
+    install_enum(engine, "ObjectComparison", &[("Identity", 0.0), ("Structure", 1.0)]);
 
     new_type(engine, "Region", |meta| {
         for (name, kind, default) in [
@@ -692,6 +772,34 @@ fn variant_option_matches(item: &QmlValue, available_width: f64) -> bool {
     min.is_none_or(|min| width >= min) && max.is_none_or(|max| width <= max)
 }
 
+fn variant_model_items(engine: &Engine, model: &QmlValue) -> Vec<QmlValue> {
+    match model {
+        QmlValue::Array(items) => items.clone(),
+        QmlValue::Map(map) => map
+            .get("values")
+            .or_else(|| map.get("items"))
+            .and_then(|value| value.as_array())
+            .map(|items| items.to_vec())
+            .unwrap_or_default(),
+        QmlValue::Object(id) => match engine.get_property(*id, "values") {
+            Ok(QmlValue::Array(items)) => items,
+            Ok(QmlValue::Map(map)) => map
+                .get("values")
+                .and_then(|value| value.as_array())
+                .map(|items| items.to_vec())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        },
+        QmlValue::Number(value) if value.is_finite() => {
+            let count = value.max(0.0) as usize;
+            (0..count)
+                .map(|index| QmlValue::Number(index as f64))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn recompute_variant(engine: &mut Engine, object: ObjectId, shared: &SharedState) {
     let model = engine
         .get_property(object, "model")
@@ -701,14 +809,16 @@ fn recompute_variant(engine: &mut Engine, object: ObjectId, shared: &SharedState
         .ok()
         .and_then(|value| value.as_f64())
         .unwrap_or(0.0);
-    let count = match &model {
-        QmlValue::Array(items) => items.len(),
-        QmlValue::Number(value) if value.is_finite() => value.max(0.0) as usize,
-        _ => 0,
-    };
+    let items = variant_model_items(engine, &model);
+    let count = items.len();
     let mut selected = if count == 0 { -1i64 } else { 0i64 };
-    if let QmlValue::Array(items) = &model {
-        if !items.is_empty() {
+    if count > 0 {
+        let selectable = match &model {
+            QmlValue::Number(_) => false,
+            QmlValue::Array(_) => true,
+            _ => items.iter().any(|item| matches!(item, QmlValue::Map(_))),
+        };
+        if selectable {
             if let Some(index) = items
                 .iter()
                 .rposition(|item| variant_option_matches(item, width))

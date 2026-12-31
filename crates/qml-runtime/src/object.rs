@@ -61,6 +61,14 @@ pub enum BuiltinKind {
     ListModel,
     /// `ListElement` (only meaningful inside `ListModel`).
     ListElement,
+    /// Quickshell `ObjectModel` (read-only list model of objects).
+    ObjectModel,
+    /// Quickshell `ScriptModel` (list model backed by a JavaScript array).
+    ScriptModel,
+    /// `ListView` delegate view.
+    ListView,
+    /// `GridView` delegate view.
+    GridView,
     /// `Behavior on <property>`.
     Behavior,
     /// `SequentialAnimation` / `ParallelAnimation`.
@@ -401,10 +409,15 @@ impl TypeRegistry {
                 .with_builtin(BuiltinKind::ListModel)
                 .with_property("dynamicRoles", PropertyKind::Bool, QmlValue::Bool(false))
                 .with_readonly_property("count", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_signal("countChanged", &[])
+                .with_signal("dataChanged", &["index", "role"])
+                .with_signal("dynamicRolesChanged", &[])
                 .with_method("append", &["data"], "Append an element")
                 .with_method("insert", &["index", "data"], "Insert an element")
                 .with_method("remove", &["index", "count"], "Remove elements")
+                .with_method("move", &["from", "to", "count"], "Move elements")
                 .with_method("get", &["index"], "Return the element at index")
+                .with_method("getProperty", &["index", "property"], "Return a role value")
                 .with_method("set", &["index", "data"], "Replace element data")
                 .with_method("setProperty", &["index", "property", "value"], "Set a role value")
                 .with_method("clear", &[], "Remove all elements"),
@@ -414,6 +427,134 @@ impl TypeRegistry {
             TypeMetadata::new("ListElement")
                 .with_builtin(BuiltinKind::ListElement),
         );
+
+        {
+            let mut list_view = TypeMetadata::new("ListView")
+                .with_builtin(BuiltinKind::ListView)
+                .with_default_property("data");
+            for (name, kind, default) in [
+                ("model", PropertyKind::Var, QmlValue::Undefined),
+                ("delegate", PropertyKind::Var, QmlValue::Undefined),
+                ("count", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("currentIndex", PropertyKind::Int, QmlValue::Number(-1.0)),
+                ("currentItem", PropertyKind::Var, QmlValue::Null),
+                ("currentSection", PropertyKind::String, QmlValue::String(String::new())),
+                ("contentX", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("contentY", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("contentWidth", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("contentHeight", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("x", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("y", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("width", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("height", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("implicitWidth", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("implicitHeight", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("orientation", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("spacing", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("cacheBuffer", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("boundsBehavior", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("highlightMoveDuration", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("highlightMoveVelocity", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("highlightRangeMode", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("keyNavigationWraps", PropertyKind::Bool, QmlValue::Bool(false)),
+                ("preferredHighlightBegin", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("preferredHighlightEnd", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("snapMode", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("highlight", PropertyKind::Var, QmlValue::Undefined),
+                ("header", PropertyKind::Var, QmlValue::Undefined),
+                ("footer", PropertyKind::Var, QmlValue::Undefined),
+                ("headerItem", PropertyKind::Var, QmlValue::Null),
+                ("footerItem", PropertyKind::Var, QmlValue::Null),
+                ("reuseItems", PropertyKind::Bool, QmlValue::Bool(false)),
+                ("layoutDirection", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("verticalLayoutDirection", PropertyKind::Int, QmlValue::Number(0.0)),
+            ] {
+                list_view = list_view.with_property(name, kind, default);
+            }
+            for signal in [
+                "currentIndexChanged",
+                "currentItemChanged",
+                "currentSectionChanged",
+                "countChanged",
+                "movementStarted",
+                "movementEnded",
+            ] {
+                list_view = list_view.with_signal(signal, &[]);
+            }
+            self.register(
+                list_view
+                    .with_method("itemAtIndex", &["index"], "Return the delegate at index")
+                    .with_method("positionViewAtIndex", &["index", "mode"], "Position the view at an index")
+                    .with_method("incrementCurrentIndex", &[], "Increment currentIndex")
+                    .with_method("decrementCurrentIndex", &[], "Decrement currentIndex")
+                    .with_method("positionViewAtBeginning", &[], "Scroll to the beginning")
+                    .with_method("positionViewAtEnd", &[], "Scroll to the end"),
+            );
+        }
+
+        {
+            let mut grid_view = TypeMetadata::new("GridView")
+                .with_builtin(BuiltinKind::GridView)
+                .with_default_property("data");
+            for (name, kind, default) in [
+                ("model", PropertyKind::Var, QmlValue::Undefined),
+                ("delegate", PropertyKind::Var, QmlValue::Undefined),
+                ("count", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("currentIndex", PropertyKind::Int, QmlValue::Number(-1.0)),
+                ("currentItem", PropertyKind::Var, QmlValue::Null),
+                ("currentSection", PropertyKind::String, QmlValue::String(String::new())),
+                ("contentX", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("contentY", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("contentWidth", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("contentHeight", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("x", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("y", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("width", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("height", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("implicitWidth", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("implicitHeight", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("cellWidth", PropertyKind::Real, QmlValue::Number(100.0)),
+                ("cellHeight", PropertyKind::Real, QmlValue::Number(100.0)),
+                ("flow", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("orientation", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("spacing", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("cacheBuffer", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("boundsBehavior", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("highlightMoveDuration", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("highlightMoveVelocity", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("highlightRangeMode", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("keyNavigationWraps", PropertyKind::Bool, QmlValue::Bool(false)),
+                ("snapMode", PropertyKind::Int, QmlValue::Number(0.0)),
+                ("highlight", PropertyKind::Var, QmlValue::Undefined),
+                ("header", PropertyKind::Var, QmlValue::Undefined),
+                ("footer", PropertyKind::Var, QmlValue::Undefined),
+                ("headerItem", PropertyKind::Var, QmlValue::Null),
+                ("footerItem", PropertyKind::Var, QmlValue::Null),
+                ("reuseItems", PropertyKind::Bool, QmlValue::Bool(false)),
+                ("layoutDirection", PropertyKind::Int, QmlValue::Number(0.0)),
+            ] {
+                grid_view = grid_view.with_property(name, kind, default);
+            }
+            for signal in [
+                "currentIndexChanged",
+                "currentItemChanged",
+                "currentSectionChanged",
+                "countChanged",
+                "movementStarted",
+                "movementEnded",
+            ] {
+                grid_view = grid_view.with_signal(signal, &[]);
+            }
+            self.register(
+                grid_view
+                    .with_method("itemAtIndex", &["index"], "Return the delegate at index")
+                    .with_method("positionViewAtIndex", &["index", "mode"], "Position the view at an index")
+                    .with_method("incrementCurrentIndex", &[], "Increment currentIndex")
+                    .with_method("decrementCurrentIndex", &[], "Decrement currentIndex")
+                    .with_method("positionViewAtBeginning", &[], "Scroll to the beginning")
+                    .with_method("positionViewAtEnd", &[], "Scroll to the end"),
+            );
+        }
 
         self.register(
             TypeMetadata::new("ColorAnimation")
@@ -479,6 +620,14 @@ impl TypeRegistry {
                 .with_property("height", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("spacing", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("columns", PropertyKind::Int, QmlValue::Number(4.0)),
+        );
+
+        self.register(
+            TypeMetadata::new("section")
+                .with_property("delegate", PropertyKind::Var, QmlValue::Undefined)
+                .with_property("property", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("criteria", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("orientation", PropertyKind::Int, QmlValue::Number(0.0)),
         );
 
         self.register(

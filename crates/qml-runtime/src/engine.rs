@@ -1,7 +1,7 @@
 //! Headless QML engine: arena, reactive bindings, events, timers, animations.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -337,6 +337,13 @@ pub(crate) struct BehaviorRunState {
     pub to_value: QmlValue,
 }
 
+#[derive(Debug, Clone)]
+struct ModelSpec {
+    index: usize,
+    model_data: QmlValue,
+    roles: BTreeMap<String, QmlValue>,
+}
+
 /// Headless QML runtime.
 pub struct Engine {
     pub(crate) config: EngineConfig,
@@ -378,7 +385,14 @@ pub struct Engine {
     pub(crate) singletons: FastMap<PathBuf, ObjectId>,
     pub(crate) loading_singletons: HashSet<PathBuf>,
     pub(crate) model_rows: FastMap<ObjectId, Vec<BTreeMap<String, QmlValue>>>,
+    pub(crate) list_model_roles: FastMap<ObjectId, Vec<String>>,
     pub(crate) container_instances: FastMap<ObjectId, Vec<ObjectId>>,
+    pub(crate) container_component: FastMap<ObjectId, Option<ObjectId>>,
+    pub(crate) container_roles: FastMap<ObjectId, Vec<String>>,
+    pub(crate) view_header_instances: FastMap<ObjectId, Option<ObjectId>>,
+    pub(crate) view_footer_instances: FastMap<ObjectId, Option<ObjectId>>,
+    pub(crate) view_section_instances: FastMap<ObjectId, Vec<ObjectId>>,
+    pub(crate) view_syncing: HashSet<ObjectId>,
     pub(crate) loader_items: FastMap<ObjectId, Option<ObjectId>>,
     pub(crate) pending_containers: VecDeque<ObjectId>,
     pub(crate) pending_container_set: HashSet<ObjectId>,
@@ -485,7 +499,14 @@ impl Engine {
             singletons: FastMap::default(),
             loading_singletons: HashSet::new(),
             model_rows: FastMap::default(),
+            list_model_roles: FastMap::default(),
             container_instances: FastMap::default(),
+            container_component: FastMap::default(),
+            container_roles: FastMap::default(),
+            view_header_instances: FastMap::default(),
+            view_footer_instances: FastMap::default(),
+            view_section_instances: FastMap::default(),
+            view_syncing: HashSet::new(),
             loader_items: FastMap::default(),
             pending_containers: VecDeque::new(),
             pending_container_set: HashSet::new(),
@@ -1504,11 +1525,149 @@ impl Engine {
                 ("Clockwise", 2.0),
                 ("Counterclockwise", 3.0),
             ],
+            "ListView" | "GridView" => &[
+                ("Vertical", 0.0),
+                ("Horizontal", 1.0),
+                ("LeftToRight", 0.0),
+                ("TopToBottom", 1.0),
+                ("FlowLeftToRight", 0.0),
+                ("FlowTopToBottom", 1.0),
+                ("Beginning", 0.0),
+                ("Center", 1.0),
+                ("End", 2.0),
+                ("Visible", 3.0),
+                ("Contain", 4.0),
+                ("SnapPosition", 5.0),
+                ("NoSnap", 0.0),
+                ("SnapToItem", 1.0),
+                ("SnapOneItem", 2.0),
+                ("NoHighlightRange", 0.0),
+                ("ApplyRange", 1.0),
+                ("StrictlyEnforceRange", 2.0),
+            ],
+            "ViewSection" => &[
+                ("FullString", 0.0),
+                ("FirstCharacter", 1.0),
+                ("SectionOnly", 2.0),
+            ],
             _ => return None,
         };
         let mut map = BTreeMap::new();
         for (key, value) in entries {
             map.insert((*key).to_string(), QmlValue::Number(*value));
+        }
+        Some(QmlValue::Map(map))
+    }
+
+    fn view_owner_for_object(
+        &self,
+        object: ObjectId,
+    ) -> Option<(ObjectId, Option<usize>, Option<ObjectId>)> {
+        let mut cursor = Some(object);
+        let mut guard = 0;
+        while let Some(current) = cursor {
+            guard += 1;
+            if guard > 256 {
+                break;
+            }
+            for (view, obj) in &self.objects {
+                if !matches!(obj.builtin, BuiltinKind::ListView | BuiltinKind::GridView) {
+                    continue;
+                }
+                if let Some(index) = self
+                    .container_instances
+                    .get(view)
+                    .and_then(|items| items.iter().position(|id| *id == current))
+                {
+                    return Some((*view, Some(index), Some(current)));
+                }
+                if self
+                    .view_section_instances
+                    .get(view)
+                    .is_some_and(|items| items.contains(&current))
+                {
+                    return Some((*view, None, Some(current)));
+                }
+                if self.view_header_instances.get(view).copied().flatten() == Some(current)
+                    || self.view_footer_instances.get(view).copied().flatten() == Some(current)
+                {
+                    return Some((*view, None, Some(current)));
+                }
+            }
+            if let Some(obj) = self.objects.get(&current) {
+                if matches!(obj.builtin, BuiltinKind::ListView | BuiltinKind::GridView) {
+                    return Some((current, None, None));
+                }
+                cursor = obj.parent;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    fn attached_namespace_value(&mut self, name: &str, current: ObjectId) -> Option<QmlValue> {
+        if !matches!(name, "ListView" | "GridView") {
+            return None;
+        }
+        let mut map = match self.globals.get(name) {
+            Some(QmlValue::Map(map)) => map.clone(),
+            _ => match Engine::namespace_value(name) {
+                Some(QmlValue::Map(map)) => map,
+                _ => BTreeMap::new(),
+            },
+        };
+        if let Some((view, delegate_index, matched_object)) = self.view_owner_for_object(current) {
+            let mut deps: Vec<PropertyId> = Vec::new();
+            if let Some(pid) = self.property_id(view, "currentIndex") {
+                deps.push(pid);
+            }
+            if let Some(pid) = self.property_id(view, "currentSection") {
+                deps.push(pid);
+            }
+            let current_index = self
+                .get_property(view, "currentIndex")
+                .ok()
+                .and_then(|value| value.as_f64())
+                .map(|value| value as i64)
+                .unwrap_or(-1);
+            let is_current = delegate_index
+                .is_some_and(|index| index as i64 == current_index);
+            map.insert("isCurrentItem".into(), QmlValue::Bool(is_current));
+            map.insert("view".into(), QmlValue::Object(view));
+            map.insert("delayRemove".into(), QmlValue::Bool(false));
+            let current_section = self
+                .get_property(view, "currentSection")
+                .ok()
+                .map(|value| match value {
+                    QmlValue::String(text) => QmlValue::String(text),
+                    other => other,
+                })
+                .unwrap_or(QmlValue::String(String::new()));
+            map.insert("currentSection".into(), current_section.clone());
+            let delegate = delegate_index
+                .and_then(|index| {
+                    self.container_instances
+                        .get(&view)
+                        .and_then(|items| items.get(index).copied())
+                })
+                .or(matched_object);
+            if let Some(delegate) = delegate {
+                if let Some(pid) = self.property_id(delegate, "section") {
+                    deps.push(pid);
+                }
+            }
+            let section = delegate
+                .and_then(|delegate| self.get_property(delegate, "section").ok())
+                .unwrap_or(current_section);
+            map.insert("section".into(), section);
+            map.insert("currentIndex".into(), QmlValue::Number(current_index as f64));
+            if let Some(index) = delegate_index {
+                map.insert("index".into(), QmlValue::Number(index as f64));
+            }
+            if let Some(recorder) = self.dep_recorder.as_mut() {
+                recorder.extend(deps);
+            }
         }
         Some(QmlValue::Map(map))
     }
@@ -1982,8 +2141,43 @@ impl Engine {
                     self.enqueue_container(object_id);
                 }
             }
+            BuiltinKind::ListView | BuiltinKind::GridView => {
+                if prop_name == "currentIndex" {
+                    self.sync_view_selection(object_id);
+                }
+                if matches!(prop_name.as_str(), "model" | "delegate" | "header" | "footer") {
+                    self.enqueue_container(object_id);
+                } else if matches!(
+                    prop_name.as_str(),
+                    "orientation"
+                        | "spacing"
+                        | "cacheBuffer"
+                        | "width"
+                        | "height"
+                        | "contentX"
+                        | "contentY"
+                        | "cellWidth"
+                        | "cellHeight"
+                        | "flow"
+                ) && !self.geometry_active
+                    && !self.layout_active
+                {
+                    self.geometry_dirty = true;
+                }
+            }
             BuiltinKind::ListElement => {}
             BuiltinKind::ListModel => {}
+            BuiltinKind::ObjectModel => {
+                if prop_name == "values" {
+                    self.sync_object_model_change(object_id, &old_value, &new_value);
+                    self.notify_model_changed(object_id);
+                }
+            }
+            BuiltinKind::ScriptModel => {
+                if prop_name == "values" || prop_name == "objectProp" || prop_name == "comparisonMode" {
+                    self.notify_model_changed(object_id);
+                }
+            }
             BuiltinKind::AnimationGroup => {
                 if prop_name == "running" {
                     if new_value.is_truthy() {
@@ -2094,6 +2288,13 @@ impl Engine {
             .get("destruction")
             .cloned()
             .unwrap_or_default();
+        let mut affected_containers: Vec<ObjectId> = Vec::new();
+        for (container, items) in self.container_instances.iter_mut() {
+            if *container != object && items.contains(&object) {
+                items.retain(|id| *id != object);
+                affected_containers.push(*container);
+            }
+        }
         self.cancel_async_job(object);
         self.native_methods.retain(|(owner, _), _| *owner != object);
         self.native_property_listeners.retain(|(owner, _), _| *owner != object);
@@ -2157,7 +2358,13 @@ impl Engine {
                     self.destroy_object(item);
                 }
             }
-        } else if matches!(builtin, BuiltinKind::Repeater | BuiltinKind::Instantiator) {
+        } else if matches!(
+            builtin,
+            BuiltinKind::Repeater
+                | BuiltinKind::Instantiator
+                | BuiltinKind::ListView
+                | BuiltinKind::GridView
+        ) {
             if let Some(items) = self.container_instances.remove(&object) {
                 for item in items {
                     if item != object && self.objects.contains_key(&item) {
@@ -2165,8 +2372,31 @@ impl Engine {
                     }
                 }
             }
+            if let Some(Some(header)) = self.view_header_instances.remove(&object) {
+                if header != object && self.objects.contains_key(&header) {
+                    self.destroy_object(header);
+                }
+            }
+            if let Some(Some(footer)) = self.view_footer_instances.remove(&object) {
+                if footer != object && self.objects.contains_key(&footer) {
+                    self.destroy_object(footer);
+                }
+            }
+            if let Some(sections) = self.view_section_instances.remove(&object) {
+                for section in sections {
+                    if section != object && self.objects.contains_key(&section) {
+                        self.destroy_object(section);
+                    }
+                }
+            }
         }
         self.model_rows.remove(&object);
+        self.list_model_roles.remove(&object);
+        self.container_component.remove(&object);
+        self.container_roles.remove(&object);
+        self.view_header_instances.remove(&object);
+        self.view_footer_instances.remove(&object);
+        self.view_section_instances.remove(&object);
         self.pending_destroy.retain(|id| *id != object);
         self.pending_container_set.remove(&object);
         self.pending_containers.retain(|item| *item != object);
@@ -2273,6 +2503,9 @@ impl Engine {
             for bid in stale_bindings {
                 self.remove_binding(bid);
             }
+        }
+        if !affected_containers.is_empty() {
+            self.sync_containers_after_instance_loss(affected_containers);
         }
         let scoped_hooks = self
             .native_object_destroy_hooks
@@ -3993,6 +4226,12 @@ impl Engine {
             BuiltinKind::Repeater | BuiltinKind::Instantiator => {
                 self.rebuild_instances(object)
             }
+            BuiltinKind::ListView | BuiltinKind::GridView => {
+                self.rebuild_instances(object);
+                self.update_view_extras(object);
+                self.sync_view_selection(object);
+                self.geometry_dirty = true;
+            }
             BuiltinKind::AnimationGroup => {
                 if self.read_bool_property(object, "running") {
                     self.start_animation_group(object);
@@ -4151,22 +4390,24 @@ impl Engine {
         self.loader_items.insert(loader, item);
     }
 
-    fn push_model_values_specs(
-        values: Vec<QmlValue>,
-        specs: &mut Vec<(usize, QmlValue, BTreeMap<String, QmlValue>)>,
-    ) {
-        for (index, value) in values.into_iter().enumerate() {
-            let roles = match &value {
+    fn push_model_values_specs(values: &[QmlValue], specs: &mut Vec<ModelSpec>) {
+        let base = specs.len();
+        for (offset, value) in values.iter().enumerate() {
+            let roles = match value {
                 QmlValue::Map(row) => row.clone(),
                 _ => BTreeMap::new(),
             };
-            specs.push((index, value, roles));
+            specs.push(ModelSpec {
+                index: base + offset,
+                model_data: value.clone(),
+                roles,
+            });
         }
     }
 
     fn push_map_model_specs(
         map: &BTreeMap<String, QmlValue>,
-        specs: &mut Vec<(usize, QmlValue, BTreeMap<String, QmlValue>)>,
+        specs: &mut Vec<ModelSpec>,
     ) {
         let values = map
             .get("values")
@@ -4174,81 +4415,62 @@ impl Engine {
             .and_then(|value| value.as_array())
             .map(|values| values.to_vec());
         if let Some(values) = values {
-            Self::push_model_values_specs(values, specs);
+            Self::push_model_values_specs(&values, specs);
         } else if let Some(count) = map.get("count").and_then(QmlValue::as_f64) {
             let count = count.trunc().max(0.0) as usize;
             for index in 0..count {
-                specs.push((
+                specs.push(ModelSpec {
                     index,
-                    QmlValue::Number(index as f64),
-                    BTreeMap::new(),
-                ));
+                    model_data: QmlValue::Number(index as f64),
+                    roles: BTreeMap::new(),
+                });
             }
         } else {
-            specs.push((0, QmlValue::Map(map.clone()), map.clone()));
+            let index = specs.len();
+            specs.push(ModelSpec {
+                index,
+                model_data: QmlValue::Map(map.clone()),
+                roles: map.clone(),
+            });
         }
     }
 
-    fn rebuild_instances(&mut self, container: ObjectId) {
-        let Some(obj) = self.objects.get(&container) else {
-            return;
-        };
-        let model = obj
-            .property("model")
-            .map(|property| property.value.clone())
-            .unwrap_or(QmlValue::Undefined);
-        let component = match obj.property("delegate").map(|p| p.value.clone()) {
-            Some(QmlValue::Object(id))
-                if self
-                    .objects
-                    .get(&id)
-                    .is_some_and(|obj| obj.builtin == BuiltinKind::Component) =>
-            {
-                Some(id)
-            }
-            _ => None,
-        };
-        let old = self
-            .container_instances
-            .remove(&container)
-            .unwrap_or_default();
-        for item in old {
-            if item != container && self.objects.contains_key(&item) {
-                self.destroy_object(item);
-            }
-        }
-        let mut specs: Vec<(usize, QmlValue, BTreeMap<String, QmlValue>)> = Vec::new();
-        match &model {
+    fn model_specs(&self, model: &QmlValue) -> Vec<ModelSpec> {
+        let mut specs = Vec::new();
+        match model {
             QmlValue::Number(value) if value.is_finite() => {
                 let count = value.trunc().max(0.0).min(usize::MAX as f64) as usize;
                 for index in 0..count {
-                    specs.push((
+                    specs.push(ModelSpec {
                         index,
-                        QmlValue::Number(index as f64),
-                        BTreeMap::new(),
-                    ));
+                        model_data: QmlValue::Number(index as f64),
+                        roles: BTreeMap::new(),
+                    });
                 }
             }
             QmlValue::Array(values) => {
                 for (index, value) in values.iter().enumerate() {
-                    specs.push((index, value.clone(), BTreeMap::new()));
+                    specs.push(ModelSpec {
+                        index,
+                        model_data: value.clone(),
+                        roles: BTreeMap::new(),
+                    });
                 }
             }
             QmlValue::Object(id) => {
-                let is_list_model = self
-                    .objects
-                    .get(id)
-                    .is_some_and(|obj| obj.builtin == BuiltinKind::ListModel);
-                if is_list_model {
+                let Some(obj) = self.objects.get(id) else {
+                    return specs;
+                };
+                if obj.builtin == BuiltinKind::ListModel {
                     let rows = self.model_rows.get(id).cloned().unwrap_or_default();
                     for (index, row) in rows.into_iter().enumerate() {
-                        specs.push((
+                        specs.push(ModelSpec {
                             index,
-                            QmlValue::Map(row.clone()),
-                            row,
-                        ));
+                            model_data: QmlValue::Map(row.clone()),
+                            roles: row,
+                        });
                     }
-                } else if let Some(obj) = self.objects.get(id) {
+                } else {
                     let values = obj
                         .property("values")
                         .or_else(|| obj.property("items"))
@@ -4260,18 +4482,18 @@ impl Engine {
                                 .cloned()
                         });
                     if let Some(QmlValue::Array(values)) = values {
-                        Self::push_model_values_specs(values, &mut specs);
+                        Self::push_model_values_specs(&values, &mut specs);
                     } else if let Some(count) = obj
                         .property("count")
                         .and_then(|property| property.value.as_f64())
                     {
                         let count = count.trunc().max(0.0) as usize;
                         for index in 0..count {
-                            specs.push((
+                            specs.push(ModelSpec {
                                 index,
-                                QmlValue::Number(index as f64),
-                                BTreeMap::new(),
-                            ));
+                                model_data: QmlValue::Number(index as f64),
+                                roles: BTreeMap::new(),
+                            });
                         }
                     }
                 }
@@ -4281,37 +4503,213 @@ impl Engine {
             }
             _ => {}
         }
-        let mut items = Vec::new();
-        if let Some(component_id) = component {
-            if let Some(template) = self.component_template_of(component_id) {
-                let parent = self
+        specs
+    }
+
+    fn delegate_component(&self, container: ObjectId) -> Option<ObjectId> {
+        let obj = self.objects.get(&container)?;
+        match obj.property("delegate").map(|p| p.value.clone()) {
+            Some(QmlValue::Object(id))
+                if self
                     .objects
+                    .get(&id)
+                    .is_some_and(|obj| obj.builtin == BuiltinKind::Component) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+
+    fn delegate_model_map(spec: &ModelSpec) -> QmlValue {
+        let mut map = spec.roles.clone();
+        map.insert("modelData".to_string(), spec.model_data.clone());
+        map.insert("index".to_string(), QmlValue::Number(spec.index as f64));
+        QmlValue::Map(map)
+    }
+
+    fn set_delegate_property(&mut self, item: ObjectId, name: &str, value: QmlValue, force: bool) {
+        if self.objects.get(&item).is_none_or(|obj| obj.destroyed) {
+            return;
+        }
+        let pid = if let Some(pid) = self.property_id(item, name) {
+            Some(pid)
+        } else {
+            let Some(obj) = self.objects.get_mut(&item) else {
+                return;
+            };
+            obj.dynamic_properties.remove(name);
+            Some(obj.add_property(
+                name.to_string(),
+                PropertyKind::Var,
+                QmlValue::Undefined,
+                false,
+                false,
+                None,
+            ))
+        };
+        let Some(pid) = pid else { return };
+        let has_binding = self.target_bindings.contains_key(&pid);
+        let break_binding = force || !has_binding;
+        let _ = self.assign_property_id(pid, value, break_binding, false);
+    }
+
+    fn update_delegate_model(
+        &mut self,
+        item: ObjectId,
+        spec: &ModelSpec,
+        old_roles: &[String],
+    ) -> Vec<String> {
+        for role in old_roles {
+            if !spec.roles.contains_key(role) {
+                self.set_delegate_property(item, role, QmlValue::Undefined, false);
+            }
+        }
+        self.set_delegate_property(
+            item,
+            "index",
+            QmlValue::Number(spec.index as f64),
+            true,
+        );
+        self.set_delegate_property(item, "modelData", spec.model_data.clone(), true);
+        self.set_delegate_property(item, "model", Self::delegate_model_map(spec), true);
+        let mut roles = Vec::new();
+        for (role, value) in &spec.roles {
+            if role == "index" || role == "modelData" || role == "model" {
+                continue;
+            }
+            self.set_delegate_property(item, role, value.clone(), false);
+            roles.push(role.clone());
+        }
+        self.rebind_subtree_bindings(item);
+        roles
+    }
+
+    fn subtree_objects(&self, root: ObjectId) -> Vec<ObjectId> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(obj) = self.objects.get(&id) else {
+                continue;
+            };
+            if obj.destroyed {
+                continue;
+            }
+            out.push(id);
+            stack.extend(obj.children.iter().copied());
+        }
+        out
+    }
+
+    fn rebind_subtree_bindings(&mut self, root: ObjectId) {
+        let objects: HashSet<ObjectId> = self.subtree_objects(root).into_iter().collect();
+        if objects.is_empty() {
+            return;
+        }
+        let bids: Vec<BindingId> = self
+            .bindings
+            .iter()
+            .filter(|(_, binding)| objects.contains(&binding.target.object))
+            .map(|(id, _)| *id)
+            .collect();
+        for bid in bids {
+            self.enqueue_dirty(bid);
+        }
+    }
+
+    fn instantiate_delegate_component(
+        &mut self,
+        component_id: ObjectId,
+        parent: ObjectId,
+    ) -> Result<ObjectId, LoadError> {
+        let template = self
+            .component_template_of(component_id)
+            .ok_or_else(|| LoadError::Unsupported {
+                what: "container delegate has no template".to_string(),
+                line: 0,
+            })?;
+        let lexical_scope = self.objects.get(&component_id).map(|obj| obj.scope);
+        let imports = lexical_scope
+            .and_then(|scope| self.scope_imports.get(&scope).cloned())
+            .unwrap_or_default();
+        self.instantiate_component_with_imports(
+            &template,
+            Some(parent),
+            lexical_scope,
+            imports,
+        )
+    }
+
+    fn rebuild_instances(&mut self, container: ObjectId) {
+        let Some((model, component, type_name)) = self.objects.get(&container).map(|obj| {
+            (
+                obj.property("model")
+                    .map(|property| property.value.clone())
+                    .unwrap_or(QmlValue::Undefined),
+                self.delegate_component(container),
+                obj.type_name.clone(),
+            )
+        }) else {
+            return;
+        };
+        let specs = self.model_specs(&model);
+        let previous_component = self
+            .container_component
+            .get(&container)
+            .copied()
+            .flatten();
+        let old_instances = self
+            .container_instances
+            .remove(&container)
+            .unwrap_or_default();
+        let reuse = component.is_some() && previous_component == component;
+        let mut old_instances = old_instances;
+        if !reuse {
+            for item in old_instances.drain(..) {
+                if item != container && self.objects.contains_key(&item) {
+                    self.destroy_object(item);
+                }
+            }
+        }
+        let mut items: Vec<ObjectId> = Vec::new();
+        let old_roles = self.container_roles.get(&container).cloned().unwrap_or_default();
+        let mut all_roles = BTreeSet::new();
+        for spec in &specs {
+            for role in spec.roles.keys() {
+                if role != "index" && role != "modelData" && role != "model" {
+                    all_roles.insert(role.clone());
+                }
+            }
+        }
+        let new_roles: Vec<String> = all_roles.into_iter().collect();
+        if let Some(component_id) = component {
+            let parent = if matches!(
+                self.objects.get(&container).map(|obj| obj.builtin),
+                Some(BuiltinKind::ListView | BuiltinKind::GridView)
+            ) {
+                container
+            } else {
+                self.objects
                     .get(&container)
                     .and_then(|obj| obj.parent)
-                    .unwrap_or(container);
-                let lexical_scope = self.objects.get(&component_id).map(|obj| obj.scope);
-                let imports = lexical_scope
-                    .and_then(|scope| self.scope_imports.get(&scope).cloned())
-                    .unwrap_or_default();
-                for (index, model_data, roles) in specs {
-                    match self.instantiate_component_with_imports(
-                        &template,
-                        Some(parent),
-                        lexical_scope,
-                        imports.clone(),
-                    ) {
-                        Ok(item) => {
-                            self.set_container_property(
-                                item,
-                                "index",
-                                QmlValue::Number(index as f64),
-                            );
-                            self.set_container_property(item, "modelData", model_data);
-                            for (role, value) in roles {
-                                self.set_container_property(item, &role, value);
-                            }
-                            items.push(item);
-                        }
+                    .unwrap_or(container)
+            };
+            for spec in &specs {
+                let existing = old_instances.get(spec.index).copied().filter(|id| {
+                    *id != container
+                        && self
+                            .objects
+                            .get(id)
+                            .is_some_and(|item| !item.destroyed)
+                });
+                let item = match existing {
+                    Some(item) => item,
+                    None => match self.instantiate_delegate_component(component_id, parent) {
+                        Ok(item) => item,
                         Err(error) => {
                             self.diagnostics.push(
                                 Diagnostic::new(
@@ -4322,14 +4720,366 @@ impl Engine {
                                 )
                                 .with_object(container),
                             );
+                            continue;
                         }
-                    }
+                    },
+                };
+                self.update_delegate_model(item, spec, &old_roles);
+                items.push(item);
+            }
+            let keep: HashSet<ObjectId> = items.iter().copied().collect();
+            for old in old_instances {
+                if !keep.contains(&old)
+                    && old != container
+                    && self.objects.contains_key(&old)
+                {
+                    self.destroy_object(old);
+                }
+            }
+        } else {
+            for old in old_instances {
+                if old != container && self.objects.contains_key(&old) {
+                    self.destroy_object(old);
                 }
             }
         }
         let count = items.len();
-        self.container_instances.insert(container, items);
+        self.container_instances.insert(container, items.clone());
+        self.container_component
+            .insert(container, component);
+        if !new_roles.is_empty() {
+            self.container_roles.insert(container, new_roles);
+        } else {
+            self.container_roles.remove(&container);
+        }
         self.set_container_property(container, "count", QmlValue::Number(count as f64));
+        if type_name == "Variants" {
+            let instances = items
+                .iter()
+                .map(|id| QmlValue::Object(*id))
+                .collect::<Vec<_>>();
+            self.set_container_property(container, "instances", QmlValue::Array(instances));
+        }
+        if matches!(
+            self.objects.get(&container).map(|obj| obj.builtin),
+            Some(BuiltinKind::ListView | BuiltinKind::GridView)
+        ) {
+            let current = self
+                .get_property(container, "currentIndex")
+                .ok()
+                .and_then(|value| value.as_f64())
+                .map(|value| value as i64)
+                .unwrap_or(-1);
+            if count > 0 && current < 0 {
+                self.set_container_property(
+                    container,
+                    "currentIndex",
+                    QmlValue::Number(0.0),
+                );
+            }
+        }
+    }
+
+    fn instantiate_component_at(
+        &mut self,
+        component_id: ObjectId,
+        parent: ObjectId,
+    ) -> Option<ObjectId> {
+        self.instantiate_delegate_component(component_id, parent).ok()
+    }
+
+    fn read_component_property(&self, object: ObjectId, property: &str) -> Option<ObjectId> {
+        let raw = self.get_property(object, property).ok()?;
+        match raw {
+            QmlValue::Object(id)
+                if self
+                    .objects
+                    .get(&id)
+                    .is_some_and(|obj| obj.builtin == BuiltinKind::Component) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+
+    fn update_view_single_extra(
+        &mut self,
+        view: ObjectId,
+        property: &str,
+        item_property: &str,
+        store: bool,
+    ) {
+        let component = self.read_component_property(view, property);
+        let old = if store {
+            self.view_header_instances.get(&view).copied().flatten()
+        } else {
+            self.view_footer_instances.get(&view).copied().flatten()
+        };
+        if let Some(old) = old {
+            if old != view && self.objects.contains_key(&old) {
+                self.destroy_object(old);
+            }
+        }
+        let mut created = None;
+        let mut owned = false;
+        if let Some(component) = component {
+            created = self.instantiate_component_at(component, view);
+            owned = created.is_some();
+        } else if let Ok(QmlValue::Object(id)) = self.get_property(view, property) {
+            if self
+                .objects
+                .get(&id)
+                .is_some_and(|obj| obj.builtin != BuiltinKind::Component)
+            {
+                created = Some(id);
+            }
+        }
+        let stored = if owned { created } else { None };
+        if store {
+            self.view_header_instances.insert(view, stored);
+        } else {
+            self.view_footer_instances.insert(view, stored);
+        }
+        let value = created.map(QmlValue::Object).unwrap_or(QmlValue::Null);
+        self.set_container_property(view, item_property, value);
+    }
+
+    fn view_section_config(&self, view: ObjectId) -> Option<(String, ObjectId, i64)> {
+        let group = self.group_objects.get(&(view, "section".to_string())).copied()?;
+        let property = match self.get_property(group, "property").ok()? {
+            QmlValue::String(text) if !text.is_empty() => text,
+            _ => return None,
+        };
+        let delegate = match self.get_property(group, "delegate").ok()? {
+            QmlValue::Object(id)
+                if self
+                    .objects
+                    .get(&id)
+                    .is_some_and(|obj| obj.builtin == BuiltinKind::Component) =>
+            {
+                id
+            }
+            _ => return None,
+        };
+        let criteria = self
+            .get_property(group, "criteria")
+            .ok()
+            .and_then(|value| value.as_f64())
+            .map(|value| value as i64)
+            .unwrap_or(0);
+        Some((property, delegate, criteria))
+    }
+
+    fn section_label_for_spec(spec: &ModelSpec, property: &str, criteria: i64) -> Option<String> {
+        let value = spec
+            .roles
+            .get(property)
+            .cloned()
+            .or_else(|| match &spec.model_data {
+                QmlValue::Map(map) => map.get(property).cloned(),
+                _ => None,
+            })?;
+        let mut label = match value {
+            QmlValue::Undefined | QmlValue::Null => return None,
+            other => other.to_js_string(),
+        };
+        if criteria == 1 {
+            label = label.chars().next().map(|ch| ch.to_string()).unwrap_or_default();
+        } else if criteria == 2 {
+            label.clear();
+        }
+        Some(label)
+    }
+
+    fn update_view_extras(&mut self, view: ObjectId) {
+        self.update_view_single_extra(view, "header", "headerItem", true);
+        self.update_view_single_extra(view, "footer", "footerItem", false);
+        let old_sections = self
+            .view_section_instances
+            .remove(&view)
+            .unwrap_or_default();
+        for section in old_sections {
+            if section != view && self.objects.contains_key(&section) {
+                self.destroy_object(section);
+            }
+        }
+        let Some((property, delegate_component, criteria)) = self.view_section_config(view) else {
+            return;
+        };
+        let model = self
+            .get_property(view, "model")
+            .unwrap_or(QmlValue::Undefined);
+        let specs = self.model_specs(&model);
+        let mut sections = Vec::new();
+        let mut previous: Option<String> = None;
+        let mut labels: Vec<Option<String>> = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            let label = Self::section_label_for_spec(spec, &property, criteria);
+            labels.push(label.clone());
+            if label.is_some() && label != previous {
+                if let Some(section_item) =
+                    self.instantiate_component_at(delegate_component, view)
+                {
+                    let label_value =
+                        QmlValue::String(label.clone().unwrap_or_default());
+                    self.set_delegate_property(
+                        section_item,
+                        "section",
+                        label_value.clone(),
+                        true,
+                    );
+                    self.set_delegate_property(
+                        section_item,
+                        "index",
+                        QmlValue::Number(spec.index as f64),
+                        true,
+                    );
+                    sections.push(section_item);
+                }
+            }
+            previous = label;
+        }
+        self.view_section_instances.insert(view, sections);
+        let delegates = self
+            .container_instances
+            .get(&view)
+            .cloned()
+            .unwrap_or_default();
+        for (index, item) in delegates.into_iter().enumerate() {
+            if let Some(label) = labels.get(index).cloned().flatten() {
+                self.set_delegate_property(
+                    item,
+                    "section",
+                    QmlValue::String(label),
+                    true,
+                );
+            }
+        }
+        self.rebind_subtree_bindings(view);
+    }
+
+    fn sync_view_selection(&mut self, view: ObjectId) {
+        if !self.view_syncing.insert(view) {
+            return;
+        }
+        if !self.objects.contains_key(&view) {
+            self.view_syncing.remove(&view);
+            return;
+        }
+        let items = self
+            .container_instances
+            .get(&view)
+            .cloned()
+            .unwrap_or_default();
+        let count = items.len() as i64;
+        let mut current = self
+            .get_property(view, "currentIndex")
+            .ok()
+            .and_then(|value| value.as_f64())
+            .map(|value| value as i64)
+            .unwrap_or(-1);
+        if count <= 0 {
+            current = -1;
+        } else if current >= count {
+            current = count - 1;
+        }
+        let stored = self
+            .get_property(view, "currentIndex")
+            .ok()
+            .and_then(|value| value.as_f64())
+            .map(|value| value as i64)
+            .unwrap_or(-1);
+        if stored != current {
+            self.set_container_property(view, "currentIndex", QmlValue::Number(current as f64));
+        }
+        let current_item = if current >= 0 {
+            items
+                .get(current as usize)
+                .copied()
+                .filter(|id| self.objects.get(id).is_some_and(|obj| !obj.destroyed))
+                .map(QmlValue::Object)
+                .unwrap_or(QmlValue::Null)
+        } else {
+            QmlValue::Null
+        };
+        let old_item = self
+            .get_property(view, "currentItem")
+            .unwrap_or(QmlValue::Null);
+        if !values_equal(&old_item, &current_item) {
+            self.set_container_property(view, "currentItem", current_item);
+        }
+        if let Some((property, _component, criteria)) = self.view_section_config(view) {
+            let model = self
+                .get_property(view, "model")
+                .unwrap_or(QmlValue::Undefined);
+            let specs = self.model_specs(&model);
+            let section = if current >= 0 {
+                specs
+                    .get(current as usize)
+                    .and_then(|spec| Self::section_label_for_spec(spec, &property, criteria))
+                    .map(QmlValue::String)
+                    .unwrap_or(QmlValue::String(String::new()))
+            } else {
+                QmlValue::String(String::new())
+            };
+            let old_section = self
+                .get_property(view, "currentSection")
+                .unwrap_or(QmlValue::String(String::new()));
+            if !values_equal(&old_section, &section) {
+                self.set_container_property(view, "currentSection", section);
+            }
+        }
+        self.view_syncing.remove(&view);
+    }
+
+    fn sync_containers_after_instance_loss(&mut self, containers: Vec<ObjectId>) {
+        for container in containers {
+            if !self.objects.contains_key(&container) {
+                continue;
+            }
+            let items = self
+                .container_instances
+                .get(&container)
+                .cloned()
+                .unwrap_or_default();
+            let live: Vec<ObjectId> = items
+                .into_iter()
+                .filter(|id| {
+                    *id != container
+                        && self
+                            .objects
+                            .get(id)
+                            .is_some_and(|obj| !obj.destroyed)
+                })
+                .collect();
+            let count = live.len();
+            self.container_instances.insert(container, live.clone());
+            self.set_container_property(container, "count", QmlValue::Number(count as f64));
+            let type_name = self
+                .objects
+                .get(&container)
+                .map(|obj| obj.type_name.clone())
+                .unwrap_or_default();
+            if type_name == "Variants" {
+                let instances = live
+                    .iter()
+                    .map(|id| QmlValue::Object(*id))
+                    .collect::<Vec<_>>();
+                self.set_container_property(
+                    container,
+                    "instances",
+                    QmlValue::Array(instances),
+                );
+            }
+            if matches!(
+                self.objects.get(&container).map(|obj| obj.builtin),
+                Some(BuiltinKind::ListView | BuiltinKind::GridView)
+            ) {
+                self.sync_view_selection(container);
+                self.geometry_dirty = true;
+            }
+        }
     }
 
     fn container_item_at(&self, container: ObjectId, index: i64) -> QmlValue {
@@ -4348,10 +5098,15 @@ impl Engine {
             .objects
             .values()
             .filter(|obj| {
-                matches!(obj.builtin, BuiltinKind::Repeater | BuiltinKind::Instantiator)
-                    && obj
-                        .property("model")
-                        .is_some_and(|property| property.value.as_object() == Some(model))
+                matches!(
+                    obj.builtin,
+                    BuiltinKind::Repeater
+                        | BuiltinKind::Instantiator
+                        | BuiltinKind::ListView
+                        | BuiltinKind::GridView
+                ) && obj
+                    .property("model")
+                    .is_some_and(|property| property.value.as_object() == Some(model))
             })
             .map(|obj| obj.id)
             .collect();
@@ -4364,19 +5119,82 @@ impl Engine {
         self.model_rows.get(&model).cloned().unwrap_or_default()
     }
 
+    fn compute_list_model_roles(
+        rows: &[BTreeMap<String, QmlValue>],
+    ) -> Vec<String> {
+        let mut roles = BTreeSet::new();
+        for row in rows {
+            for role in row.keys() {
+                roles.insert(role.clone());
+            }
+        }
+        roles.into_iter().collect()
+    }
+
     fn sync_list_model_count(&mut self, model: ObjectId) {
-        let count = self.model_rows.get(&model).map_or(0, Vec::len);
-        if let Some(pid) = self.property_id(model, "count") {
-            let _ = self.assign_property_id(pid, QmlValue::Number(count as f64), false, false);
+        let rows = self.model_rows.get(&model).cloned().unwrap_or_default();
+        let count = rows.len();
+        let new_roles = Self::compute_list_model_roles(&rows);
+        let old_roles = self
+            .list_model_roles
+            .get(&model)
+            .cloned()
+            .unwrap_or_default();
+        if new_roles != old_roles {
+            self.list_model_roles.insert(model, new_roles);
+            let dynamic = self
+                .get_property(model, "dynamicRoles")
+                .ok()
+                .is_some_and(|value| value.is_truthy());
+            if !dynamic && self.property_id(model, "dynamicRoles").is_some() {
+                let _ = self.set_container_property(
+                    model,
+                    "dynamicRoles",
+                    QmlValue::Bool(true),
+                );
+            } else {
+                let _ = self.emit_signal(model, "dynamicRolesChanged", Vec::new());
+            }
+        }
+        let old_count = self
+            .get_property(model, "count")
+            .ok()
+            .and_then(|value| value.as_f64())
+            .map(|value| value as i64)
+            .unwrap_or(-1);
+        if old_count != count as i64 {
+            self.set_container_property(model, "count", QmlValue::Number(count as f64));
         }
         self.notify_model_changed(model);
     }
 
-    fn list_model_data_map(value: &QmlValue) -> Option<BTreeMap<String, QmlValue>> {
+    fn list_model_value_map(&self, value: &QmlValue) -> Option<BTreeMap<String, QmlValue>> {
         match value {
             QmlValue::Map(map) => Some(map.clone()),
+            QmlValue::Object(id) => {
+                let obj = self.objects.get(id)?;
+                let mut map = BTreeMap::new();
+                for property in &obj.properties {
+                    map.insert(property.name.clone(), property.value.clone());
+                }
+                for (name, value) in &obj.dynamic_properties {
+                    map.entry(name.clone()).or_insert_with(|| value.clone());
+                }
+                Some(map)
+            }
             _ => None,
         }
+    }
+
+    fn emit_list_model_data_changed(&mut self, model: ObjectId, index: i64, role: &str) {
+        let _ = self.emit_signal(
+            model,
+            "dataChanged",
+            vec![
+                QmlValue::Number(index as f64),
+                QmlValue::String(role.to_string()),
+            ],
+        );
     }
 
     fn list_model_method(
@@ -4387,12 +5205,15 @@ impl Engine {
     ) -> Option<Result<QmlValue, JsError>> {
         match name {
             "append" => {
-                let data = args.first().and_then(Self::list_model_data_map);
+                let data = args.first().and_then(|value| self.list_model_value_map(value));
                 let Some(data) = data else {
                     return Some(Err(JsError::new("ListModel.append expects an object")));
                 };
-                self.model_rows.entry(model).or_default().push(data);
+                let rows = self.model_rows.entry(model).or_default();
+                rows.push(data);
+                let index = rows.len() as i64 - 1;
                 self.sync_list_model_count(model);
+                self.emit_list_model_data_changed(model, index, "");
                 Some(Ok(QmlValue::Undefined))
             }
             "insert" => {
@@ -4401,7 +5222,7 @@ impl Engine {
                     .and_then(QmlValue::as_f64)
                     .map(|value| value.trunc().max(0.0) as usize)
                     .unwrap_or(0);
-                let data = args.get(1).and_then(Self::list_model_data_map);
+                let data = args.get(1).and_then(|value| self.list_model_value_map(value));
                 let Some(data) = data else {
                     return Some(Err(JsError::new("ListModel.insert expects an object")));
                 };
@@ -4409,6 +5230,7 @@ impl Engine {
                 let index = index.min(rows.len());
                 rows.insert(index, data);
                 self.sync_list_model_count(model);
+                self.emit_list_model_data_changed(model, index as i64, "");
                 Some(Ok(QmlValue::Undefined))
             }
             "remove" => {
@@ -4422,12 +5244,44 @@ impl Engine {
                     .and_then(QmlValue::as_f64)
                     .map(|value| value.trunc().max(0.0) as usize)
                     .unwrap_or(1);
-                let rows = self.model_rows.entry(model).or_default();
-                if index < rows.len() {
-                    let end = (index + remove_count.max(1)).min(rows.len());
-                    rows.drain(index..end);
+                {
+                    let rows = self.model_rows.entry(model).or_default();
+                    if index < rows.len() && remove_count > 0 {
+                        let end = (index + remove_count).min(rows.len());
+                        rows.drain(index..end);
+                    }
                 }
                 self.sync_list_model_count(model);
+                self.emit_list_model_data_changed(model, index as i64, "");
+                Some(Ok(QmlValue::Undefined))
+            }
+            "move" => {
+                let from = args
+                    .first()
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc().max(0.0) as usize)
+                    .unwrap_or(0);
+                let to = args
+                    .get(1)
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc().max(0.0) as usize)
+                    .unwrap_or(0);
+                let count = args
+                    .get(2)
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc().max(0.0) as usize)
+                    .unwrap_or(1);
+                {
+                    let rows = self.model_rows.entry(model).or_default();
+                    if from < rows.len() && count > 0 {
+                        let end = (from + count).min(rows.len());
+                        let moved: Vec<_> = rows.drain(from..end).collect();
+                        let target = to.min(rows.len());
+                        rows.splice(target..target, moved);
+                    }
+                }
+                self.sync_list_model_count(model);
+                self.emit_list_model_data_changed(model, to as i64, "");
                 Some(Ok(QmlValue::Undefined))
             }
             "get" => {
@@ -4446,21 +5300,41 @@ impl Engine {
                     .map(QmlValue::Map)
                     .unwrap_or(QmlValue::Undefined)))
             }
+            "getProperty" => {
+                let index = args
+                    .first()
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc() as i64)
+                    .unwrap_or(-1);
+                let role = args.get(1).map(QmlValue::to_js_string).unwrap_or_default();
+                let rows = self.list_model_rows(model);
+                let value = if index >= 0 && !role.is_empty() {
+                    rows.get(index as usize)
+                        .and_then(|row| row.get(&role).cloned())
+                        .unwrap_or(QmlValue::Undefined)
+                } else {
+                    QmlValue::Undefined
+                };
+                Some(Ok(value))
+            }
             "set" => {
                 let index = args
                     .first()
                     .and_then(QmlValue::as_f64)
                     .map(|value| value.trunc().max(0.0) as usize)
                     .unwrap_or(usize::MAX);
-                let data = args.get(1).and_then(Self::list_model_data_map);
+                let data = args.get(1).and_then(|value| self.list_model_value_map(value));
                 let Some(data) = data else {
                     return Some(Err(JsError::new("ListModel.set expects an object")));
                 };
-                let rows = self.model_rows.entry(model).or_default();
-                if index < rows.len() {
-                    rows[index] = data;
-                    self.sync_list_model_count(model);
+                {
+                    let rows = self.model_rows.entry(model).or_default();
+                    if index < rows.len() {
+                        rows[index] = data;
+                    }
                 }
+                self.sync_list_model_count(model);
+                self.emit_list_model_data_changed(model, index as i64, "");
                 Some(Ok(QmlValue::Undefined))
             }
             "setProperty" => {
@@ -4473,11 +5347,14 @@ impl Engine {
                     return Some(Err(JsError::new("ListModel.setProperty expects a role")));
                 };
                 let value = args.get(2).cloned().unwrap_or(QmlValue::Undefined);
-                let rows = self.model_rows.entry(model).or_default();
-                if let Some(row) = rows.get_mut(index) {
-                    row.insert(role, value);
-                    self.sync_list_model_count(model);
+                {
+                    let rows = self.model_rows.entry(model).or_default();
+                    if let Some(row) = rows.get_mut(index) {
+                        row.insert(role.clone(), value);
+                    }
                 }
+                self.sync_list_model_count(model);
+                self.emit_list_model_data_changed(model, index as i64, &role);
                 Some(Ok(QmlValue::Undefined))
             }
             "clear" => {
@@ -4485,11 +5362,430 @@ impl Engine {
                     rows.clear();
                 }
                 self.sync_list_model_count(model);
+                self.emit_list_model_data_changed(model, -1, "");
                 Some(Ok(QmlValue::Undefined))
             }
             _ => None,
         }
     }
+
+    fn sync_object_model_change(
+        &mut self,
+        model: ObjectId,
+        old_value: &QmlValue,
+        new_value: &QmlValue,
+    ) {
+        let objects = |value: &QmlValue| -> Vec<ObjectId> {
+            match value {
+                QmlValue::Array(values) => values
+                    .iter()
+                    .filter_map(|value| value.as_object())
+                    .collect(),
+                QmlValue::Object(id) => vec![*id],
+                _ => Vec::new(),
+            }
+        };
+        let old = objects(old_value);
+        let next = objects(new_value);
+        let mut current = old;
+        let mut events: Vec<(&'static str, ObjectId, usize)> = Vec::new();
+        let mut index = 0usize;
+        while index < current.len() {
+            if next.contains(&current[index]) {
+                index += 1;
+            } else {
+                let removed = current.remove(index);
+                events.push(("objectRemovedPre", removed, index));
+                events.push(("objectRemovedPost", removed, index));
+            }
+        }
+        for (target_index, object) in next.iter().enumerate() {
+            if target_index >= current.len() || current[target_index] != *object {
+                if let Some(relative) = current
+                    .iter()
+                    .skip(target_index)
+                    .position(|candidate| candidate == object)
+                {
+                    let old_index = target_index + relative;
+                    let removed = current.remove(old_index);
+                    events.push(("objectRemovedPre", removed, old_index));
+                    events.push(("objectRemovedPost", removed, old_index));
+                }
+                current.insert(target_index, *object);
+                events.push(("objectInsertedPre", *object, target_index));
+                events.push(("objectInsertedPost", *object, target_index));
+            }
+        }
+        for (signal, object, index) in events {
+            self.pending_signals.push_back(PendingSignal {
+                object: model,
+                signal: signal.to_string(),
+                args: vec![
+                    QmlValue::Object(object),
+                    QmlValue::Number(index as f64),
+                ],
+            });
+        }
+    }
+
+    fn view_index_extent(&self, item: ObjectId, horizontal: bool) -> f64 {
+        let name = if horizontal { "width" } else { "height" };
+        let number = |name: &str| {
+            self.objects
+                .get(&item)
+                .and_then(|obj| obj.property(name))
+                .and_then(|property| property.value.as_f64())
+        };
+        number(name)
+            .or_else(|| number(if horizontal { "implicitWidth" } else { "implicitHeight" }))
+            .unwrap_or(0.0)
+            .max(0.0)
+    }
+
+    fn view_item_position(&self, view: ObjectId, index: usize) -> (f64, f64, f64, f64) {
+        let obj = match self.objects.get(&view) {
+            Some(obj) => obj,
+            None => return (0.0, 0.0, 0.0, 0.0),
+        };
+        let items = self
+            .container_instances
+            .get(&view)
+            .cloned()
+            .unwrap_or_default();
+        if obj.builtin == BuiltinKind::GridView {
+            let spacing = obj
+                .property("spacing")
+                .and_then(|p| p.value.as_f64())
+                .unwrap_or(0.0)
+                .max(0.0);
+            let cell_width = obj
+                .property("cellWidth")
+                .and_then(|p| p.value.as_f64())
+                .unwrap_or(100.0)
+                .max(0.0);
+            let cell_height = obj
+                .property("cellHeight")
+                .and_then(|p| p.value.as_f64())
+                .unwrap_or(100.0)
+                .max(0.0);
+            let width = obj
+                .property("width")
+                .and_then(|p| p.value.as_f64())
+                .unwrap_or(0.0);
+            let height = obj
+                .property("height")
+                .and_then(|p| p.value.as_f64())
+                .unwrap_or(0.0);
+            let flow = obj
+                .property("flow")
+                .and_then(|p| p.value.as_f64())
+                .map(|value| value.round() as i64)
+                .unwrap_or(0);
+            let count = items.len().max(1);
+            let columns = if width > 0.0 && cell_width + spacing > 0.0 {
+                (((width + spacing) / (cell_width + spacing)).floor() as usize).max(1)
+            } else {
+                1
+            };
+            let rows = if flow == 1 && height > 0.0 && cell_height + spacing > 0.0 {
+                (((height + spacing) / (cell_height + spacing)).floor() as usize).max(1)
+            } else {
+                0
+            };
+            let (row, col) = if flow == 1 && rows > 0 {
+                (index % rows, index / rows)
+            } else {
+                (index / columns, index % columns)
+            };
+            let x = col as f64 * (cell_width + spacing);
+            let y = row as f64 * (cell_height + spacing);
+            let total_cols = if flow == 1 && rows > 0 {
+                count.div_ceil(rows).max(1)
+            } else {
+                columns
+            };
+            let total_rows = if flow == 1 && rows > 0 {
+                rows
+            } else {
+                count.div_ceil(columns).max(1)
+            };
+            let content_width = total_cols as f64 * cell_width
+                + total_cols.saturating_sub(1) as f64 * spacing;
+            let content_height = total_rows as f64 * cell_height
+                + total_rows.saturating_sub(1) as f64 * spacing;
+            return (x, y, content_width, content_height);
+        }
+        let horizontal = obj
+            .property("orientation")
+            .and_then(|p| p.value.as_f64())
+            .map(|value| value.round() as i64 == 1)
+            .unwrap_or(false);
+        let spacing = obj
+            .property("spacing")
+            .and_then(|p| p.value.as_f64())
+            .unwrap_or(0.0)
+            .max(0.0);
+        let mut cursor = 0.0;
+        let mut target_start = 0.0;
+        let mut max_cross: f64 = 0.0;
+        let mut total: f64 = 0.0;
+        for (i, item) in items.iter().enumerate() {
+            let extent = self.view_index_extent(*item, horizontal);
+            let cross = self
+                .view_index_extent(*item, !horizontal);
+            if i == index {
+                target_start = cursor;
+            }
+            cursor += extent + spacing;
+            max_cross = max_cross.max(cross);
+            total = cursor - spacing;
+        }
+        if items.is_empty() {
+            total = 0.0;
+        }
+        let pos = target_start;
+        if horizontal {
+            (pos, 0.0, total, max_cross)
+        } else {
+            (0.0, pos, max_cross, total)
+        }
+    }
+
+    fn position_view_at_index(&mut self, view: ObjectId, index: i64, mode: i64) {
+        if index < 0 {
+            return;
+        }
+        let Some(obj) = self.objects.get(&view) else {
+            return;
+        };
+        let is_grid = obj.builtin == BuiltinKind::GridView;
+        let horizontal = !is_grid
+            && obj
+                .property("orientation")
+                .and_then(|p| p.value.as_f64())
+                .map(|value| value.round() as i64 == 1)
+                .unwrap_or(false);
+        let width = obj
+            .property("width")
+            .and_then(|p| p.value.as_f64())
+            .unwrap_or(0.0)
+            .max(0.0);
+        let height = obj
+            .property("height")
+            .and_then(|p| p.value.as_f64())
+            .unwrap_or(0.0)
+            .max(0.0);
+        let (item_x, item_y, content_width, content_height) =
+            self.view_item_position(view, index as usize);
+        let item_extent = if horizontal || is_grid {
+            self.container_instances
+                .get(&view)
+                .and_then(|items| items.get(index as usize).copied())
+                .map(|item| {
+                    if horizontal {
+                        self.view_index_extent(item, true)
+                    } else {
+                        self.view_index_extent(item, false)
+                    }
+                })
+                .unwrap_or(0.0)
+        } else {
+            self.container_instances
+                .get(&view)
+                .and_then(|items| items.get(index as usize).copied())
+                .map(|item| self.view_index_extent(item, false))
+                .unwrap_or(0.0)
+        };
+        let (old_x, old_y) = (
+            self.get_property(view, "contentX")
+                .ok()
+                .and_then(|value| value.as_f64())
+                .unwrap_or(0.0),
+            self.get_property(view, "contentY")
+                .ok()
+                .and_then(|value| value.as_f64())
+                .unwrap_or(0.0),
+        );
+        if is_grid {
+            let start = item_y;
+            let end = item_y + item_extent;
+            let viewport = height;
+            let target = match mode {
+                0 => start,
+                1 => start + item_extent * 0.5 - viewport * 0.5,
+                2 => end - viewport,
+                3 | 4 | 5 => {
+                    if start < old_y {
+                        start
+                    } else if end > old_y + viewport {
+                        end - viewport
+                    } else {
+                        old_y
+                    }
+                }
+                _ => start,
+            };
+            let max_y = (content_height - height).max(0.0);
+            let target = target.clamp(0.0, max_y);
+            self.set_container_property(view, "contentY", QmlValue::Number(target));
+        } else if horizontal {
+            let start = item_x;
+            let end = item_x + item_extent;
+            let viewport = width;
+            let target = match mode {
+                0 => start,
+                1 => start + item_extent * 0.5 - viewport * 0.5,
+                2 => end - viewport,
+                3 | 4 | 5 => {
+                    if start < old_x {
+                        start
+                    } else if end > old_x + viewport {
+                        end - viewport
+                    } else {
+                        old_x
+                    }
+                }
+                _ => start,
+            };
+            let max_x = (content_width - width).max(0.0);
+            let target = target.clamp(0.0, max_x);
+            self.set_container_property(view, "contentX", QmlValue::Number(target));
+        } else {
+            let start = item_y;
+            let end = item_y + item_extent;
+            let viewport = height;
+            let target = match mode {
+                0 => start,
+                1 => start + item_extent * 0.5 - viewport * 0.5,
+                2 => end - viewport,
+                3 | 4 | 5 => {
+                    if start < old_y {
+                        start
+                    } else if end > old_y + viewport {
+                        end - viewport
+                    } else {
+                        old_y
+                    }
+                }
+                _ => start,
+            };
+            let max_y = (content_height - height).max(0.0);
+            let target = target.clamp(0.0, max_y);
+            self.set_container_property(view, "contentY", QmlValue::Number(target));
+        }
+    }
+
+    fn view_step_current(&mut self, view: ObjectId, delta: i64) {
+        let count = self
+            .container_instances
+            .get(&view)
+            .map_or(0, Vec::len) as i64;
+        if count <= 0 {
+            return;
+        }
+        let current = self
+            .get_property(view, "currentIndex")
+            .ok()
+            .and_then(|value| value.as_f64())
+            .map(|value| value as i64)
+            .unwrap_or(-1);
+        let wraps = self
+            .get_property(view, "keyNavigationWraps")
+            .ok()
+            .is_some_and(|value| value.is_truthy());
+        let mut next = if current < 0 {
+            if delta >= 0 { 0 } else { count - 1 }
+        } else {
+            current + delta
+        };
+        if wraps {
+            next = ((next % count) + count) % count;
+        } else {
+            next = next.clamp(0, count - 1);
+        }
+        self.set_container_property(view, "currentIndex", QmlValue::Number(next as f64));
+        self.sync_view_selection(view);
+    }
+
+    fn list_view_method(
+        &mut self,
+        view: ObjectId,
+        name: &str,
+        args: &[QmlValue],
+    ) -> Option<Result<QmlValue, JsError>> {
+        match name {
+            "itemAtIndex" => {
+                let index = args
+                    .first()
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc() as i64)
+                    .unwrap_or(-1);
+                Some(Ok(self.container_item_at(view, index)))
+            }
+            "positionViewAtIndex" => {
+                let index = args
+                    .first()
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc() as i64)
+                    .unwrap_or(-1);
+                let mode = args
+                    .get(1)
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc() as i64)
+                    .unwrap_or(0);
+                self.position_view_at_index(view, index, mode);
+                Some(Ok(QmlValue::Undefined))
+            }
+            "incrementCurrentIndex" => {
+                self.view_step_current(view, 1);
+                Some(Ok(QmlValue::Undefined))
+            }
+            "decrementCurrentIndex" => {
+                self.view_step_current(view, -1);
+                Some(Ok(QmlValue::Undefined))
+            }
+            "positionViewAtBeginning" => {
+                self.set_container_property(view, "contentX", QmlValue::Number(0.0));
+                self.set_container_property(view, "contentY", QmlValue::Number(0.0));
+                Some(Ok(QmlValue::Undefined))
+            }
+            "positionViewAtEnd" => {
+                let width = self
+                    .get_property(view, "width")
+                    .ok()
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(0.0);
+                let height = self
+                    .get_property(view, "height")
+                    .ok()
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(0.0);
+                let content_width = self
+                    .get_property(view, "contentWidth")
+                    .ok()
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(0.0);
+                let content_height = self
+                    .get_property(view, "contentHeight")
+                    .ok()
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(0.0);
+                self.set_container_property(
+                    view,
+                    "contentX",
+                    QmlValue::Number((content_width - width).max(0.0)),
+                );
+                self.set_container_property(
+                    view,
+                    "contentY",
+                    QmlValue::Number((content_height - height).max(0.0)),
+                );
+                Some(Ok(QmlValue::Undefined))
+            }
+            _ => None,
+        }
+    }
+
 }
 
 fn easing_curve_from_name(name: &str) -> i32 {
@@ -4857,6 +6153,9 @@ impl JsHost for Engine {
         if name == "this" {
             return Some(QmlValue::Object(current));
         }
+        if let Some(value) = self.attached_namespace_value(name, current) {
+            return Some(value);
+        }
         let mut cursor = Some(current);
         while let Some(object) = cursor {
             let Some(obj) = self.objects.get(&object) else {
@@ -5079,7 +6378,26 @@ impl JsHost for Engine {
             BuiltinKind::Instantiator => name == "objectAt",
             BuiltinKind::ListModel => matches!(
                 name,
-                "append" | "insert" | "remove" | "get" | "set" | "setProperty" | "clear"
+                "append"
+                    | "insert"
+                    | "remove"
+                    | "move"
+                    | "get"
+                    | "getProperty"
+                    | "set"
+                    | "setProperty"
+                    | "clear"
+            ),
+            BuiltinKind::ObjectModel => matches!(name, "indexOf" | "rowCount"),
+            BuiltinKind::ScriptModel => matches!(name, "rowCount"),
+            BuiltinKind::ListView | BuiltinKind::GridView => matches!(
+                name,
+                "itemAtIndex"
+                    | "positionViewAtIndex"
+                    | "incrementCurrentIndex"
+                    | "decrementCurrentIndex"
+                    | "positionViewAtBeginning"
+                    | "positionViewAtEnd"
             ),
             BuiltinKind::ListElement => false,
             BuiltinKind::AnimationGroup => matches!(name, "start" | "stop" | "restart"),
@@ -5269,6 +6587,49 @@ impl JsHost for Engine {
                 _ => None,
             },
             BuiltinKind::ListModel => self.list_model_method(object, name, args),
+            BuiltinKind::ObjectModel => match name {
+                "indexOf" => {
+                    let target = args.first().and_then(QmlValue::as_object);
+                    let values = self
+                        .get_property(object, "values")
+                        .ok()
+                        .and_then(|value| match value {
+                            QmlValue::Array(items) => Some(items),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let index = target
+                        .and_then(|target| {
+                            values
+                                .iter()
+                                .position(|value| value.as_object() == Some(target))
+                        })
+                        .map(|index| index as f64)
+                        .unwrap_or(-1.0);
+                    Some(Ok(QmlValue::Number(index)))
+                }
+                "rowCount" => {
+                    let count = match self.get_property(object, "values").ok() {
+                        Some(QmlValue::Array(items)) => items.len() as f64,
+                        _ => 0.0,
+                    };
+                    Some(Ok(QmlValue::Number(count)))
+                }
+                _ => None,
+            },
+            BuiltinKind::ScriptModel => match name {
+                "rowCount" => {
+                    let count = match self.get_property(object, "values").ok() {
+                        Some(QmlValue::Array(items)) => items.len() as f64,
+                        _ => 0.0,
+                    };
+                    Some(Ok(QmlValue::Number(count)))
+                }
+                _ => None,
+            },
+            BuiltinKind::ListView | BuiltinKind::GridView => {
+                self.list_view_method(object, name, args)
+            }
             BuiltinKind::ListElement => None,
             BuiltinKind::AnimationGroup => match name {
                 "start" => Some(

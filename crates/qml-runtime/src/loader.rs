@@ -1928,7 +1928,14 @@ impl Engine {
             rows.push(row);
         }
         let count = rows.len();
+        let mut roles = std::collections::BTreeSet::new();
+        for row in &rows {
+            for role in row.keys() {
+                roles.insert(role.clone());
+            }
+        }
         self.model_rows.insert(object, rows);
+        self.list_model_roles.insert(object, roles.into_iter().collect());
         if let Some(property) = self
             .objects
             .get_mut(&object)
@@ -2113,8 +2120,13 @@ impl Engine {
                     continue;
                 }
             }
-            if matches!(builtin, BuiltinKind::Repeater | BuiltinKind::Instantiator)
-                && assignment.name == "delegate"
+            if matches!(
+                builtin,
+                BuiltinKind::Repeater
+                    | BuiltinKind::Instantiator
+                    | BuiltinKind::ListView
+                    | BuiltinKind::GridView
+            ) && assignment.name == "delegate"
             {
                 if let ValueExpr::Object(child_decl) = &assignment.value {
                     if child_decl.type_name != "Component" {
@@ -2331,6 +2343,8 @@ impl Engine {
             BuiltinKind::Loader
                 | BuiltinKind::Repeater
                 | BuiltinKind::Instantiator
+                | BuiltinKind::ListView
+                | BuiltinKind::GridView
                 | BuiltinKind::Layout
                 | BuiltinKind::AnimationGroup
         ) {

@@ -25,6 +25,7 @@ impl Engine {
             pass |= self.update_text_metrics();
             pass |= self.update_window_sizes();
             pass |= self.update_layout_geometry();
+            pass |= self.update_view_geometry();
             pass |= self.resolve_anchors_geometry();
             changed |= pass;
             if !pass {
@@ -851,6 +852,153 @@ impl Engine {
                 }
                 _ => {}
             }
+        }
+        changed
+    }
+
+    fn update_view_geometry(&mut self) -> bool {
+        let views: Vec<ObjectId> = self
+            .objects
+            .iter()
+            .filter(|(_, obj)| {
+                !obj.destroyed
+                    && matches!(obj.builtin, BuiltinKind::ListView | BuiltinKind::GridView)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut changed = false;
+        for view in views {
+            let Some(obj) = self.objects.get(&view) else {
+                continue;
+            };
+            let is_grid = obj.builtin == BuiltinKind::GridView;
+            let items = self
+                .container_instances
+                .get(&view)
+                .cloned()
+                .unwrap_or_default();
+            let spacing = self.number_property(view, "spacing").unwrap_or(0.0).max(0.0);
+            let view_width = self.number_property(view, "width").unwrap_or(0.0).max(0.0);
+            let view_height = self.number_property(view, "height").unwrap_or(0.0).max(0.0);
+            if is_grid {
+                let cell_width = self
+                    .number_property(view, "cellWidth")
+                    .unwrap_or(100.0)
+                    .max(0.0);
+                let cell_height = self
+                    .number_property(view, "cellHeight")
+                    .unwrap_or(100.0)
+                    .max(0.0);
+                let flow = self
+                    .number_property(view, "flow")
+                    .unwrap_or(0.0)
+                    .round() as i64;
+                let count = items.len();
+                let columns = if flow == 1 && view_height > 0.0 && cell_height + spacing > 0.0 {
+                    (((view_height + spacing) / (cell_height + spacing)).floor() as usize).max(1)
+                } else if view_width > 0.0 && cell_width + spacing > 0.0 {
+                    (((view_width + spacing) / (cell_width + spacing)).floor() as usize).max(1)
+                } else {
+                    1
+                };
+                let rows = if flow == 1 && view_height > 0.0 && cell_height + spacing > 0.0 {
+                    (((view_height + spacing) / (cell_height + spacing)).floor() as usize).max(1)
+                } else if count > 0 {
+                    count.div_ceil(columns)
+                } else {
+                    0
+                };
+                let total_cols = if flow == 1 && rows > 0 {
+                    count.div_ceil(rows).max(1)
+                } else {
+                    columns.min(count.max(1))
+                };
+                let total_rows = if flow == 1 && rows > 0 {
+                    count.div_ceil(total_cols).max(1)
+                } else {
+                    count.div_ceil(columns).max(1)
+                };
+                for (index, child) in items.iter().enumerate() {
+                    let (row, col) = if flow == 1 && rows > 0 {
+                        (index % rows.max(1), index / rows.max(1))
+                    } else {
+                        (index / columns.max(1), index % columns.max(1))
+                    };
+                    let x = col as f64 * (cell_width + spacing);
+                    let y = row as f64 * (cell_height + spacing);
+                    changed |= self.set_number(*child, "x", x, true);
+                    changed |= self.set_number(*child, "y", y, true);
+                }
+                let content_width = if count == 0 {
+                    0.0
+                } else {
+                    total_cols.max(1) as f64 * cell_width
+                        + total_cols.saturating_sub(1) as f64 * spacing
+                };
+                let content_height = if count == 0 {
+                    0.0
+                } else {
+                    total_rows.max(1) as f64 * cell_height
+                        + total_rows.saturating_sub(1) as f64 * spacing
+                };
+                changed |= self.set_number(view, "contentWidth", content_width, true);
+                changed |= self.set_number(view, "contentHeight", content_height, true);
+                let max_x = (content_width - view_width).max(0.0);
+                let max_y = (content_height - view_height).max(0.0);
+                let old_x = self.number_property(view, "contentX").unwrap_or(0.0);
+                let old_y = self.number_property(view, "contentY").unwrap_or(0.0);
+                changed |= self.set_number(view, "contentX", old_x.clamp(0.0, max_x), true);
+                changed |= self.set_number(view, "contentY", old_y.clamp(0.0, max_y), true);
+                continue;
+            }
+            let horizontal = self
+                .number_property(view, "orientation")
+                .unwrap_or(0.0)
+                .round() as i64
+                == 1;
+            let mut cursor = 0.0f64;
+            let mut max_cross = 0.0f64;
+            for child in &items {
+                let extent = if horizontal {
+                    self.effective_width(*child)
+                } else {
+                    self.effective_height(*child)
+                }
+                .max(0.0);
+                let cross = if horizontal {
+                    self.effective_height(*child)
+                } else {
+                    self.effective_width(*child)
+                }
+                .max(0.0);
+                if horizontal {
+                    changed |= self.set_number(*child, "x", cursor, true);
+                    changed |= self.set_number(*child, "y", 0.0, true);
+                } else {
+                    changed |= self.set_number(*child, "x", 0.0, true);
+                    changed |= self.set_number(*child, "y", cursor, true);
+                }
+                cursor += extent + spacing;
+                max_cross = max_cross.max(cross);
+            }
+            let total = if items.is_empty() {
+                0.0
+            } else {
+                (cursor - spacing).max(0.0)
+            };
+            let (content_width, content_height) = if horizontal {
+                (total, max_cross.max(view_height))
+            } else {
+                (max_cross.max(view_width), total)
+            };
+            changed |= self.set_number(view, "contentWidth", content_width, true);
+            changed |= self.set_number(view, "contentHeight", content_height, true);
+            let max_x = (content_width - view_width).max(0.0);
+            let max_y = (content_height - view_height).max(0.0);
+            let old_x = self.number_property(view, "contentX").unwrap_or(0.0);
+            let old_y = self.number_property(view, "contentY").unwrap_or(0.0);
+            changed |= self.set_number(view, "contentX", old_x.clamp(0.0, max_x), true);
+            changed |= self.set_number(view, "contentY", old_y.clamp(0.0, max_y), true);
         }
         changed
     }
