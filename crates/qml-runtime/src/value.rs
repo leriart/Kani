@@ -68,6 +68,7 @@ impl QmlValue {
             Self::Bool(_) => "boolean",
             Self::Number(_) => "number",
             Self::String(_) => "string",
+            Self::Map(map) if map.contains_key("__callable") => "function",
             Self::Array(_) | Self::Object(_) | Self::Map(_) => "object",
             Self::Function(_) => "function",
         }
@@ -97,6 +98,29 @@ impl QmlValue {
                     u64::from_str_radix(hex, 16)
                         .map(|v| v as f64)
                         .unwrap_or(f64::NAN)
+                } else if let Some(bin) = trimmed
+                    .strip_prefix("0b")
+                    .or_else(|| trimmed.strip_prefix("0B"))
+                {
+                    u64::from_str_radix(bin, 2)
+                        .map(|v| v as f64)
+                        .unwrap_or(f64::NAN)
+                } else if let Some(oct) = trimmed
+                    .strip_prefix("0o")
+                    .or_else(|| trimmed.strip_prefix("0O"))
+                {
+                    u64::from_str_radix(oct, 8)
+                        .map(|v| v as f64)
+                        .unwrap_or(f64::NAN)
+                } else if trimmed == "Infinity" || trimmed == "+Infinity" {
+                    f64::INFINITY
+                } else if trimmed == "-Infinity" {
+                    f64::NEG_INFINITY
+                } else if trimmed.eq_ignore_ascii_case("infinity")
+                    || trimmed.eq_ignore_ascii_case("inf")
+                    || trimmed.eq_ignore_ascii_case("nan")
+                {
+                    f64::NAN
                 } else {
                     trimmed.parse::<f64>().unwrap_or(f64::NAN)
                 }
@@ -108,7 +132,14 @@ impl QmlValue {
                     Self::String(Self::join_array(values, ",")).to_number_js()
                 }
             }
-            Self::Object(_) | Self::Map(_) | Self::Function(_) => f64::NAN,
+            Self::Map(map) => {
+                if let Some(ms) = map.get("__date_ms").and_then(Self::as_f64) {
+                    ms
+                } else {
+                    f64::NAN
+                }
+            }
+            Self::Object(_) | Self::Function(_) => f64::NAN,
         }
     }
 
@@ -128,7 +159,35 @@ impl QmlValue {
             Self::String(value) => value.clone(),
             Self::Array(values) => Self::join_array(values, ","),
             Self::Object(_) => "[object Object]".to_string(),
-            Self::Map(_) => "[object Object]".to_string(),
+            Self::Map(map) => {
+                if let Some(QmlValue::String(name)) = map.get("__error_name") {
+                    let message = map
+                        .get("message")
+                        .map(|value| value.to_js_string())
+                        .unwrap_or_default();
+                    if message.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}: {message}")
+                    }
+                } else if let Some(pattern) = map.get("__regex") {
+                    let pattern = pattern.to_js_string();
+                    let flags = map
+                        .get("__flags")
+                        .map(|flags| flags.to_js_string())
+                        .unwrap_or_default();
+                    format!("/{pattern}/{flags}")
+                } else if map.contains_key("__date_ms") {
+                    let ms = map.get("__date_ms").and_then(Self::as_f64).unwrap_or(f64::NAN);
+                    if ms.is_finite() {
+                        format_date_iso(ms)
+                    } else {
+                        "Invalid Date".to_string()
+                    }
+                } else {
+                    "[object Object]".to_string()
+                }
+            }
             Self::Function(_) => "function () { [native code] }".to_string(),
         }
     }
@@ -274,12 +333,50 @@ impl QmlValue {
 
     /// Add two values using JavaScript `+` semantics.
     pub fn add(&self, other: &Self) -> Self {
-        if matches!(self, Self::String(_)) || matches!(other, Self::String(_)) {
-            Self::String(format!("{}{}", self.to_js_string(), other.to_js_string()))
-        } else {
+        let primitive_number = |value: &Self| {
+            matches!(
+                value,
+                Self::Undefined | Self::Null | Self::Bool(_) | Self::Number(_)
+            )
+        };
+        if primitive_number(self)
+            && primitive_number(other)
+            && !matches!(self, Self::String(_))
+            && !matches!(other, Self::String(_))
+        {
             Self::Number(self.to_number_js() + other.to_number_js())
+        } else {
+            Self::String(format!("{}{}", self.to_js_string(), other.to_js_string()))
         }
     }
+}
+
+fn civil_from_days_js(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn format_date_iso(ms: f64) -> String {
+    let total_days = (ms / 86_400_000.0).floor() as i64;
+    let day_ms = ms - total_days as f64 * 86_400_000.0;
+    let (year, month, day) = civil_from_days_js(total_days);
+    let hours = (day_ms / 3_600_000.0).floor() as i64;
+    let minutes = ((day_ms - hours as f64 * 3_600_000.0) / 60_000.0).floor() as i64;
+    let seconds = ((day_ms - hours as f64 * 3_600_000.0 - minutes as f64 * 60_000.0) / 1000.0).floor() as i64;
+    let millis = (day_ms
+        - hours as f64 * 3_600_000.0
+        - minutes as f64 * 60_000.0
+        - seconds as f64 * 1000.0)
+        .floor() as i64;
+    format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z")
 }
 
 fn js_round_to_int(value: f64) -> f64 {
@@ -304,11 +401,20 @@ fn format_number(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();
     }
-    if value.fract() == 0.0 && value.abs() < 1e21 {
+    let abs = value.abs();
+    if abs >= 1e21 || abs < 1e-6 {
+        let text = format!("{value:e}");
+        if let Some((mantissa, exponent)) = text.split_once('e') {
+            let exp: i32 = exponent.parse().unwrap_or(0);
+            let sign = if exp >= 0 { "+" } else { "-" };
+            return format!("{mantissa}e{sign}{}", exp.abs());
+        }
+        return text;
+    }
+    if value.fract() == 0.0 && abs < 1e21 {
         format!("{value:.0}")
     } else {
-        let text = format!("{value}");
-        text
+        format!("{value}")
     }
 }
 

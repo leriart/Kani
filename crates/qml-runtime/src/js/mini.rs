@@ -41,10 +41,17 @@ type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
+enum TemplateChunk {
+    Text(String),
+    Expr(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Ident(String),
     Number(f64),
     Str(String),
+    Template(Vec<TemplateChunk>),
     Regex(String, String),
     Punct(String),
     Eof,
@@ -63,8 +70,8 @@ fn regex_allowed_after(tokens: &[Token]) -> bool {
             punct.as_str(),
             "(" | "[" | "{" | "," | ";" | ":" | "=" | "==" | "===" | "!=" | "!=="
                 | "!" | "&&" | "||" | "??" | "?" | "+" | "-" | "*" | "/" | "%"
-                | "<" | ">" | "<=" | ">=" | "&" | "|" | "^" | "~" | "=>" | "+="
-                | "-=" | "*=" | "/=" | "%="
+                | "<" | ">" | "<=" | ">=" | "<<" | ">>" | ">>>" | "&" | "|" | "^" | "~"
+                | "=>" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "&=" | "|=" | "**"
         ),
         Some(Tok::Ident(name)) => matches!(
             name.as_str(),
@@ -73,6 +80,228 @@ fn regex_allowed_after(tokens: &[Token]) -> bool {
         ),
         _ => false,
     }
+}
+
+fn decode_js_escape(chars: &[char], i: &mut usize, line: &mut usize) -> char {
+    // `i` points at the backslash.
+    *i += 1;
+    if *i >= chars.len() {
+        return '\\';
+    }
+    let esc = chars[*i];
+    *i += 1;
+    match esc {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'b' => '\u{0008}',
+        'f' => '\u{000c}',
+        'v' => '\u{000b}',
+        '0' => '\0',
+        '\\' => '\\',
+        '\'' => '\'',
+        '"' => '"',
+        '`' => '`',
+        '\n' => {
+            *line += 1;
+            '\0'
+        }
+        '\r' => {
+            if chars.get(*i) == Some(&'\n') {
+                *i += 1;
+            }
+            *line += 1;
+            '\0'
+        }
+        'u' => {
+            if chars.get(*i) == Some(&'{') {
+                *i += 1;
+                let mut hex = String::new();
+                while *i < chars.len() && chars[*i] != '}' {
+                    hex.push(chars[*i]);
+                    *i += 1;
+                }
+                if chars.get(*i) == Some(&'}') {
+                    *i += 1;
+                }
+                u32::from_str_radix(&hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .unwrap_or('\u{fffd}')
+            } else if *i + 4 <= chars.len() {
+                let hex: String = chars[*i..*i + 4].iter().collect();
+                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                    *i += 4;
+                    if (0xD800..=0xDBFF).contains(&code)
+                        && *i + 6 <= chars.len()
+                        && chars[*i] == '\\'
+                        && chars[*i + 1] == 'u'
+                    {
+                        let low_hex: String = chars[*i + 2..*i + 6].iter().collect();
+                        if let Ok(low) = u32::from_str_radix(&low_hex, 16) {
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                let combined =
+                                    0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                *i += 6;
+                                return char::from_u32(combined).unwrap_or('\u{fffd}');
+                            }
+                        }
+                    }
+                    char::from_u32(code).unwrap_or('\u{fffd}')
+                } else {
+                    'u'
+                }
+            } else {
+                'u'
+            }
+        }
+        'x' => {
+            if *i + 2 <= chars.len() {
+                let hex: String = chars[*i..*i + 2].iter().collect();
+                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                    *i += 2;
+                    char::from_u32(code).unwrap_or('\u{fffd}')
+                } else {
+                    'x'
+                }
+            } else {
+                'x'
+            }
+        }
+        other => other,
+    }
+}
+
+fn scan_raw_template(chars: &[char], i: &mut usize, line: &mut usize) -> Result<String, JsError> {
+    // `*i` points at the opening backtick.
+    let start_line = *line;
+    let mut raw = String::new();
+    raw.push('`');
+    *i += 1;
+    while *i < chars.len() {
+        let ch = chars[*i];
+        if ch == '`' {
+            *i += 1;
+            raw.push('`');
+            return Ok(raw);
+        }
+        if ch == '\\' {
+            raw.push('\\');
+            *i += 1;
+            if *i < chars.len() {
+                let esc = chars[*i];
+                if esc == '\n' {
+                    *line += 1;
+                }
+                raw.push(esc);
+                *i += 1;
+            }
+            continue;
+        }
+        if ch == '$' && chars.get(*i + 1) == Some(&'{') {
+            raw.push_str("${");
+            *i += 2;
+            let expr = scan_raw_template_expr(chars, i, line)?;
+            raw.push_str(&expr);
+            raw.push('}');
+            continue;
+        }
+        if ch == '\n' {
+            *line += 1;
+        }
+        raw.push(ch);
+        *i += 1;
+    }
+    Err(JsError::new("unterminated template literal").at_line(start_line))
+}
+
+fn scan_raw_template_expr(chars: &[char], i: &mut usize, line: &mut usize) -> Result<String, JsError> {
+    let start_line = *line;
+    let mut out = String::new();
+    let mut depth = 1usize;
+    while *i < chars.len() {
+        let ch = chars[*i];
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            out.push(ch);
+            *i += 1;
+            while *i < chars.len() {
+                let c = chars[*i];
+                if c == '\\' {
+                    out.push(c);
+                    *i += 1;
+                    if *i < chars.len() {
+                        if chars[*i] == '\n' {
+                            *line += 1;
+                        }
+                        out.push(chars[*i]);
+                        *i += 1;
+                    }
+                    continue;
+                }
+                if c == '\n' {
+                    *line += 1;
+                }
+                out.push(c);
+                *i += 1;
+                if c == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '`' {
+            let raw = scan_raw_template(chars, i, line)?;
+            out.push_str(&raw);
+            continue;
+        }
+        if ch == '/' && chars.get(*i + 1) == Some(&'/') {
+            while *i < chars.len() && chars[*i] != '\n' {
+                out.push(chars[*i]);
+                *i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && chars.get(*i + 1) == Some(&'*') {
+            out.push_str("/*");
+            *i += 2;
+            while *i < chars.len() {
+                if chars[*i] == '*' && chars.get(*i + 1) == Some(&'/') {
+                    out.push_str("*/");
+                    *i += 2;
+                    break;
+                }
+                if chars[*i] == '\n' {
+                    *line += 1;
+                }
+                out.push(chars[*i]);
+                *i += 1;
+            }
+            continue;
+        }
+        if ch == '{' {
+            depth += 1;
+            out.push(ch);
+            *i += 1;
+            continue;
+        }
+        if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                *i += 1;
+                return Ok(out);
+            }
+            out.push(ch);
+            *i += 1;
+            continue;
+        }
+        if ch == '\n' {
+            *line += 1;
+        }
+        out.push(ch);
+        *i += 1;
+    }
+    Err(JsError::new("unterminated template interpolation").at_line(start_line))
 }
 
 fn lex(source: &str) -> Result<Vec<Token>, JsError> {
@@ -118,6 +347,15 @@ fn lex(source: &str) -> Result<Vec<Token>, JsError> {
             }
             continue;
         }
+        if c == '.' {
+            let rest: String = chars[i..chars.len().min(i + 8)].iter().collect();
+            if rest.starts_with(".pragma") {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
         if c == '"' || c == '\'' {
             let quote = c;
             let start_line = line;
@@ -146,6 +384,7 @@ fn lex(source: &str) -> Result<Vec<Token>, JsError> {
                         't' => value.push('\t'),
                         'b' => value.push('\u{0008}'),
                         'f' => value.push('\u{000c}'),
+                        'v' => value.push('\u{000b}'),
                         '0' => value.push('\0'),
                         '\\' => value.push('\\'),
                         '\'' => value.push('\''),
@@ -154,11 +393,34 @@ fn lex(source: &str) -> Result<Vec<Token>, JsError> {
                             if i + 4 < chars.len() {
                                 let hex: String = chars[i + 1..=i + 4].iter().collect();
                                 if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                                    if let Some(ch) = char::from_u32(code) {
+                                    if (0xD800..=0xDBFF).contains(&code)
+                                        && i + 10 < chars.len()
+                                        && chars[i + 5] == '\\'
+                                        && chars[i + 6] == 'u'
+                                    {
+                                        let low_hex: String = chars[i + 7..=i + 10].iter().collect();
+                                        if let Ok(low) = u32::from_str_radix(&low_hex, 16) {
+                                            if (0xDC00..=0xDFFF).contains(&low) {
+                                                let combined = 0x10000
+                                                    + ((code - 0xD800) << 10)
+                                                    + (low - 0xDC00);
+                                                if let Some(ch) = char::from_u32(combined) {
+                                                    value.push(ch);
+                                                }
+                                                i += 10;
+                                            } else {
+                                                value.push('\u{fffd}');
+                                                i += 4;
+                                            }
+                                        } else {
+                                            value.push('u');
+                                        }
+                                    } else if let Some(ch) = char::from_u32(code) {
                                         value.push(ch);
                                         i += 4;
                                     } else {
-                                        value.push('u');
+                                        value.push('\u{fffd}');
+                                        i += 4;
                                     }
                                 } else {
                                     value.push('u');
@@ -202,10 +464,9 @@ fn lex(source: &str) -> Result<Vec<Token>, JsError> {
             continue;
         }
         if c == '`' {
-            // Simple template literal without interpolation is accepted as a
-            // plain string; interpolation is deferred to the full JS engine.
             let start_line = line;
             i += 1;
+            let mut chunks: Vec<TemplateChunk> = Vec::new();
             let mut value = String::new();
             let mut closed = false;
             while i < chars.len() {
@@ -216,25 +477,22 @@ fn lex(source: &str) -> Result<Vec<Token>, JsError> {
                     break;
                 }
                 if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '{' {
-                    return Err(JsError::new(
-                        "template literal interpolation is not supported by MiniJs",
-                    )
-                    .at_line(start_line));
+                    if !value.is_empty() {
+                        chunks.push(TemplateChunk::Text(std::mem::take(&mut value)));
+                    }
+                    i += 2;
+                    let expr = scan_raw_template_expr(&chars, &mut i, &mut line)?;
+                    chunks.push(TemplateChunk::Expr(expr));
+                    continue;
                 }
                 if ch == '\n' {
                     line += 1;
                 }
-                if ch == '\\' && i + 1 < chars.len() {
-                    let esc = chars[i + 1];
-                    match esc {
-                        'n' => value.push('\n'),
-                        'r' => value.push('\r'),
-                        't' => value.push('\t'),
-                        '`' => value.push('`'),
-                        '\\' => value.push('\\'),
-                        other => value.push(other),
+                if ch == '\\' {
+                    let decoded = decode_js_escape(&chars, &mut i, &mut line);
+                    if decoded != '\0' || chars.get(i.wrapping_sub(1)) == Some(&'0') {
+                        value.push(decoded);
                     }
-                    i += 2;
                     continue;
                 }
                 value.push(ch);
@@ -243,8 +501,11 @@ fn lex(source: &str) -> Result<Vec<Token>, JsError> {
             if !closed {
                 return Err(JsError::new("unterminated template literal").at_line(start_line));
             }
+            if !value.is_empty() || chunks.is_empty() {
+                chunks.push(TemplateChunk::Text(value));
+            }
             tokens.push(Token {
-                tok: Tok::Str(value),
+                tok: Tok::Template(chunks),
                 line: start_line,
             });
             continue;
@@ -363,11 +624,12 @@ fn lex(source: &str) -> Result<Vec<Token>, JsError> {
         }
 
         // Punctuation and operators, longest match first.
-        let rest: String = chars[i..chars.len().min(i + 3)].iter().collect();
+        let rest: String = chars[i..chars.len().min(i + 4)].iter().collect();
         let mut matched = None;
         for op in [
-            "===", "!==", "&&=", "||=", "??=", ">>>", "==", "!=", "<=", ">=", "&&", "||", "??",
-            "++", "--", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "=>", "?.", "**",
+            ">>>=", "<<=", ">>=", "...", "===", "!==", "&&=", "||=", "??=", ">>>", "**=",
+            "<<", ">>", "==", "!=", "<=", ">=", "&&", "||", "??", "++", "--", "+=", "-=",
+            "*=", "/=", "%=", "^=", "&=", "|=", "=>", "?.", "**",
         ] {
             if rest.starts_with(op) {
                 matched = Some(op);
@@ -405,10 +667,89 @@ fn lex(source: &str) -> Result<Vec<Token>, JsError> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+enum Pattern {
+    Ident(String),
+    Array {
+        elements: Vec<Option<Pattern>>,
+        rest: Option<Box<Pattern>>,
+    },
+    Object {
+        props: Vec<ObjectPatternProp>,
+        rest: Option<Box<Pattern>>,
+    },
+    Default {
+        pattern: Box<Pattern>,
+        default: Expr,
+    },
+    Target(Box<AssignTarget>),
+}
+
+#[derive(Debug, Clone)]
+struct ObjectPatternProp {
+    key: PropKey,
+    pattern: Pattern,
+}
+
+#[derive(Debug, Clone)]
+struct Param {
+    pattern: Pattern,
+    rest: bool,
+}
+
+#[derive(Debug, Clone)]
+enum PropKey {
+    Static(String),
+    Computed(Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
+enum ObjectProp {
+    Key(PropKey, Expr),
+    Shorthand(String),
+    Spread(Expr),
+    Getter(PropKey, Rc<Vec<Stmt>>),
+    Setter(PropKey, Vec<Param>, Rc<Vec<Stmt>>),
+    Method(PropKey, Vec<Param>, Rc<Vec<Stmt>>),
+}
+
+#[derive(Debug, Clone)]
+enum ClassMember {
+    Constructor(Vec<Param>, Rc<Vec<Stmt>>),
+    Method {
+        key: PropKey,
+        params: Vec<Param>,
+        body: Rc<Vec<Stmt>>,
+        is_static: bool,
+    },
+    Getter {
+        key: PropKey,
+        body: Rc<Vec<Stmt>>,
+        is_static: bool,
+    },
+    Setter {
+        key: PropKey,
+        params: Vec<Param>,
+        body: Rc<Vec<Stmt>>,
+        is_static: bool,
+    },
+    Field {
+        key: PropKey,
+        value: Option<Expr>,
+        is_static: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum TemplatePart {
+    Text(String),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
 enum Stmt {
     Empty,
     Block(Vec<Stmt>),
-    VarDecl(Vec<(String, Option<Expr>)>),
+    VarDecl(Vec<(Pattern, Option<Expr>)>),
     Expr(Expr),
     If {
         cond: Expr,
@@ -419,6 +760,10 @@ enum Stmt {
         cond: Expr,
         body: Box<Stmt>,
     },
+    DoWhile {
+        body: Box<Stmt>,
+        cond: Expr,
+    },
     For {
         init: Option<Box<Stmt>>,
         cond: Option<Expr>,
@@ -428,19 +773,25 @@ enum Stmt {
     Return(Option<Expr>),
     Break,
     Continue,
+    Throw(Expr),
     FunctionDecl {
         name: String,
-        params: Vec<String>,
+        params: Vec<Param>,
         body: Vec<Stmt>,
+    },
+    ClassDecl {
+        name: String,
+        super_class: Option<Box<Expr>>,
+        members: Rc<Vec<ClassMember>>,
     },
     Try {
         body: Box<Stmt>,
-        param: Option<String>,
+        param: Option<Pattern>,
         handler: Option<Box<Stmt>>,
         finalizer: Option<Box<Stmt>>,
     },
     ForIn {
-        var_name: String,
+        pattern: Pattern,
         object: Expr,
         body: Box<Stmt>,
         of: bool,
@@ -459,6 +810,7 @@ enum UnOp {
     Typeof,
     BitNot,
     Delete,
+    Void,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,6 +820,7 @@ enum BinOp {
     Mul,
     Div,
     Mod,
+    Pow,
     Lt,
     Le,
     Gt,
@@ -476,6 +829,8 @@ enum BinOp {
     Ne,
     StrictEq,
     StrictNe,
+    In,
+    InstanceOf,
     BitAnd,
     BitOr,
     BitXor,
@@ -499,9 +854,13 @@ enum AssignOp {
     Mul,
     Div,
     Mod,
+    Pow,
     BitXor,
     BitAnd,
     BitOr,
+    Shl,
+    Shr,
+    UShr,
     Or,
     And,
     Nullish,
@@ -518,18 +877,20 @@ enum AssignTarget {
         object: Box<Expr>,
         index: Box<Expr>,
     },
+    Pattern(Box<Pattern>),
 }
 
 #[derive(Debug, Clone)]
 enum Expr {
     Number(f64),
     String(String),
+    Template(Vec<TemplatePart>),
     Bool(bool),
     Null,
     Undefined,
     Ident(String),
     Array(Vec<Expr>),
-    Object(Vec<(String, Expr)>),
+    Object(Vec<ObjectProp>),
     Unary {
         op: UnOp,
         expr: Box<Expr>,
@@ -573,11 +934,18 @@ enum Expr {
     },
     Regex(String, String),
     FunctionExpr {
-        params: Vec<String>,
+        params: Vec<Param>,
         body: Rc<Vec<Stmt>>,
-        #[allow(dead_code)]
         arrow: bool,
+        #[allow(dead_code)]
+        name: Option<String>,
     },
+    ClassExpr {
+        name: Option<String>,
+        super_class: Option<Box<Expr>>,
+        members: Rc<Vec<ClassMember>>,
+    },
+    Spread(Box<Expr>),
     New {
         callee: Box<Expr>,
         args: Vec<Expr>,
@@ -713,29 +1081,155 @@ impl Parser {
         Ok(args)
     }
 
-    fn parse_param_list(&mut self) -> Result<Vec<String>, JsError> {
-        let mut params = Vec::new();
-        if !self.eat_punct("(") {
-            return Ok(params);
+    fn parse_property_key(&mut self) -> Result<PropKey, JsError> {
+        if self.eat_punct("[") {
+            let expr = self.parse_assignment()?;
+            self.expect_punct("]")?;
+            return Ok(PropKey::Computed(Box::new(expr)));
         }
+        Ok(PropKey::Static(self.take_property_name()?))
+    }
+
+    fn parse_param_list(&mut self) -> Result<Vec<Param>, JsError> {
+        if !self.eat_punct("(") {
+            return Ok(Vec::new());
+        }
+        self.parse_params_contents()
+    }
+
+    fn parse_params_contents(&mut self) -> Result<Vec<Param>, JsError> {
+        let mut params = Vec::new();
         if self.eat_punct(")") {
             return Ok(params);
         }
         loop {
-            let name = self.take_ident()?;
-            params.push(name);
+            if self.at_eof() {
+                return self.error("unterminated parameter list");
+            }
+            if self.eat_punct("...") {
+                let pattern = self.parse_pattern()?;
+                params.push(Param { pattern, rest: true });
+                let _ = self.eat_punct(",");
+                self.expect_punct(")")?;
+                break;
+            }
+            let pattern = self.parse_pattern_with_default()?;
+            params.push(Param {
+                pattern,
+                rest: false,
+            });
+            if self.eat_punct(")") {
+                break;
+            }
             if !self.eat_punct(",") {
+                self.expect_punct(")")?;
                 break;
             }
             if self.is_punct(")") {
+                self.pos += 1;
                 break;
             }
         }
-        self.expect_punct(")")?;
         Ok(params)
     }
 
-    fn parse_function_expr(&mut self, arrow: bool) -> Result<Expr, JsError> {
+    fn parse_pattern(&mut self) -> Result<Pattern, JsError> {
+        if self.eat_punct("[") {
+            let mut elements = Vec::new();
+            let mut rest = None;
+            loop {
+                if self.eat_punct("]") {
+                    break;
+                }
+                if self.at_eof() {
+                    return self.error("unterminated array pattern");
+                }
+                if self.eat_punct(",") {
+                    elements.push(None);
+                    continue;
+                }
+                if self.eat_punct("...") {
+                    let target = self.parse_pattern()?;
+                    rest = Some(Box::new(target));
+                    let _ = self.eat_punct(",");
+                    self.expect_punct("]")?;
+                    break;
+                }
+                let element = self.parse_pattern_with_default()?;
+                elements.push(Some(element));
+                if self.eat_punct("]") {
+                    break;
+                }
+                if !self.eat_punct(",") {
+                    self.expect_punct("]")?;
+                    break;
+                }
+            }
+            return Ok(Pattern::Array { elements, rest });
+        }
+        if self.eat_punct("{") {
+            let mut props = Vec::new();
+            let mut rest = None;
+            loop {
+                if self.eat_punct("}") {
+                    break;
+                }
+                if self.at_eof() {
+                    return self.error("unterminated object pattern");
+                }
+                if self.eat_punct("...") {
+                    let target = self.parse_pattern()?;
+                    rest = Some(Box::new(target));
+                    let _ = self.eat_punct(",");
+                    self.expect_punct("}")?;
+                    break;
+                }
+                let key = self.parse_property_key()?;
+                let pattern = if self.eat_punct(":") {
+                    self.parse_pattern_with_default()?
+                } else if let PropKey::Static(name) = &key {
+                    let ident = Pattern::Ident(name.clone());
+                    if self.eat_punct("=") {
+                        let default = self.parse_assignment()?;
+                        Pattern::Default {
+                            pattern: Box::new(ident),
+                            default,
+                        }
+                    } else {
+                        ident
+                    }
+                } else {
+                    return self.error("computed property in pattern requires ':'");
+                };
+                props.push(ObjectPatternProp { key, pattern });
+                if self.eat_punct("}") {
+                    break;
+                }
+                if !self.eat_punct(",") {
+                    self.expect_punct("}")?;
+                    break;
+                }
+            }
+            return Ok(Pattern::Object { props, rest });
+        }
+        let name = self.take_ident()?;
+        Ok(Pattern::Ident(name))
+    }
+
+    fn parse_pattern_with_default(&mut self) -> Result<Pattern, JsError> {
+        let pattern = self.parse_pattern()?;
+        if self.eat_punct("=") {
+            let default = self.parse_assignment()?;
+            Ok(Pattern::Default {
+                pattern: Box::new(pattern),
+                default,
+            })
+        } else {
+            Ok(pattern)
+        }
+    }
+
+    fn parse_function_expr(&mut self, arrow: bool, name: Option<String>) -> Result<Expr, JsError> {
         let params = self.parse_param_list()?;
         let body = if arrow && !self.is_punct("{") {
             let expr = self.parse_assignment()?;
@@ -752,7 +1246,118 @@ impl Parser {
             params,
             body: Rc::new(body),
             arrow,
+            name,
         })
+    }
+
+    fn parse_arrow_body(&mut self) -> Result<Vec<Stmt>, JsError> {
+        if self.is_punct("{") {
+            match self.parse_block()? {
+                Stmt::Block(statements) => Ok(statements),
+                _ => Ok(Vec::new()),
+            }
+        } else {
+            Ok(vec![Stmt::Return(Some(self.parse_assignment()?))])
+        }
+    }
+
+    fn parse_class_members(&mut self) -> Result<Vec<ClassMember>, JsError> {
+        self.expect_punct("{")?;
+        let mut members = Vec::new();
+        loop {
+            if self.eat_punct("}") {
+                break;
+            }
+            if self.eat_punct(";") {
+                continue;
+            }
+            if self.at_eof() {
+                return self.error("unterminated class body");
+            }
+            let is_static = if self.is_ident("static")
+                && !matches!(
+                    self.tokens.get(self.pos + 1).map(|t| &t.tok),
+                    Some(Tok::Punct(p)) if p == "(" || p == "=" || p == ";"
+                ) {
+                self.pos += 1;
+                true
+            } else {
+                false
+            };
+            let is_get = self.is_ident("get")
+                && !matches!(
+                    self.tokens.get(self.pos + 1).map(|t| &t.tok),
+                    Some(Tok::Punct(p)) if p == "(" || p == "=" || p == ";"
+                );
+            let is_set = self.is_ident("set")
+                && !matches!(
+                    self.tokens.get(self.pos + 1).map(|t| &t.tok),
+                    Some(Tok::Punct(p)) if p == "(" || p == "=" || p == ";"
+                );
+            if is_get || is_set {
+                self.pos += 1;
+            }
+            let key = self.parse_property_key()?;
+            if is_get {
+                let _ = self.parse_param_list()?;
+                let body = match self.parse_block()? {
+                    Stmt::Block(statements) => statements,
+                    _ => Vec::new(),
+                };
+                members.push(ClassMember::Getter {
+                    key,
+                    body: Rc::new(body),
+                    is_static,
+                });
+                continue;
+            }
+            if is_set {
+                let params = self.parse_param_list()?;
+                let body = match self.parse_block()? {
+                    Stmt::Block(statements) => statements,
+                    _ => Vec::new(),
+                };
+                members.push(ClassMember::Setter {
+                    key,
+                    params,
+                    body: Rc::new(body),
+                    is_static,
+                });
+                continue;
+            }
+            if self.is_punct("(") {
+                let params = self.parse_param_list()?;
+                let body = match self.parse_block()? {
+                    Stmt::Block(statements) => statements,
+                    _ => Vec::new(),
+                };
+                if !is_static
+                    && matches!(&key, PropKey::Static(name) if name == "constructor")
+                {
+                    members.push(ClassMember::Constructor(params, Rc::new(body)));
+                } else {
+                    members.push(ClassMember::Method {
+                        key,
+                        params,
+                        body: Rc::new(body),
+                        is_static,
+                    });
+                }
+                continue;
+            }
+            let value = if self.eat_punct("=") {
+                Some(self.parse_assignment()?)
+            } else {
+                None
+            };
+            self.eat_punct(";");
+            members.push(ClassMember::Field {
+                key,
+                value,
+                is_static,
+            });
+        }
+        Ok(members)
     }
 
     fn parse_program(&mut self) -> Result<Vec<Stmt>, JsError> {
@@ -799,6 +1404,17 @@ impl Parser {
             let body = Box::new(self.parse_stmt()?);
             return Ok(Stmt::While { cond, body });
         }
+        if self.eat_ident("do") {
+            let body = Box::new(self.parse_stmt()?);
+            if !self.eat_ident("while") {
+                return self.error("expected 'while' after do body");
+            }
+            self.expect_punct("(")?;
+            let cond = self.parse_expression()?;
+            self.expect_punct(")")?;
+            self.eat_punct(";");
+            return Ok(Stmt::DoWhile { body, cond });
+        }
         if self.eat_ident("switch") {
             self.expect_punct("(")?;
             let discriminant = self.parse_expression()?;
@@ -840,7 +1456,7 @@ impl Parser {
             let mut handler = None;
             if self.eat_ident("catch") {
                 if self.eat_punct("(") {
-                    param = Some(self.take_ident()?);
+                    param = Some(self.parse_pattern()?);
                     self.expect_punct(")")?;
                 }
                 handler = Some(Box::new(self.parse_block()?));
@@ -859,10 +1475,11 @@ impl Parser {
         }
         if self.eat_ident("for") {
             self.expect_punct("(")?;
-            let mark = self.pos;
+            let after_paren = self.pos;
             if self.is_ident("let") || self.is_ident("const") || self.is_ident("var") {
                 self.pos += 1;
-                if let Ok(var_name) = self.take_ident() {
+                let after_kw = self.pos;
+                if let Ok(pattern) = self.parse_pattern() {
                     let of = if self.eat_ident("in") {
                         Some(false)
                     } else if self.eat_ident("of") {
@@ -875,15 +1492,17 @@ impl Parser {
                         self.expect_punct(")")?;
                         let body = Box::new(self.parse_stmt()?);
                         return Ok(Stmt::ForIn {
-                            var_name,
+                            pattern,
                             object,
                             body,
                             of,
                         });
                     }
                 }
+                self.pos = after_kw;
+            } else {
+                self.pos = after_paren;
             }
-            self.pos = mark;
             let init = if self.eat_punct(";") {
                 None
             } else if self.is_ident("let") || self.is_ident("const") || self.is_ident("var") {
@@ -916,6 +1535,11 @@ impl Parser {
                 body,
             });
         }
+        if self.eat_ident("throw") {
+            let expr = self.parse_expression()?;
+            self.eat_punct(";");
+            return Ok(Stmt::Throw(expr));
+        }
         if self.eat_ident("return") {
             let value = if self.is_punct(";") || self.is_punct("}") || self.at_eof() {
                 None
@@ -942,6 +1566,20 @@ impl Parser {
             };
             return Ok(Stmt::FunctionDecl { name, params, body });
         }
+        if self.eat_ident("class") {
+            let name = self.take_ident()?;
+            let super_class = if self.eat_ident("extends") {
+                Some(Box::new(self.parse_assignment()?))
+            } else {
+                None
+            };
+            let members = Rc::new(self.parse_class_members()?);
+            return Ok(Stmt::ClassDecl {
+                name,
+                super_class,
+                members,
+            });
+        }
         let expr = self.parse_expression()?;
         self.eat_punct(";");
         Ok(Stmt::Expr(expr))
@@ -963,13 +1601,13 @@ impl Parser {
     fn parse_var_decl(&mut self) -> Result<Stmt, JsError> {
         let mut decls = Vec::new();
         loop {
-            let name = self.take_ident()?;
+            let pattern = self.parse_pattern()?;
             let init = if self.eat_punct("=") {
                 Some(self.parse_assignment()?)
             } else {
                 None
             };
-            decls.push((name, init));
+            decls.push((pattern, init));
             if !self.eat_punct(",") {
                 break;
             }
@@ -982,6 +1620,10 @@ impl Parser {
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, JsError> {
+        if self.eat_punct("...") {
+            let expr = self.parse_assignment()?;
+            return Ok(Expr::Spread(Box::new(expr)));
+        }
         let left = self.parse_conditional()?;
         let op = if self.eat_punct("=") {
             Some(AssignOp::Assign)
@@ -995,6 +1637,14 @@ impl Parser {
             Some(AssignOp::Div)
         } else if self.eat_punct("%=") {
             Some(AssignOp::Mod)
+        } else if self.eat_punct("**=") {
+            Some(AssignOp::Pow)
+        } else if self.eat_punct("<<=") {
+            Some(AssignOp::Shl)
+        } else if self.eat_punct(">>=") {
+            Some(AssignOp::Shr)
+        } else if self.eat_punct(">>>=") {
+            Some(AssignOp::UShr)
         } else if self.eat_punct("^=") {
             Some(AssignOp::BitXor)
         } else if self.eat_punct("&=") {
@@ -1159,6 +1809,10 @@ impl Parser {
                 Some(BinOp::Lt)
             } else if self.eat_punct(">") {
                 Some(BinOp::Gt)
+            } else if self.eat_ident("instanceof") {
+                Some(BinOp::InstanceOf)
+            } else if self.eat_ident("in") {
+                Some(BinOp::In)
             } else {
                 None
             };
@@ -1197,7 +1851,9 @@ impl Parser {
     fn parse_multiplicative(&mut self) -> Result<Expr, JsError> {
         let mut left = self.parse_unary()?;
         loop {
-            let op = if self.eat_punct("*") {
+            let op = if self.eat_punct("**") {
+                Some(BinOp::Pow)
+            } else if self.eat_punct("*") {
                 Some(BinOp::Mul)
             } else if self.eat_punct("/") {
                 Some(BinOp::Div)
@@ -1251,6 +1907,12 @@ impl Parser {
         if self.eat_ident("typeof") {
             return Ok(Expr::Unary {
                 op: UnOp::Typeof,
+                expr: Box::new(self.parse_unary()?),
+            });
+        }
+        if self.eat_ident("void") {
+            return Ok(Expr::Unary {
+                op: UnOp::Void,
                 expr: Box::new(self.parse_unary()?),
             });
         }
@@ -1381,6 +2043,7 @@ impl Parser {
         })
     }
 
+    #[allow(dead_code)]
     fn find_matching_paren(&self) -> Option<usize> {
         let mut depth = 1usize;
         let mut idx = self.pos;
@@ -1402,28 +2065,40 @@ impl Parser {
     }
 
     fn parse_new_expression(&mut self) -> Result<Expr, JsError> {
-        let mut callee = Expr::Ident(self.take_ident()?);
-        while self.eat_punct(".") {
-            let property = self.take_property_name()?;
-            callee = Expr::Member {
-                object: Box::new(callee),
-                property,
-            };
+        let mut callee = match self.peek().clone() {
+            Tok::Ident(name) => {
+                self.pos += 1;
+                Expr::Ident(name)
+            }
+            Tok::Punct(p) if p == "(" => {
+                self.pos += 1;
+                let expr = self.parse_expression()?;
+                self.expect_punct(")")?;
+                expr
+            }
+            other => return self.error(format!("expected constructor after new, found {other:?}")),
+        };
+        loop {
+            if self.eat_punct(".") {
+                let property = self.take_property_name()?;
+                callee = Expr::Member {
+                    object: Box::new(callee),
+                    property,
+                };
+            } else if self.eat_punct("[") {
+                let index = self.parse_expression()?;
+                self.expect_punct("]")?;
+                callee = Expr::Index {
+                    object: Box::new(callee),
+                    index: Box::new(index),
+                };
+            } else {
+                break;
+            }
         }
         let mut args = Vec::new();
         if self.eat_punct("(") {
-            if !self.is_punct(")") {
-                loop {
-                    args.push(self.parse_assignment()?);
-                    if !self.eat_punct(",") {
-                        break;
-                    }
-                    if self.is_punct(")") {
-                        break;
-                    }
-                }
-            }
-            self.expect_punct(")")?;
+            args = self.parse_call_args_after_paren()?;
         }
         Ok(Expr::New {
             callee: Box::new(callee),
@@ -1441,6 +2116,25 @@ impl Parser {
                 self.pos += 1;
                 Ok(Expr::String(value))
             }
+            Tok::Template(chunks) => {
+                self.pos += 1;
+                let mut parts = Vec::new();
+                for chunk in chunks {
+                    match chunk {
+                        TemplateChunk::Text(text) => parts.push(TemplatePart::Text(text)),
+                        TemplateChunk::Expr(source) => {
+                            let tokens = lex(&source)?;
+                            let mut parser = Parser::new(tokens);
+                            let expr = parser.parse_expression()?;
+                            if !parser.at_eof() {
+                                return parser.error("unexpected token in template interpolation");
+                            }
+                            parts.push(TemplatePart::Expr(expr));
+                        }
+                    }
+                }
+                Ok(Expr::Template(parts))
+            }
             Tok::Regex(pattern, flags) => {
                 self.pos += 1;
                 Ok(Expr::Regex(pattern, flags))
@@ -1452,23 +2146,45 @@ impl Parser {
                     "false" => Ok(Expr::Bool(false)),
                     "null" => Ok(Expr::Null),
                     "undefined" => Ok(Expr::Undefined),
-                    "function" => self.parse_function_expr(false),
+                    "function" => {
+                        let fn_name = if matches!(self.peek(), Tok::Ident(_)) {
+                            Some(self.take_ident()?)
+                        } else {
+                            None
+                        };
+                        self.parse_function_expr(false, fn_name)
+                    }
                     "new" => self.parse_new_expression(),
+                    "class" => {
+                        let class_name = if matches!(self.peek(), Tok::Ident(_)) {
+                            Some(self.take_ident()?)
+                        } else {
+                            None
+                        };
+                        let super_class = if self.eat_ident("extends") {
+                            Some(Box::new(self.parse_assignment()?))
+                        } else {
+                            None
+                        };
+                        let members = Rc::new(self.parse_class_members()?);
+                        Ok(Expr::ClassExpr {
+                            name: class_name,
+                            super_class,
+                            members,
+                        })
+                    }
                     _ => {
                         if self.is_punct("=>") {
                             self.pos += 1;
-                            let body = if self.is_punct("{") {
-                                match self.parse_block()? {
-                                    Stmt::Block(statements) => statements,
-                                    _ => Vec::new(),
-                                }
-                            } else {
-                                vec![Stmt::Return(Some(self.parse_assignment()?))]
-                            };
+                            let body = self.parse_arrow_body()?;
                             Ok(Expr::FunctionExpr {
-                                params: vec![name],
+                                params: vec![Param {
+                                    pattern: Pattern::Ident(name),
+                                    rest: false,
+                                }],
                                 body: Rc::new(body),
                                 arrow: true,
+                                name: None,
                             })
                         } else {
                             Ok(Expr::Ident(name))
@@ -1477,63 +2193,20 @@ impl Parser {
                 }
             }
             Tok::Punct(punct) if punct == "(" => {
-                // Arrow function parameter list `(a, b) => ...`?
                 let mark = self.pos;
                 self.pos += 1;
-                if let Some(close) = self.find_matching_paren() {
-                    let after = self.tokens.get(close + 1).map(|t| &t.tok);
-                    if matches!(after, Some(Tok::Punct(p)) if p == "=>") {
-                        let mut params = Vec::new();
-                        let mut idx = self.pos;
-                        let mut valid = true;
-                        if close > self.pos {
-                            loop {
-                                if idx >= close {
-                                    valid = false;
-                                    break;
-                                }
-                                match self.tokens.get(idx).map(|t| &t.tok) {
-                                    Some(Tok::Ident(name)) => {
-                                        params.push(name.clone());
-                                        idx += 1;
-                                    }
-                                    _ => {
-                                        valid = false;
-                                        break;
-                                    }
-                                }
-                                if idx == close {
-                                    break;
-                                }
-                                match self.tokens.get(idx).map(|t| &t.tok) {
-                                    Some(Tok::Punct(p)) if p == "," => idx += 1,
-                                    _ => {
-                                        valid = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if valid {
-                            self.pos = close + 2;
-                            let body = if self.is_punct("{") {
-                                match self.parse_block()? {
-                                    Stmt::Block(statements) => statements,
-                                    _ => Vec::new(),
-                                }
-                            } else {
-                                vec![Stmt::Return(Some(self.parse_assignment()?))]
-                            };
-                            return Ok(Expr::FunctionExpr {
-                                params,
-                                body: Rc::new(body),
-                                arrow: true,
-                            });
-                        }
+                if let Ok(params) = self.parse_params_contents() {
+                    if self.eat_punct("=>") {
+                        let body = self.parse_arrow_body()?;
+                        return Ok(Expr::FunctionExpr {
+                            params,
+                            body: Rc::new(body),
+                            arrow: true,
+                            name: None,
+                        });
                     }
                 }
-                self.pos = mark;
-                self.pos += 1;
+                self.pos = mark + 1;
                 let expr = self.parse_expression()?;
                 self.expect_punct(")")?;
                 Ok(expr)
@@ -1546,12 +2219,18 @@ impl Parser {
                         if self.is_punct("]") {
                             break;
                         }
+                        if self.eat_punct(",") {
+                            elements.push(Expr::Undefined);
+                            continue;
+                        }
                         elements.push(self.parse_assignment()?);
                         if !self.eat_punct(",") {
                             break;
                         }
                     }
-                    self.expect_punct("]")?;
+                    if !self.eat_punct("]") {
+                        return self.error("expected ']'");
+                    }
                 }
                 Ok(Expr::Array(elements))
             }
@@ -1561,17 +2240,72 @@ impl Parser {
                 if !self.eat_punct("}") {
                     loop {
                         if self.is_punct("}") {
+                            self.pos += 1;
                             break;
                         }
-                        let key = self.take_property_name()?;
-                        self.expect_punct(":")?;
-                        let value = self.parse_assignment()?;
-                        entries.push((key, value));
-                        if !self.eat_punct(",") {
+                        if self.at_eof() {
+                            return self.error("unterminated object literal");
+                        }
+                        if self.eat_punct("...") {
+                            let value = self.parse_assignment()?;
+                            entries.push(ObjectProp::Spread(value));
+                        } else {
+                            let next_tok = self.tokens.get(self.pos + 1).map(|t| &t.tok);
+                            let key_follows = match next_tok {
+                                Some(Tok::Ident(_)) | Some(Tok::Str(_)) | Some(Tok::Number(_)) => true,
+                                Some(Tok::Punct(p)) if p == "[" => true,
+                                _ => false,
+                            };
+                            let accessor = if (self.is_ident("get") || self.is_ident("set"))
+                                && key_follows
+                            {
+                                Some(self.is_ident("get"))
+                            } else {
+                                None
+                            };
+                            if accessor.is_some() {
+                                self.pos += 1;
+                            }
+                            let key = self.parse_property_key()?;
+                            if let Some(is_get) = accessor {
+                                if is_get {
+                                    let _ = self.parse_param_list()?;
+                                    let body = match self.parse_block()? {
+                                        Stmt::Block(statements) => statements,
+                                        _ => Vec::new(),
+                                    };
+                                    entries.push(ObjectProp::Getter(key, Rc::new(body)));
+                                } else {
+                                    let params = self.parse_param_list()?;
+                                    let body = match self.parse_block()? {
+                                        Stmt::Block(statements) => statements,
+                                        _ => Vec::new(),
+                                    };
+                                    entries.push(ObjectProp::Setter(key, params, Rc::new(body)));
+                                }
+                            } else if self.is_punct("(") {
+                                let params = self.parse_param_list()?;
+                                let body = match self.parse_block()? {
+                                    Stmt::Block(statements) => statements,
+                                    _ => Vec::new(),
+                                };
+                                entries.push(ObjectProp::Method(key, params, Rc::new(body)));
+                            } else if self.eat_punct(":") {
+                                let value = self.parse_assignment()?;
+                                entries.push(ObjectProp::Key(key, value));
+                            } else if let PropKey::Static(name) = key {
+                                entries.push(ObjectProp::Shorthand(name));
+                            } else {
+                                return self.error("expected ':' after computed property");
+                            }
+                        }
+                        if self.eat_punct("}") {
                             break;
+                        }
+                        if !self.eat_punct(",") {
+                            return self.error("expected ',' or '}' in object literal");
                         }
                     }
-                    self.expect_punct("}")?;
                 }
                 Ok(Expr::Object(entries))
             }
@@ -1580,11 +2314,80 @@ impl Parser {
     }
 }
 
+fn expr_to_pattern(expr: Expr) -> Result<Pattern, JsError> {
+    match expr {
+        Expr::Ident(name) => Ok(Pattern::Ident(name)),
+        Expr::Assign {
+            target,
+            op: AssignOp::Assign,
+            value,
+        } => {
+            let pattern = match target {
+                AssignTarget::Ident(name) => Pattern::Ident(name),
+                AssignTarget::Pattern(pattern) => *pattern,
+                _ => return Err(JsError::new("invalid destructuring target")),
+            };
+            Ok(Pattern::Default {
+                pattern: Box::new(pattern),
+                default: *value,
+            })
+        }
+        Expr::Array(elements) => {
+            let mut patterns = Vec::new();
+            let mut rest = None;
+            for element in elements {
+                match element {
+                    Expr::Spread(inner) => {
+                        rest = Some(Box::new(expr_to_pattern(*inner)?));
+                    }
+                    Expr::Undefined => patterns.push(None),
+                    other => patterns.push(Some(expr_to_pattern(other)?)),
+                }
+            }
+            Ok(Pattern::Array {
+                elements: patterns,
+                rest,
+            })
+        }
+        Expr::Object(entries) => {
+            let mut props = Vec::new();
+            let mut rest = None;
+            for entry in entries {
+                match entry {
+                    ObjectProp::Shorthand(name) => props.push(ObjectPatternProp {
+                        key: PropKey::Static(name.clone()),
+                        pattern: Pattern::Ident(name),
+                    }),
+                    ObjectProp::Key(key, value) => props.push(ObjectPatternProp {
+                        key,
+                        pattern: expr_to_pattern(value)?,
+                    }),
+                    ObjectProp::Spread(inner) => {
+                        rest = Some(Box::new(expr_to_pattern(inner)?));
+                    }
+                    _ => return Err(JsError::new("invalid object destructuring target")),
+                }
+            }
+            Ok(Pattern::Object { props, rest })
+        }
+        Expr::Member { object, property } => Ok(Pattern::Target(Box::new(
+            AssignTarget::Member { object, property },
+        ))),
+        Expr::Index { object, index } => Ok(Pattern::Target(Box::new(
+            AssignTarget::Index { object, index },
+        ))),
+        _ => Err(JsError::new("invalid destructuring target")),
+    }
+}
+
 fn expr_to_target(expr: Expr) -> Result<AssignTarget, JsError> {
     match expr {
         Expr::Ident(name) => Ok(AssignTarget::Ident(name)),
         Expr::Member { object, property } => Ok(AssignTarget::Member { object, property }),
         Expr::Index { object, index } => Ok(AssignTarget::Index { object, index }),
+        Expr::Array(_) | Expr::Object(_) => {
+            Ok(AssignTarget::Pattern(Box::new(expr_to_pattern(expr)?)))
+        }
         _ => Err(JsError::new("invalid assignment target")),
     }
 }
@@ -1596,11 +2399,55 @@ fn expr_to_target(expr: Expr) -> Result<AssignTarget, JsError> {
 type Program = Rc<Vec<Stmt>>;
 type Scope = Rc<RefCell<FastMap<String, QmlValue>>>;
 
+#[derive(Debug, Clone)]
+struct ClassInfo {
+    is_class: bool,
+    has_constructor: bool,
+    super_class: Option<QmlValue>,
+    methods: BTreeMap<String, u64>,
+    getters: BTreeMap<String, u64>,
+    setters: BTreeMap<String, u64>,
+    static_methods: BTreeMap<String, u64>,
+    static_getters: BTreeMap<String, u64>,
+    static_setters: BTreeMap<String, u64>,
+    instance_fields: Vec<(String, Option<Expr>)>,
+}
+
+impl Default for ClassInfo {
+    fn default() -> Self {
+        Self {
+            is_class: false,
+            has_constructor: false,
+            super_class: None,
+            methods: BTreeMap::new(),
+            getters: BTreeMap::new(),
+            setters: BTreeMap::new(),
+            static_methods: BTreeMap::new(),
+            static_getters: BTreeMap::new(),
+            static_setters: BTreeMap::new(),
+            instance_fields: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BoundInfo {
+    target: QmlValue,
+    this_arg: QmlValue,
+    args: Vec<QmlValue>,
+}
+
 #[derive(Debug)]
 struct Closure {
-    params: Vec<String>,
+    params: Vec<Param>,
     body: Rc<Vec<Stmt>>,
     env: Vec<Scope>,
+    arrow: bool,
+    name: Option<String>,
+    props: Rc<RefCell<BTreeMap<String, QmlValue>>>,
+    prototype: Rc<RefCell<BTreeMap<String, QmlValue>>>,
+    class_info: Option<Rc<RefCell<ClassInfo>>>,
+    bound: Option<Box<BoundInfo>>,
 }
 
 struct DeferredCall {
@@ -1741,6 +2588,7 @@ impl MiniJs {
             host_cache: FastMap::default(),
             scopes,
             depth: 0,
+            pending_exception: None,
         }
     }
 }
@@ -1756,6 +2604,7 @@ struct Interp<'a> {
     host_cache: FastMap<String, QmlValue>,
     scopes: Vec<Scope>,
     depth: usize,
+    pending_exception: Option<QmlValue>,
 }
 
 const MAX_LOOP_ITERATIONS: usize = 100_000;
@@ -1763,6 +2612,25 @@ const MAX_CALL_DEPTH: usize = 64;
 
 impl<'a> Interp<'a> {
     fn exec_stmts(&mut self, statements: &[Stmt]) -> Result<JsFlow, JsError> {
+        // JavaScript function declarations are hoisted to the top of their
+        // enclosing block/function scope.
+        for stmt in statements {
+            if let Stmt::FunctionDecl { name, params, body } = stmt {
+                let id = self.make_closure_full(
+                    params.clone(),
+                    Rc::new(body.clone()),
+                    false,
+                    Some(name.clone()),
+                    None,
+                );
+                if let Some(scope) = self.scopes.last() {
+                    scope.borrow_mut().insert(
+                        name.clone(),
+                        QmlValue::Function(FunctionRef::Local(id)),
+                    );
+                }
+            }
+        }
         let mut last = QmlValue::Undefined;
         for stmt in statements {
             match self.exec_stmt(stmt)? {
@@ -1783,13 +2651,13 @@ impl<'a> Interp<'a> {
                 result
             }
             Stmt::VarDecl(decls) => {
-                for (name, init) in decls {
+                for (pattern, init) in decls {
                     let value = match init {
                         Some(expr) => self.eval_expr(expr)?,
                         None => QmlValue::Undefined,
                     };
-                    if let Some(scope) = self.scopes.last() {
-                        scope.borrow_mut().insert(name.clone(), value);
+                    if let Some(scope) = self.scopes.last().cloned() {
+                        self.bind_pattern_in_scope(pattern, value, &scope)?;
                     }
                 }
                 Ok(JsFlow::Normal(QmlValue::Undefined))
@@ -1823,6 +2691,25 @@ impl<'a> Interp<'a> {
                         JsFlow::Continue => continue,
                         JsFlow::Break => break,
                         JsFlow::Return(value) => return Ok(JsFlow::Return(value)),
+                    }
+                }
+                Ok(JsFlow::Normal(QmlValue::Undefined))
+            }
+            Stmt::DoWhile { body, cond } => {
+                let mut count = 0usize;
+                loop {
+                    count += 1;
+                    if count > MAX_LOOP_ITERATIONS {
+                        return Err(JsError::new("loop iteration limit exceeded"));
+                    }
+                    match self.exec_stmt(body)? {
+                        JsFlow::Normal(_) => {}
+                        JsFlow::Continue => {}
+                        JsFlow::Break => break,
+                        JsFlow::Return(value) => return Ok(JsFlow::Return(value)),
+                    }
+                    if !self.eval_expr(cond)?.is_truthy() {
+                        break;
                     }
                 }
                 Ok(JsFlow::Normal(QmlValue::Undefined))
@@ -1876,6 +2763,10 @@ impl<'a> Interp<'a> {
             }
             Stmt::Break => Ok(JsFlow::Break),
             Stmt::Continue => Ok(JsFlow::Continue),
+            Stmt::Throw(expr) => {
+                let value = self.eval_expr(expr)?;
+                Err(self.throw_value(value))
+            }
             Stmt::Switch { discriminant, cases } => {
                 let value = self.eval_expr(discriminant)?;
                 let mut start = None;
@@ -1908,8 +2799,29 @@ impl<'a> Interp<'a> {
                 Ok(JsFlow::Normal(QmlValue::Undefined))
             }
             Stmt::FunctionDecl { name, params, body } => {
-                let id = self.make_closure(params.clone(), Rc::new(body.clone()));
+                let id = self.make_closure_full(
+                    params.clone(),
+                    Rc::new(body.clone()),
+                    false,
+                    Some(name.clone()),
+                    None,
+                );
                 let value = QmlValue::Function(FunctionRef::Local(id));
+                if let Some(scope) = self.scopes.last() {
+                    scope.borrow_mut().insert(name.clone(), value);
+                }
+                Ok(JsFlow::Normal(QmlValue::Undefined))
+            }
+            Stmt::ClassDecl {
+                name,
+                super_class,
+                members,
+            } => {
+                let super_value = match super_class {
+                    Some(expr) => Some(self.eval_expr(expr)?),
+                    None => None,
+                };
+                let value = self.make_class(Some(name.clone()), super_value, members)?;
                 if let Some(scope) = self.scopes.last() {
                     scope.borrow_mut().insert(name.clone(), value);
                 }
@@ -1922,31 +2834,36 @@ impl<'a> Interp<'a> {
                 finalizer,
             } => {
                 let mut result = self.exec_stmt(body);
-                if let Err(error) = &result {
+                if let Err(error) = result {
                     if let Some(handler) = handler {
+                        let thrown = self.take_caught(&error);
                         self.scopes.push(Rc::new(RefCell::new(FastMap::default())));
-                        if let Some(param) = param {
-                            if let Some(scope) = self.scopes.last() {
-                                scope.borrow_mut().insert(
-                                    param.clone(),
-                                    QmlValue::String(error.message.clone()),
-                                );
+                        let scope = self.scopes.last().cloned().expect("catch scope");
+                        let catch_result = if let Some(pattern) = param {
+                            match self.bind_pattern_in_scope(pattern, thrown, &scope) {
+                                Ok(()) => self.exec_stmt(handler),
+                                Err(err) => Err(err),
                             }
-                        }
-                        result = self.exec_stmt(handler);
+                        } else {
+                            self.exec_stmt(handler)
+                        };
                         self.scopes.pop();
+                        result = catch_result;
+                    } else {
+                        result = Err(error);
                     }
                 }
                 if let Some(finalizer) = finalizer {
-                    let final_result = self.exec_stmt(finalizer)?;
-                    if !matches!(final_result, JsFlow::Normal(_)) {
-                        return Ok(final_result);
+                    match self.exec_stmt(finalizer) {
+                        Ok(JsFlow::Normal(_)) => {}
+                        Ok(flow) => return Ok(flow),
+                        Err(err) => return Err(err),
                     }
                 }
                 result
             }
             Stmt::ForIn {
-                var_name,
+                pattern,
                 object,
                 body,
                 of,
@@ -1954,23 +2871,36 @@ impl<'a> Interp<'a> {
                 let value = self.eval_expr(object)?;
                 let mut items: Vec<QmlValue> = Vec::new();
                 if *of {
-                    match value {
-                        QmlValue::Array(values) => items = values,
+                    match &value {
+                        QmlValue::Array(values) => items = values.clone(),
                         QmlValue::String(text) => {
                             items = text
                                 .chars()
                                 .map(|ch| QmlValue::String(ch.to_string()))
                                 .collect()
                         }
+                        QmlValue::Map(map) if map.contains_key("__set") => {
+                            if let Some(QmlValue::Array(values)) = map.get("__set") {
+                                items = values.clone();
+                            }
+                        }
+                        QmlValue::Map(map) if map.contains_key("__map") => {
+                            if let Some(QmlValue::Array(entries)) = map.get("__map") {
+                                items = entries.clone();
+                            }
+                        }
                         QmlValue::Map(map) => {
-                            for (_, entry) in map {
-                                items.push(entry);
+                            for (key, entry) in map {
+                                if is_internal_key(key) {
+                                    continue;
+                                }
+                                items.push(entry.clone());
                             }
                         }
                         _ => {}
                     }
                 } else {
-                    match value {
+                    match &value {
                         QmlValue::Array(values) => {
                             for index in 0..values.len() {
                                 items.push(QmlValue::String(index.to_string()));
@@ -1978,6 +2908,9 @@ impl<'a> Interp<'a> {
                         }
                         QmlValue::Map(map) => {
                             for key in map.keys() {
+                                if is_internal_key(key) {
+                                    continue;
+                                }
                                 items.push(QmlValue::String(key.clone()));
                             }
                         }
@@ -1985,11 +2918,10 @@ impl<'a> Interp<'a> {
                     }
                 }
                 self.scopes.push(Rc::new(RefCell::new(FastMap::default())));
+                let scope = self.scopes.last().cloned().expect("for scope");
                 let result = (|| -> Result<JsFlow, JsError> {
                     for item in items {
-                        if let Some(scope) = self.scopes.last() {
-                            scope.borrow_mut().insert(var_name.clone(), item);
-                        }
+                        self.bind_pattern_in_scope(pattern, item, &scope)?;
                         match self.exec_stmt(body)? {
                             JsFlow::Normal(_) => {}
                             JsFlow::Continue => continue,
@@ -2023,45 +2955,174 @@ impl<'a> Interp<'a> {
         None
     }
 
-    fn make_closure(&mut self, params: Vec<String>, body: Rc<Vec<Stmt>>) -> u64 {
+    fn make_closure_full(
+        &mut self,
+        params: Vec<Param>,
+        body: Rc<Vec<Stmt>>,
+        arrow: bool,
+        name: Option<String>,
+        class_info: Option<Rc<RefCell<ClassInfo>>>,
+    ) -> u64 {
         let id = self.next_closure_id.get();
         self.next_closure_id.set(id + 1);
         let closure = Rc::new(Closure {
             params,
             body,
             env: self.scopes.clone(),
+            arrow,
+            name,
+            props: Rc::new(RefCell::new(BTreeMap::new())),
+            prototype: Rc::new(RefCell::new(BTreeMap::new())),
+            class_info,
+            bound: None,
         });
         self.closures.borrow_mut().insert(id, closure);
         id
     }
 
+    fn make_bound_closure(
+        &mut self,
+        target: QmlValue,
+        this_arg: QmlValue,
+        args: Vec<QmlValue>,
+    ) -> u64 {
+        let id = self.next_closure_id.get();
+        self.next_closure_id.set(id + 1);
+        let closure = Rc::new(Closure {
+            params: Vec::new(),
+            body: Rc::new(Vec::new()),
+            env: Vec::new(),
+            arrow: false,
+            name: None,
+            props: Rc::new(RefCell::new(BTreeMap::new())),
+            prototype: Rc::new(RefCell::new(BTreeMap::new())),
+            class_info: None,
+            bound: Some(Box::new(BoundInfo {
+                target,
+                this_arg,
+                args,
+            })),
+        });
+        self.closures.borrow_mut().insert(id, closure);
+        id
+    }
+
+    fn throw_value(&mut self, value: QmlValue) -> JsError {
+        let message = match &value {
+            QmlValue::Map(map) if map.contains_key("__error_name") => {
+                let name = map
+                    .get("__error_name")
+                    .map(QmlValue::to_js_string)
+                    .unwrap_or_else(|| "Error".to_string());
+                let msg = map
+                    .get("message")
+                    .map(QmlValue::to_js_string)
+                    .unwrap_or_default();
+                if msg.is_empty() {
+                    name
+                } else {
+                    format!("{name}: {msg}")
+                }
+            }
+            other => other.to_js_string(),
+        };
+        self.pending_exception = Some(value);
+        JsError::new(message)
+    }
+
+    fn take_caught(&mut self, error: &JsError) -> QmlValue {
+        self.pending_exception
+            .take()
+            .unwrap_or_else(|| make_error_value("Error", &error.message))
+    }
+
     fn call_closure(&mut self, id: u64, args: Vec<QmlValue>) -> Result<QmlValue, JsError> {
+        self.call_closure_with_this(id, args, None)
+            .map(|(value, _)| value)
+    }
+
+    fn call_closure_with_this(
+        &mut self,
+        id: u64,
+        args: Vec<QmlValue>,
+        this_val: Option<QmlValue>,
+    ) -> Result<(QmlValue, Option<QmlValue>), JsError> {
         let closure = match self.closures.borrow().get(&id) {
             Some(closure) => Rc::clone(closure),
             None => return Err(JsError::new("unknown closure")),
         };
+        if let Some(bound) = &closure.bound {
+            let mut combined = bound.args.clone();
+            combined.extend(args);
+            return self.invoke_callable_with_this(
+                bound.target.clone(),
+                combined,
+                Some(bound.this_arg.clone()),
+            );
+        }
         if self.depth >= MAX_CALL_DEPTH {
             return Err(JsError::new("maximum call depth exceeded"));
         }
         self.depth += 1;
         let saved_scopes = std::mem::replace(&mut self.scopes, closure.env.clone());
-        let mut params_scope = FastMap::default();
-        for (index, param) in closure.params.iter().enumerate() {
-            params_scope.insert(
-                param.clone(),
-                args.get(index).cloned().unwrap_or(QmlValue::Undefined),
+        let params_scope = Rc::new(RefCell::new(FastMap::default()));
+        if !closure.arrow {
+            if let Some(this_value) = this_val {
+                params_scope
+                    .borrow_mut()
+                    .insert("this".to_string(), this_value);
+            }
+            if let Some(info) = &closure.class_info {
+                if let Some(super_value @ QmlValue::Function(FunctionRef::Local(_))) =
+                    info.borrow().super_class.clone()
+                {
+                    params_scope
+                        .borrow_mut()
+                        .insert("super".to_string(), super_value);
+                }
+            }
+        }
+        if !closure.arrow {
+            params_scope.borrow_mut().insert(
+                "arguments".to_string(),
+                QmlValue::Array(args.clone()),
             );
         }
-        self.scopes.push(Rc::new(RefCell::new(params_scope)));
-        let result = self.exec_stmts(&closure.body);
+        self.scopes.push(Rc::clone(&params_scope));
+        let bind_result = (|| -> Result<(), JsError> {
+            for (index, param) in closure.params.iter().enumerate() {
+                if param.rest {
+                    let rest: Vec<QmlValue> = args.iter().skip(index).cloned().collect();
+                    self.bind_pattern_in_scope(
+                        &param.pattern,
+                        QmlValue::Array(rest),
+                        &params_scope,
+                    )?;
+                    break;
+                }
+                let value = args.get(index).cloned().unwrap_or(QmlValue::Undefined);
+                self.bind_pattern_in_scope(&param.pattern, value, &params_scope)?;
+            }
+            Ok(())
+        })();
+        let result = match bind_result {
+            Ok(()) => self.exec_stmts(&closure.body),
+            Err(error) => Err(error),
+        };
+        let updated_this = if closure.arrow {
+            None
+        } else {
+            params_scope.borrow().get("this").cloned()
+        };
         self.scopes = saved_scopes;
         self.depth -= 1;
         let flow = result?;
-        match flow {
-            JsFlow::Return(value) | JsFlow::Normal(value) => Ok(value),
-            JsFlow::Break => Err(JsError::new("'break' outside a loop")),
-            JsFlow::Continue => Err(JsError::new("'continue' outside a loop")),
-        }
+        let value = match flow {
+            JsFlow::Return(value) | JsFlow::Normal(value) => value,
+            JsFlow::Break => return Err(JsError::new("'break' outside a loop")),
+            JsFlow::Continue => return Err(JsError::new("'continue' outside a loop")),
+        };
+        Ok((value, updated_this))
     }
 
     fn lookup_host_identifier(&mut self, name: &str) -> Option<QmlValue> {
@@ -2087,10 +3148,889 @@ impl<'a> Interp<'a> {
         false
     }
 
+    fn iterable_items(&mut self, value: &QmlValue) -> Result<Vec<QmlValue>, JsError> {
+        match value {
+            QmlValue::Array(values) => Ok(values.clone()),
+            QmlValue::String(text) => Ok(text
+                .chars()
+                .map(|ch| QmlValue::String(ch.to_string()))
+                .collect()),
+            QmlValue::Map(map) if map.contains_key("__set") => {
+                if let Some(QmlValue::Array(values)) = map.get("__set") {
+                    Ok(values.clone())
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            QmlValue::Map(map) if map.contains_key("__map") => {
+                if let Some(QmlValue::Array(values)) = map.get("__map") {
+                    Ok(values.clone())
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            QmlValue::Map(map) => Ok(map
+                .iter()
+                .filter(|(key, _)| !is_internal_key(key))
+                .map(|(_, value)| value.clone())
+                .collect()),
+            QmlValue::Undefined => Err(JsError::new("undefined is not iterable")),
+            QmlValue::Null => Err(JsError::new("null is not iterable")),
+            other => Err(JsError::new(format!(
+                "{} is not iterable",
+                other.type_of()
+            ))),
+        }
+    }
+
+    fn bind_pattern_in_scope(
+        &mut self,
+        pattern: &Pattern,
+        value: QmlValue,
+        scope: &Scope,
+    ) -> Result<(), JsError> {
+        match pattern {
+            Pattern::Ident(name) => {
+                scope.borrow_mut().insert(name.clone(), value);
+                Ok(())
+            }
+            Pattern::Default {
+                pattern,
+                default,
+            } => {
+                let value = if matches!(value, QmlValue::Undefined) {
+                    self.eval_expr(default)?
+                } else {
+                    value
+                };
+                self.bind_pattern_in_scope(pattern, value, scope)
+            }
+            Pattern::Array { elements, rest } => {
+                let items = self.iterable_items(&value)?;
+                for (index, element) in elements.iter().enumerate() {
+                    if let Some(element) = element {
+                        let item = items.get(index).cloned().unwrap_or(QmlValue::Undefined);
+                        self.bind_pattern_in_scope(element, item, scope)?;
+                    }
+                }
+                if let Some(rest_pattern) = rest {
+                    let collected: Vec<QmlValue> =
+                        items.into_iter().skip(elements.len()).collect();
+                    self.bind_pattern_in_scope(
+                        rest_pattern,
+                        QmlValue::Array(collected),
+                        scope,
+                    )?;
+                }
+                Ok(())
+            }
+            Pattern::Object { props, rest } => {
+                let mut used = Vec::new();
+                for prop in props {
+                    let key = match &prop.key {
+                        PropKey::Static(key) => key.clone(),
+                        PropKey::Computed(expr) => self.eval_expr(expr)?.to_js_string(),
+                    };
+                    used.push(key.clone());
+                    let property_value = self.read_member(&value, &key)?;
+                    self.bind_pattern_in_scope(&prop.pattern, property_value, scope)?;
+                }
+                if let Some(rest_pattern) = rest {
+                    let mut map = BTreeMap::new();
+                    match &value {
+                        QmlValue::Map(source) => {
+                            for (key, entry) in source {
+                                if is_internal_key(key) || used.iter().any(|used| used == key) {
+                                    continue;
+                                }
+                                map.insert(key.clone(), entry.clone());
+                            }
+                        }
+                        QmlValue::Array(values) => {
+                            for (index, entry) in values.iter().enumerate() {
+                                let key = index.to_string();
+                                if used.iter().any(|used| used == &key) {
+                                    continue;
+                                }
+                                map.insert(key, entry.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.bind_pattern_in_scope(
+                        rest_pattern,
+                        QmlValue::Map(map),
+                        scope,
+                    )?;
+                }
+                Ok(())
+            }
+            Pattern::Target(_) => Err(JsError::new(
+                "cannot bind a member expression in a declaration pattern",
+            )),
+        }
+    }
+
+    fn assign_pattern(&mut self, pattern: &Pattern, value: QmlValue) -> Result<(), JsError> {
+        match pattern {
+            Pattern::Ident(name) => {
+                if !self.set_local(name, value.clone()) {
+                    self.host.write_identifier(name, value)?;
+                }
+                Ok(())
+            }
+            Pattern::Default {
+                pattern,
+                default,
+            } => {
+                let value = if matches!(value, QmlValue::Undefined) {
+                    self.eval_expr(default)?
+                } else {
+                    value
+                };
+                self.assign_pattern(pattern, value)
+            }
+            Pattern::Array { elements, rest } => {
+                let items = self.iterable_items(&value)?;
+                for (index, element) in elements.iter().enumerate() {
+                    if let Some(element) = element {
+                        let item = items.get(index).cloned().unwrap_or(QmlValue::Undefined);
+                        self.assign_pattern(element, item)?;
+                    }
+                }
+                if let Some(rest_pattern) = rest {
+                    let collected: Vec<QmlValue> =
+                        items.into_iter().skip(elements.len()).collect();
+                    self.assign_pattern(rest_pattern, QmlValue::Array(collected))?;
+                }
+                Ok(())
+            }
+            Pattern::Object { props, rest } => {
+                let mut used = Vec::new();
+                for prop in props {
+                    let key = match &prop.key {
+                        PropKey::Static(key) => key.clone(),
+                        PropKey::Computed(expr) => self.eval_expr(expr)?.to_js_string(),
+                    };
+                    used.push(key.clone());
+                    let property_value = self.read_member(&value, &key)?;
+                    self.assign_pattern(&prop.pattern, property_value)?;
+                }
+                if let Some(rest_pattern) = rest {
+                    let mut map = BTreeMap::new();
+                    if let QmlValue::Map(source) = &value {
+                        for (key, entry) in source {
+                            if is_internal_key(key) || used.iter().any(|used| used == key) {
+                                continue;
+                            }
+                            map.insert(key.clone(), entry.clone());
+                        }
+                    }
+                    self.assign_pattern(rest_pattern, QmlValue::Map(map))?;
+                }
+                Ok(())
+            }
+            Pattern::Target(target) => self.write_target(target, value),
+        }
+    }
+
+    fn make_class(
+        &mut self,
+        name: Option<String>,
+        super_value: Option<QmlValue>,
+        members: &[ClassMember],
+    ) -> Result<QmlValue, JsError> {
+        let class_info = Rc::new(RefCell::new(ClassInfo {
+            is_class: true,
+            super_class: super_value,
+            ..ClassInfo::default()
+        }));
+        let mut ctor_params = Vec::new();
+        let mut ctor_body = Rc::new(Vec::new());
+        let mut has_constructor = false;
+        for member in members {
+            if let ClassMember::Constructor(params, body) = member {
+                ctor_params = params.clone();
+                ctor_body = Rc::clone(body);
+                has_constructor = true;
+            }
+        }
+        class_info.borrow_mut().has_constructor = has_constructor;
+        let ctor_id = self.make_closure_full(
+            ctor_params,
+            ctor_body,
+            false,
+            name.clone(),
+            Some(Rc::clone(&class_info)),
+        );
+        let mut instance_fields = Vec::new();
+        let mut static_fields: Vec<(String, Option<Expr>)> = Vec::new();
+        for member in members {
+            match member {
+                ClassMember::Constructor(_, _) => {}
+                ClassMember::Method {
+                    key,
+                    params,
+                    body,
+                    is_static,
+                } => {
+                    let key = self.eval_property_key_value(key)?;
+                    let id = self.make_closure_full(
+                        params.clone(),
+                        Rc::clone(body),
+                        false,
+                        Some(key.clone()),
+                        Some(Rc::clone(&class_info)),
+                    );
+                    if *is_static {
+                        class_info.borrow_mut().static_methods.insert(key, id);
+                    } else {
+                        class_info.borrow_mut().methods.insert(key, id);
+                    }
+                }
+                ClassMember::Getter {
+                    key,
+                    body,
+                    is_static,
+                } => {
+                    let key = self.eval_property_key_value(key)?;
+                    let id = self.make_closure_full(
+                        Vec::new(),
+                        Rc::clone(body),
+                        false,
+                        Some(key.clone()),
+                        Some(Rc::clone(&class_info)),
+                    );
+                    if *is_static {
+                        class_info.borrow_mut().static_getters.insert(key, id);
+                    } else {
+                        class_info.borrow_mut().getters.insert(key, id);
+                    }
+                }
+                ClassMember::Setter {
+                    key,
+                    params,
+                    body,
+                    is_static,
+                } => {
+                    let key = self.eval_property_key_value(key)?;
+                    let id = self.make_closure_full(
+                        params.clone(),
+                        Rc::clone(body),
+                        false,
+                        Some(key.clone()),
+                        Some(Rc::clone(&class_info)),
+                    );
+                    if *is_static {
+                        class_info.borrow_mut().static_setters.insert(key, id);
+                    } else {
+                        class_info.borrow_mut().setters.insert(key, id);
+                    }
+                }
+                ClassMember::Field {
+                    key,
+                    value,
+                    is_static,
+                } => {
+                    let key = self.eval_property_key_value(key)?;
+                    if *is_static {
+                        static_fields.push((key, value.clone()));
+                    } else {
+                        instance_fields.push((key, value.clone()));
+                    }
+                }
+            }
+        }
+        class_info.borrow_mut().instance_fields = instance_fields;
+        let class_value = QmlValue::Function(FunctionRef::Local(ctor_id));
+        for (key, expr) in static_fields {
+            let value = match expr {
+                Some(expr) => self.eval_expr(&expr)?,
+                None => QmlValue::Undefined,
+            };
+            if let Some(closure) = self.closures.borrow().get(&ctor_id) {
+                closure.props.borrow_mut().insert(key, value);
+            }
+        }
+        // Keep the class value strongly reachable through its constructor.
+        let _ = class_value;
+        Ok(QmlValue::Function(FunctionRef::Local(ctor_id)))
+    }
+
+    fn eval_property_key_value(&mut self, key: &PropKey) -> Result<String, JsError> {
+        match key {
+            PropKey::Static(key) => Ok(key.clone()),
+            PropKey::Computed(expr) => Ok(self.eval_expr(expr)?.to_js_string()),
+        }
+    }
+
+    fn closure_for(&self, id: u64) -> Option<Rc<Closure>> {
+        self.closures.borrow().get(&id).cloned()
+    }
+
+    fn class_member_lookup(&self, class_info: &Rc<RefCell<ClassInfo>>, property: &str) -> Option<QmlValue> {
+        let info = class_info.borrow();
+        if let Some(id) = info.methods.get(property) {
+            return Some(QmlValue::Function(FunctionRef::Local(*id)));
+        }
+        if let Some(expr_id) = info.getters.get(property) {
+            return Some(QmlValue::Function(FunctionRef::Local(*expr_id)));
+        }
+        if let Some(super_value) = &info.super_class {
+            if let QmlValue::Function(FunctionRef::Local(super_id)) = super_value {
+                if let Some(super_closure) = self.closure_for(*super_id) {
+                    if let Some(super_info) = &super_closure.class_info {
+                        return self.class_member_lookup(super_info, property);
+                    }
+                    let proto = super_closure.prototype.borrow();
+                    if let Some(value) = proto.get(property) {
+                        return Some(value.clone());
+                    }
+                }
+            } else if let QmlValue::Map(super_map) = super_value {
+                if let Some(value) = super_map.get(property) {
+                    return Some(value.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn class_setter_lookup(&self, class_id: u64, property: &str) -> Option<u64> {
+        let closure = self.closure_for(class_id)?;
+        let mut super_id = None;
+        if let Some(info) = &closure.class_info {
+            let borrowed = info.borrow();
+            if let Some(id) = borrowed.setters.get(property) {
+                return Some(*id);
+            }
+            if let Some(QmlValue::Function(FunctionRef::Local(id))) = &borrowed.super_class {
+                super_id = Some(*id);
+            }
+        }
+        if let Some(id) = super_id {
+            return self.class_setter_lookup(id, property);
+        }
+        None
+    }
+
+    fn class_getter_lookup(&self, class_id: u64, property: &str) -> Option<u64> {
+        let closure = self.closure_for(class_id)?;
+        let mut super_id = None;
+        if let Some(info) = &closure.class_info {
+            let borrowed = info.borrow();
+            if let Some(id) = borrowed.getters.get(property) {
+                return Some(*id);
+            }
+            if let Some(QmlValue::Function(FunctionRef::Local(id))) = &borrowed.super_class {
+                super_id = Some(*id);
+            }
+        }
+        if let Some(id) = super_id {
+            return self.class_getter_lookup(id, property);
+        }
+        None
+    }
+
+    fn object_property_value(
+        &mut self,
+        value: &QmlValue,
+        key: &str,
+    ) -> Result<QmlValue, JsError> {
+        if let QmlValue::Map(map) = value {
+            if let Some(getter) = map.get(&getter_key(key)).cloned() {
+                if matches!(getter, QmlValue::Function(_)) {
+                    let (result, _) = self.invoke_callable_with_this(
+                        getter,
+                        Vec::new(),
+                        Some(value.clone()),
+                    )?;
+                    return Ok(result);
+                }
+            }
+        }
+        Ok(object_read_value(value, key))
+    }
+
+    fn object_static_entries(
+        &mut self,
+        property: &str,
+        args: &[QmlValue],
+    ) -> Result<QmlValue, JsError> {
+        let Some(value) = args.first().cloned() else {
+            return Ok(QmlValue::Array(Vec::new()));
+        };
+        let keys = object_own_keys(&value);
+        let result = match property {
+            "keys" => QmlValue::Array(
+                keys.into_iter()
+                    .map(QmlValue::String)
+                    .collect(),
+            ),
+            "values" => {
+                let mut values = Vec::with_capacity(keys.len());
+                for key in keys {
+                    values.push(self.object_property_value(&value, &key)?);
+                }
+                QmlValue::Array(values)
+            }
+            "entries" => {
+                let mut entries = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let entry = self.object_property_value(&value, &key)?;
+                    entries.push(QmlValue::Array(vec![
+                        QmlValue::String(key),
+                        entry,
+                    ]));
+                }
+                QmlValue::Array(entries)
+            }
+            _ => QmlValue::Undefined,
+        };
+        Ok(result)
+    }
+
+    fn json_materialize(&mut self, value: &QmlValue) -> Result<QmlValue, JsError> {
+        match value {
+            QmlValue::Array(values) => {
+                let mut out = Vec::with_capacity(values.len());
+                for item in values {
+                    out.push(self.json_materialize(item)?);
+                }
+                Ok(QmlValue::Array(out))
+            }
+            QmlValue::Map(map) if !map.contains_key("__date_ms") && !map.contains_key("__regex") && !map.contains_key("__set") && !map.contains_key("__map") => {
+                let keys = object_own_keys(value);
+                let mut out = BTreeMap::new();
+                for key in keys {
+                    let item = self.object_property_value(value, &key)?;
+                    out.insert(key, self.json_materialize(&item)?);
+                }
+                Ok(QmlValue::Map(out))
+            }
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn json_apply_replacer(
+        &mut self,
+        value: QmlValue,
+        replacer: &QmlValue,
+        key: &str,
+    ) -> Result<QmlValue, JsError> {
+        let (replaced, _) = self.invoke_callable_with_this(
+            replacer.clone(),
+            vec![
+                QmlValue::String(key.to_string()),
+                value.clone(),
+            ],
+            None,
+        )?;
+        match replaced {
+            QmlValue::Array(values) => {
+                let mut out = Vec::with_capacity(values.len());
+                for (index, item) in values.into_iter().enumerate() {
+                    out.push(self.json_apply_replacer(
+                        item,
+                        replacer,
+                        &index.to_string(),
+                    )?);
+                }
+                Ok(QmlValue::Array(out))
+            }
+            QmlValue::Map(map) => {
+                let source = QmlValue::Map(map);
+                let keys = object_own_keys(&source);
+                let mut out = BTreeMap::new();
+                for child_key in keys {
+                    let child = self.object_property_value(&source, &child_key)?;
+                    let replaced = self.json_apply_replacer(child, replacer, &child_key)?;
+                    if !matches!(replaced, QmlValue::Undefined | QmlValue::Function(_)) {
+                        out.insert(child_key, replaced);
+                    }
+                }
+                Ok(QmlValue::Map(out))
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn json_filter_keys(
+        value: QmlValue,
+        keys: &[String],
+    ) -> QmlValue {
+        match value {
+            QmlValue::Array(values) => QmlValue::Array(
+                values
+                    .into_iter()
+                    .map(|item| Self::json_filter_keys(item, keys))
+                    .collect(),
+            ),
+            QmlValue::Map(map) => {
+                let mut out = BTreeMap::new();
+                for key in keys {
+                    if let Some(item) = map.get(key) {
+                        out.insert(key.clone(), Self::json_filter_keys(item.clone(), keys));
+                    }
+                }
+                QmlValue::Map(out)
+            }
+            other => other,
+        }
+    }
+
+    fn json_revive(
+        &mut self,
+        value: QmlValue,
+        reviver: &QmlValue,
+        key: &str,
+    ) -> Result<QmlValue, JsError> {
+        let value = match value {
+            QmlValue::Array(mut values) => {
+                for index in 0..values.len() {
+                    let revived = self.json_revive(
+                        values[index].clone(),
+                        reviver,
+                        &index.to_string(),
+                    )?;
+                    values[index] = revived;
+                }
+                QmlValue::Array(values)
+            }
+            QmlValue::Map(map) => {
+                let mut out = BTreeMap::new();
+                for (child_key, child_value) in map {
+                    let revived =
+                        self.json_revive(child_value, reviver, &child_key)?;
+                    if !matches!(revived, QmlValue::Undefined) {
+                        out.insert(child_key, revived);
+                    }
+                }
+                QmlValue::Map(out)
+            }
+            other => other,
+        };
+        let (result, _) = self.invoke_callable_with_this(
+            reviver.clone(),
+            vec![QmlValue::String(key.to_string()), value],
+            None,
+        )?;
+        Ok(result)
+    }
+
+    fn json_stringify_call(&mut self, args: &[QmlValue]) -> Result<QmlValue, JsError> {
+        let raw = args.first().cloned().unwrap_or(QmlValue::Undefined);
+        let mut value = self.json_materialize(&raw)?;
+        if let Some(replacer) = args.get(1) {
+            match replacer {
+                QmlValue::Function(_) => {
+                    value = self.json_apply_replacer(value, replacer, "")?;
+                }
+                QmlValue::Array(keys) => {
+                    let keys: Vec<String> = keys
+                        .iter()
+                        .map(QmlValue::to_js_string)
+                        .collect();
+                    value = Self::json_filter_keys(value, &keys);
+                }
+                _ => {}
+            }
+        }
+        let pretty = args.get(2).and_then(|arg| match arg {
+            QmlValue::Undefined => None,
+            QmlValue::Number(number) => Some(QmlValue::Number(*number).to_js_string()),
+            QmlValue::String(text) => Some(text.clone()),
+            other => Some(other.to_js_string()),
+        });
+        json_stringify_value(&value, pretty.as_deref())
+    }
+
+    fn eval_in_operator(&mut self, key: &QmlValue, object: &QmlValue) -> Result<bool, JsError> {
+        let key = key.to_js_string();
+        let found = match object {
+            QmlValue::Map(map) => {
+                if map.contains_key(&key) {
+                    true
+                } else if let Some(QmlValue::Map(proto)) = map.get("__proto_obj") {
+                    proto.contains_key(&key)
+                } else {
+                    false
+                }
+            }
+            QmlValue::Array(values) => {
+                key == "length"
+                    || key
+                        .parse::<usize>()
+                        .is_ok_and(|index| index < values.len())
+            }
+            QmlValue::String(text) => {
+                key == "length"
+                    || key
+                        .parse::<usize>()
+                        .is_ok_and(|index| index < text.chars().count())
+            }
+            QmlValue::Object(id) => self.host.read_property(*id, &key).is_some(),
+            QmlValue::Null | QmlValue::Undefined => {
+                return Err(JsError::new(format!(
+                    "cannot use 'in' operator on {}",
+                    object.type_of()
+                )))
+            }
+            _ => false,
+        };
+        Ok(found)
+    }
+
+    fn eval_instanceof(&mut self, left: &QmlValue, right: &QmlValue) -> Result<bool, JsError> {
+        match right {
+            QmlValue::Function(FunctionRef::Local(target_id)) => {
+                let target_id = *target_id;
+                let mut current = match left {
+                    QmlValue::Map(map) => map.get("__ctor").cloned(),
+                    _ => None,
+                };
+                let mut guard = 0usize;
+                while let Some(QmlValue::Function(FunctionRef::Local(id))) = current {
+                    if id == target_id {
+                        return Ok(true);
+                    }
+                    guard += 1;
+                    if guard > 128 {
+                        break;
+                    }
+                    current = self.closure_for(id).and_then(|closure| {
+                        closure.class_info.as_ref().and_then(|info| {
+                            info.borrow().super_class.clone()
+                        })
+                    });
+                }
+                Ok(false)
+            }
+            QmlValue::Function(FunctionRef::Builtin(kind)) => Ok(match kind.as_str() {
+                "Object" => matches!(
+                    left,
+                    QmlValue::Map(_) | QmlValue::Array(_) | QmlValue::Object(_)
+                ),
+                "Array" => matches!(left, QmlValue::Array(_)),
+                "String" => matches!(left, QmlValue::String(_)),
+                "Number" => matches!(left, QmlValue::Number(_)),
+                "Boolean" => matches!(left, QmlValue::Bool(_)),
+                "Function" => matches!(
+                    left,
+                    QmlValue::Function(_)
+                ) || matches!(left, QmlValue::Map(map) if map.contains_key("__callable")),
+                "Date" => matches!(left, QmlValue::Map(map) if map.contains_key("__date_ms")),
+                "RegExp" => matches!(left, QmlValue::Map(map) if map.contains_key("__regex")),
+                "Set" => matches!(left, QmlValue::Map(map) if map.contains_key("__set")),
+                "Map" => matches!(left, QmlValue::Map(map) if map.contains_key("__map")),
+                "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
+                | "EvalError" | "URIError" => {
+                    matches!(left, QmlValue::Map(map) if map.contains_key("__error_name"))
+                }
+                _ => false,
+            }),
+            _ => Ok(false),
+        }
+    }
+
+    fn collect_class_fields(&self, class_id: u64, out: &mut Vec<(String, Option<Expr>)>) {
+        let Some(closure) = self.closure_for(class_id) else { return };
+        let super_id = if let Some(info) = &closure.class_info {
+            let borrowed = info.borrow();
+            match &borrowed.super_class {
+                Some(QmlValue::Function(FunctionRef::Local(id))) => Some(*id),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(super_id) = super_id {
+            self.collect_class_fields(super_id, out);
+        }
+        if let Some(info) = &closure.class_info {
+            out.extend(info.borrow().instance_fields.clone());
+        }
+    }
+
+    fn construct_value(
+        &mut self,
+        callee: QmlValue,
+        args: Vec<QmlValue>,
+    ) -> Result<QmlValue, JsError> {
+        match callee {
+            QmlValue::Function(FunctionRef::Local(id)) => {
+                let closure = match self.closure_for(id) {
+                    Some(closure) => closure,
+                    None => return Err(JsError::new("unknown constructor")),
+                };
+                if let Some(bound) = &closure.bound {
+                    let mut combined = bound.args.clone();
+                    combined.extend(args);
+                    return self.construct_value(bound.target.clone(), combined);
+                }
+                let mut instance = BTreeMap::new();
+                instance.insert(
+                    "__ctor".to_string(),
+                    QmlValue::Function(FunctionRef::Local(id)),
+                );
+                let mut skip_own_constructor = false;
+                if let Some(class_info) = &closure.class_info {
+                    let info = class_info.borrow();
+                    if !info.has_constructor {
+                        if let Some(QmlValue::Function(FunctionRef::Local(super_id))) =
+                            info.super_class.clone()
+                        {
+                            skip_own_constructor = true;
+                            drop(info);
+                            let (_, updated) = self.call_closure_with_this(
+                                super_id,
+                                args.clone(),
+                                Some(QmlValue::Map(instance.clone())),
+                            )?;
+                            if let Some(QmlValue::Map(updated_map)) = updated {
+                                instance = updated_map;
+                                instance.insert(
+                                    "__ctor".to_string(),
+                                    QmlValue::Function(FunctionRef::Local(id)),
+                                );
+                            }
+                        }
+                    }
+                }
+                if closure.class_info.is_some() {
+                    let mut fields = Vec::new();
+                    self.collect_class_fields(id, &mut fields);
+                    if !fields.is_empty() {
+                        self.scopes.push(Rc::new(RefCell::new(FastMap::default())));
+                        let scope = self.scopes.last().cloned().expect("class field scope");
+                        scope
+                            .borrow_mut()
+                            .insert("this".to_string(), QmlValue::Map(instance.clone()));
+                        let field_result = (|| -> Result<(), JsError> {
+                            for (key, expr) in fields {
+                                let value = match expr {
+                                    Some(expr) => self.eval_expr(&expr)?,
+                                    None => QmlValue::Undefined,
+                                };
+                                if let Some(QmlValue::Map(map)) = scope.borrow_mut().get_mut("this") {
+                                    map.insert(key, value);
+                                }
+                            }
+                            Ok(())
+                        })();
+                        let updated = scope.borrow().get("this").cloned();
+                        self.scopes.pop();
+                        field_result?;
+                        if let Some(QmlValue::Map(map)) = updated {
+                            instance = map;
+                            instance.insert(
+                                "__ctor".to_string(),
+                                QmlValue::Function(FunctionRef::Local(id)),
+                            );
+                        }
+                    }
+                }
+                if skip_own_constructor {
+                    return Ok(QmlValue::Map(instance));
+                }
+                let (result, updated_this) = self.call_closure_with_this(
+                    id,
+                    args,
+                    Some(QmlValue::Map(instance.clone())),
+                )?;
+                let final_instance = match updated_this {
+                    Some(QmlValue::Map(mut map)) => {
+                        map.insert(
+                            "__ctor".to_string(),
+                            QmlValue::Function(FunctionRef::Local(id)),
+                        );
+                        map
+                    }
+                    _ => instance,
+                };
+                if matches!(
+                    result,
+                    QmlValue::Map(_) | QmlValue::Object(_) | QmlValue::Array(_) | QmlValue::Function(_)
+                ) {
+                    Ok(result)
+                } else {
+                    Ok(QmlValue::Map(final_instance))
+                }
+            }
+            QmlValue::Function(FunctionRef::Builtin(kind)) => {
+                construct_builtin(&kind, &args, self.host.now_ms())
+            }
+            QmlValue::Function(FunctionRef::Qml { owner, name }) => {
+                if let Some(info) = self.host.function_info(owner, &name) {
+                    self.call_qml_function(&info, args)
+                } else {
+                    Err(JsError::new(format!("unknown function '{name}'")))
+                }
+            }
+            other => Err(JsError::new(format!(
+                "{} is not a constructor",
+                other.type_of()
+            ))),
+        }
+    }
+
+    fn invoke_callable_with_this(
+        &mut self,
+        value: QmlValue,
+        args: Vec<QmlValue>,
+        this_arg: Option<QmlValue>,
+    ) -> Result<(QmlValue, Option<QmlValue>), JsError> {
+        match value {
+            QmlValue::Function(FunctionRef::Qml { owner, name }) => {
+                if let Some(info) = self.host.function_info(owner, &name) {
+                    self.call_qml_function(&info, args).map(|value| (value, None))
+                } else {
+                    Err(JsError::new(format!("unknown function '{name}'")))
+                }
+            }
+            QmlValue::Function(FunctionRef::Local(id)) => {
+                self.call_closure_with_this(id, args, this_arg)
+            }
+            QmlValue::Function(FunctionRef::Signal { owner, signal }) => {
+                self.host.emit_object_signal(owner, &signal, &args)?;
+                Ok((QmlValue::Undefined, None))
+            }
+            QmlValue::Function(FunctionRef::Builtin(kind)) => {
+                call_builtin_value(&kind, &args).map(|value| (value, None))
+            }
+            other => {
+                // Callable objects encoded with a hidden `__callable` marker.
+                if let QmlValue::Map(map) = &other {
+                    if let Some(QmlValue::Function(func)) = map.get("__callable") {
+                        return self.invoke_callable_with_this(
+                            QmlValue::Function(func.clone()),
+                            args,
+                            this_arg,
+                        );
+                    }
+                }
+                Err(JsError::new("value is not callable"))
+            }
+        }
+    }
+
     fn eval_expr(&mut self, expr: &Expr) -> Result<QmlValue, JsError> {
         match expr {
             Expr::Number(value) => Ok(QmlValue::Number(*value)),
             Expr::String(value) => Ok(QmlValue::String(value.clone())),
+            Expr::Template(parts) => {
+                let mut out = String::new();
+                for part in parts {
+                    match part {
+                        TemplatePart::Text(text) => out.push_str(text),
+                        TemplatePart::Expr(expr) => {
+                            let value = self.eval_expr(expr)?;
+                            out.push_str(&value.to_js_string());
+                        }
+                    }
+                }
+                Ok(QmlValue::String(out))
+            }
             Expr::Bool(value) => Ok(QmlValue::Bool(*value)),
             Expr::Null => Ok(QmlValue::Null),
             Expr::Undefined => Ok(QmlValue::Undefined),
@@ -2109,16 +4049,43 @@ impl<'a> Interp<'a> {
                 }
                 if matches!(
                     name.as_str(),
-                    "Math"
-                        | "console"
-                        | "Date"
-                        | "JSON"
-                        | "Object"
+                    "Object"
                         | "Array"
                         | "Number"
                         | "String"
                         | "Boolean"
+                        | "Date"
+                        | "RegExp"
+                        | "Error"
+                        | "TypeError"
+                        | "RangeError"
+                        | "ReferenceError"
+                        | "SyntaxError"
+                        | "EvalError"
+                        | "URIError"
+                        | "Set"
+                        | "Map"
+                        | "Function"
+                        | "Promise"
+                        | "Symbol"
+                        | "parseInt"
+                        | "parseFloat"
+                        | "isNaN"
+                        | "isFinite"
+                        | "decodeURIComponent"
+                        | "encodeURIComponent"
+                        | "decodeURI"
+                        | "encodeURI"
                 ) {
+                    return Ok(QmlValue::Function(FunctionRef::Builtin(name.clone())));
+                }
+                if matches!(name.as_str(), "Math" | "console" | "JSON") {
+                    return Ok(QmlValue::Map(BTreeMap::new()));
+                }
+                if name == "this" {
+                    if let Some(value) = self.lookup_host_identifier("this") {
+                        return Ok(value);
+                    }
                     return Ok(QmlValue::Undefined);
                 }
                 if let Some(value) = self.lookup_host_identifier(name) {
@@ -2129,15 +4096,90 @@ impl<'a> Interp<'a> {
             Expr::Array(elements) => {
                 let mut values = Vec::with_capacity(elements.len());
                 for element in elements {
-                    values.push(self.eval_expr(element)?);
+                    if let Expr::Spread(inner) = element {
+                        let spread = self.eval_expr(inner)?;
+                        let items = self.iterable_items(&spread)?;
+                        values.extend(items);
+                    } else {
+                        values.push(self.eval_expr(element)?);
+                    }
                 }
                 Ok(QmlValue::Array(values))
             }
+            Expr::Spread(inner) => self.eval_expr(inner),
             Expr::Object(entries) => {
                 let mut map = BTreeMap::new();
-                for (key, value_expr) in entries {
-                    let value = self.eval_expr(value_expr)?;
-                    map.insert(key.clone(), value);
+                for entry in entries {
+                    match entry {
+                        ObjectProp::Key(key, value_expr) => {
+                            let key = self.eval_property_key_value(key)?;
+                            let value = self.eval_expr(value_expr)?;
+                            map.insert(key, value);
+                        }
+                        ObjectProp::Shorthand(name) => {
+                            let value = if let Some(value) = self.lookup_local(name) {
+                                value
+                            } else if let Some(value) = self.lookup_host_identifier(name) {
+                                value
+                            } else {
+                                QmlValue::Undefined
+                            };
+                            map.insert(name.clone(), value);
+                        }
+                        ObjectProp::Spread(expr) => {
+                            let value = self.eval_expr(expr)?;
+                            if matches!(value, QmlValue::Map(_)) {
+                                for key in object_own_keys(&value) {
+                                    let item = self.object_property_value(&value, &key)?;
+                                    map.insert(key, item);
+                                }
+                            } else {
+                                merge_spread_into_map(&mut map, &value);
+                            }
+                        }
+                        ObjectProp::Getter(key, body) => {
+                            let key = self.eval_property_key_value(key)?;
+                            let id = self.make_closure_full(
+                                Vec::new(),
+                                Rc::clone(body),
+                                false,
+                                Some(key.clone()),
+                                None,
+                            );
+                            map.insert(
+                                getter_key(&key),
+                                QmlValue::Function(FunctionRef::Local(id)),
+                            );
+                        }
+                        ObjectProp::Setter(key, params, body) => {
+                            let key = self.eval_property_key_value(key)?;
+                            let id = self.make_closure_full(
+                                params.clone(),
+                                Rc::clone(body),
+                                false,
+                                Some(key.clone()),
+                                None,
+                            );
+                            map.insert(
+                                setter_key(&key),
+                                QmlValue::Function(FunctionRef::Local(id)),
+                            );
+                        }
+                        ObjectProp::Method(key, params, body) => {
+                            let key = self.eval_property_key_value(key)?;
+                            let id = self.make_closure_full(
+                                params.clone(),
+                                Rc::clone(body),
+                                false,
+                                Some(key.clone()),
+                                None,
+                            );
+                            map.insert(
+                                key,
+                                QmlValue::Function(FunctionRef::Local(id)),
+                            );
+                        }
+                    }
                 }
                 Ok(QmlValue::Map(map))
             }
@@ -2146,10 +4188,14 @@ impl<'a> Interp<'a> {
                 UnOp::Neg => Ok(QmlValue::Number(-self.eval_expr(expr)?.to_number_js())),
                 UnOp::Pos => Ok(QmlValue::Number(self.eval_expr(expr)?.to_number_js())),
                 UnOp::BitNot => {
-                    let value = self.eval_expr(expr)?.to_number_js() as i64;
-                    Ok(QmlValue::Number((!value) as f64))
+                    let value = self.eval_expr(expr)?.to_number_js();
+                    Ok(QmlValue::Number(!js_to_int32(value) as f64))
                 }
                 UnOp::Delete => Ok(QmlValue::Bool(self.eval_delete(expr)?)),
+                UnOp::Void => {
+                    let _ = self.eval_expr(expr)?;
+                    Ok(QmlValue::Undefined)
+                }
                 UnOp::Typeof => {
                     if matches!(expr.as_ref(), Expr::Ident(_)) {
                         match self.eval_expr(expr) {
@@ -2171,7 +4217,13 @@ impl<'a> Interp<'a> {
             Expr::Binary { op, left, right } => {
                 let left = self.eval_expr(left)?;
                 let right = self.eval_expr(right)?;
-                Ok(eval_binary(*op, &left, &right))
+                match op {
+                    BinOp::In => Ok(QmlValue::Bool(self.eval_in_operator(&left, &right)?)),
+                    BinOp::InstanceOf => {
+                        Ok(QmlValue::Bool(self.eval_instanceof(&left, &right)?))
+                    }
+                    _ => Ok(eval_binary(*op, &left, &right)),
+                }
             }
             Expr::Logical { op, left, right } => {
                 let left = self.eval_expr(left)?;
@@ -2229,25 +4281,87 @@ impl<'a> Interp<'a> {
             }
             Expr::Member { object, property } => {
                 if let Expr::Ident(name) = object.as_ref() {
-                    if matches!(name.as_str(), "Object" | "Array" | "String" | "Number" | "Boolean")
-                        && property == "prototype"
-                    {
-                        let mut map = BTreeMap::new();
-                        map.insert("__proto".into(), QmlValue::String(name.clone()));
-                        return Ok(QmlValue::Map(map));
-                    }
-                    if name == "Math" {
-                        return Ok(match property.as_str() {
-                            "PI" => QmlValue::Number(std::f64::consts::PI),
-                            "E" => QmlValue::Number(std::f64::consts::E),
-                            "LN2" => QmlValue::Number(std::f64::consts::LN_2),
-                            "LN10" => QmlValue::Number(std::f64::consts::LN_10),
-                            "SQRT2" => QmlValue::Number(std::f64::consts::SQRT_2),
-                            _ => QmlValue::Undefined,
-                        });
-                    }
-                    if name == "console" {
-                        return Ok(QmlValue::Undefined);
+                    if self.lookup_local(name).is_none() {
+                        if matches!(
+                            name.as_str(),
+                            "Object" | "Array" | "String" | "Number" | "Boolean"
+                        ) && property == "prototype"
+                        {
+                            let mut map = BTreeMap::new();
+                            map.insert("__proto".into(), QmlValue::String(name.clone()));
+                            return Ok(QmlValue::Map(map));
+                        }
+                        if matches!(
+                            name.as_str(),
+                            "Math" | "JSON" | "Date" | "Object" | "Array" | "Number"
+                                | "String" | "Boolean" | "RegExp" | "console"
+                        ) {
+                            if name == "Math" {
+                                return Ok(match property.as_str() {
+                                    "PI" => QmlValue::Number(std::f64::consts::PI),
+                                    "E" => QmlValue::Number(std::f64::consts::E),
+                                    "LN2" => QmlValue::Number(std::f64::consts::LN_2),
+                                    "LN10" => QmlValue::Number(std::f64::consts::LN_10),
+                                    "SQRT2" => QmlValue::Number(std::f64::consts::SQRT_2),
+                                    "LOG2E" => QmlValue::Number(std::f64::consts::LOG2_E),
+                                    "LOG10E" => QmlValue::Number(std::f64::consts::LOG10_E),
+                                    "SQRT1_2" => QmlValue::Number(std::f64::consts::FRAC_1_SQRT_2),
+                                    _ => QmlValue::Function(FunctionRef::Builtin(format!(
+                                        "Math.{property}"
+                                    ))),
+                                });
+                            }
+                            if name == "console" {
+                                return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
+                                    "console.{property}"
+                                ))));
+                            }
+                            if name == "Date" {
+                                return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
+                                    "Date.{property}"
+                                ))));
+                            }
+                            if name == "JSON" {
+                                return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
+                                    "JSON.{property}"
+                                ))));
+                            }
+                            if name == "Object" && property == "hasOwnProperty" {
+                                return Ok(QmlValue::Function(FunctionRef::Builtin(
+                                    "Object.hasOwnProperty".into(),
+                                )));
+                            }
+                            if name == "Number" {
+                                match property.as_str() {
+                                    "MAX_SAFE_INTEGER" => {
+                                        return Ok(QmlValue::Number(9_007_199_254_740_991.0))
+                                    }
+                                    "MIN_SAFE_INTEGER" => {
+                                        return Ok(QmlValue::Number(-9_007_199_254_740_991.0))
+                                    }
+                                    "MAX_VALUE" => {
+                                        return Ok(QmlValue::Number(f64::MAX))
+                                    }
+                                    "MIN_VALUE" => {
+                                        return Ok(QmlValue::Number(5e-324))
+                                    }
+                                    "EPSILON" => {
+                                        return Ok(QmlValue::Number(f64::EPSILON))
+                                    }
+                                    "NaN" => return Ok(QmlValue::Number(f64::NAN)),
+                                    "POSITIVE_INFINITY" => {
+                                        return Ok(QmlValue::Number(f64::INFINITY))
+                                    }
+                                    "NEGATIVE_INFINITY" => {
+                                        return Ok(QmlValue::Number(f64::NEG_INFINITY))
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
+                                "{name}.{property}"
+                            ))));
+                        }
                     }
                 }
                 let object_value = self.eval_expr(object)?;
@@ -2260,35 +4374,83 @@ impl<'a> Interp<'a> {
             }
             Expr::Call { callee, args } => self.eval_call(callee, args),
             Expr::Regex(pattern, flags) => Ok(regex_to_qml(pattern, flags)),
-            Expr::FunctionExpr { params, body, .. } => {
-                let id = self.make_closure(params.clone(), Rc::clone(body));
+            Expr::FunctionExpr {
+                params,
+                body,
+                arrow,
+                name,
+            } => {
+                let id = self.make_closure_full(
+                    params.clone(),
+                    Rc::clone(body),
+                    *arrow,
+                    name.clone(),
+                    None,
+                );
                 Ok(QmlValue::Function(FunctionRef::Local(id)))
+            }
+            Expr::ClassExpr {
+                name,
+                super_class,
+                members,
+            } => {
+                let super_value = match super_class {
+                    Some(expr) => Some(self.eval_expr(expr)?),
+                    None => None,
+                };
+                self.make_class(name.clone(), super_value, members)
             }
             Expr::OptionalChain { base, steps } => self.eval_optional_chain(base, steps),
             Expr::New { callee, args } => {
                 let values = self.eval_args(args)?;
-                let name = match callee.as_ref() {
-                    Expr::Ident(name) => name.as_str(),
-                    _ => "",
-                };
-                match name {
-                    "Date" => Ok(make_date(&values, self.host.now_ms())),
-                    "Array" => {
-                        if values.len() == 1 {
-                            if let Some(len) = values[0].as_f64() {
-                                let len = len.max(0.0) as usize;
-                                return Ok(QmlValue::Array(vec![QmlValue::Undefined; len.min(100_000)]));
+                if let Expr::Ident(name) = callee.as_ref() {
+                    if self.lookup_local(name).is_none() {
+                        match name.as_str() {
+                            "Date" => return Ok(make_date(&values, self.host.now_ms())),
+                            "Array" => {
+                                return Ok(construct_array(&values));
                             }
+                            "RegExp" => return Ok(regex_from_constructor_args(&values)),
+                            "Error" | "TypeError" | "RangeError" | "ReferenceError"
+                            | "SyntaxError" | "EvalError" | "URIError" => {
+                                let message = values
+                                    .first()
+                                    .map(QmlValue::to_js_string)
+                                    .unwrap_or_default();
+                                return Ok(make_error_value(name, &message));
+                            }
+                            "Set" => return Ok(construct_set(&values)),
+                            "Map" => return Ok(construct_map_collection(&values)),
+                            "String" => {
+                                return Ok(QmlValue::String(
+                                    values
+                                        .first()
+                                        .map(QmlValue::to_js_string)
+                                        .unwrap_or_default(),
+                                ))
+                            }
+                            "Number" => {
+                                return Ok(QmlValue::Number(
+                                    values.first().map(QmlValue::to_number_js).unwrap_or(0.0),
+                                ))
+                            }
+                            "Boolean" => {
+                                return Ok(QmlValue::Bool(
+                                    values.first().is_some_and(QmlValue::is_truthy),
+                                ))
+                            }
+                            "Object" => {
+                                return Ok(values
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| QmlValue::Map(BTreeMap::new())))
+                            }
+                            _ => {}
                         }
-                        Ok(QmlValue::Array(values))
                     }
-                    "RegExp" => {
-                        let pattern = values.first().map(QmlValue::to_js_string).unwrap_or_default();
-                        let flags = values.get(1).map(QmlValue::to_js_string).unwrap_or_default();
-                        Ok(regex_to_qml(&pattern, &flags))
-                    }
-                    _ => Ok(QmlValue::Undefined),
                 }
+                let callee_value = self.eval_expr(callee)?;
+                self.construct_value(callee_value, values)
             }
         }
     }
@@ -2305,6 +4467,11 @@ impl<'a> Interp<'a> {
                 }
                 if let Some(index) = parse_index(property) {
                     return Ok(values.get(index).cloned().unwrap_or(QmlValue::Undefined));
+                }
+                if is_array_method(property) {
+                    return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
+                        "Array.{property}"
+                    ))));
                 }
                 Ok(QmlValue::Undefined)
             }
@@ -2330,15 +4497,253 @@ impl<'a> Interp<'a> {
                         return Ok(QmlValue::Number(channel));
                     }
                 }
+                if is_string_method(property) {
+                    return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
+                        "String.{property}"
+                    ))));
+                }
                 Ok(QmlValue::Undefined)
             }
             QmlValue::Map(map) => {
+                if let Some(QmlValue::String(pattern)) = map.get("__regex") {
+                    let flags = map
+                        .get("__flags")
+                        .map(QmlValue::to_js_string)
+                        .unwrap_or_default();
+                    let value = match property {
+                        "source" => QmlValue::String(pattern.clone()),
+                        "flags" => QmlValue::String(flags.clone()),
+                        "global" => QmlValue::Bool(flags.contains('g')),
+                        "ignoreCase" => QmlValue::Bool(flags.contains('i')),
+                        "multiline" => QmlValue::Bool(flags.contains('m')),
+                        "dotAll" => QmlValue::Bool(flags.contains('s')),
+                        "sticky" => QmlValue::Bool(flags.contains('y')),
+                        "unicode" => QmlValue::Bool(flags.contains('u')),
+                        "lastIndex" => map
+                            .get("__last_index")
+                            .cloned()
+                            .unwrap_or(QmlValue::Number(0.0)),
+                        other if is_regex_method(other) => {
+                            QmlValue::Function(FunctionRef::Builtin(format!("RegExp.{other}")))
+                        }
+                        _ => QmlValue::Undefined,
+                    };
+                    return Ok(value);
+                }
+                if map.contains_key("__date_ms") {
+                    if let Some(value) = date_property_value(map, property) {
+                        return Ok(value);
+                    }
+                    if is_date_method(property) {
+                        return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
+                            "Date.{property}"
+                        ))));
+                    }
+                }
+                if map.contains_key("__set") {
+                    if property == "size" {
+                        let len = match map.get("__set") {
+                            Some(QmlValue::Array(values)) => values.len(),
+                            _ => 0,
+                        };
+                        return Ok(QmlValue::Number(len as f64));
+                    }
+                    if is_set_method(property) {
+                        return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
+                            "Set.{property}"
+                        ))));
+                    }
+                }
+                if map.contains_key("__map") {
+                    if property == "size" {
+                        let len = match map.get("__map") {
+                            Some(QmlValue::Array(values)) => values.len(),
+                            _ => 0,
+                        };
+                        return Ok(QmlValue::Number(len as f64));
+                    }
+                    if is_map_method(property) {
+                        return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
+                            "Map.{property}"
+                        ))));
+                    }
+                }
+                if map.contains_key("__error_name") {
+                    match property {
+                        "toString" => {
+                            return Ok(QmlValue::Function(FunctionRef::Builtin(
+                                "Error.toString".into(),
+                            )))
+                        }
+                        "stack" => return Ok(QmlValue::String(String::new())),
+                        _ => {}
+                    }
+                }
+                if let Some(getter) = map.get(&getter_key(property)).cloned() {
+                    if matches!(getter, QmlValue::Function(_)) {
+                        let (value, _) = self.invoke_callable_with_this(
+                            getter,
+                            Vec::new(),
+                            Some(object.clone()),
+                        )?;
+                        return Ok(value);
+                    }
+                }
+                if let Some(value) = map.get(property) {
+                    if !is_internal_key(property) {
+                        return Ok(value.clone());
+                    }
+                }
+                if let Some(QmlValue::Map(proto)) = map.get("__proto_obj") {
+                    let proto_value = QmlValue::Map(proto.clone());
+                    let value = self.read_member(&proto_value, property)?;
+                    if !matches!(value, QmlValue::Undefined) {
+                        return Ok(value);
+                    }
+                }
                 if let Some(QmlValue::String(proto)) = map.get("__proto") {
                     return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
                         "{proto}.{property}"
                     ))));
                 }
-                Ok(map.get(property).cloned().unwrap_or(QmlValue::Undefined))
+                if let Some(QmlValue::Function(FunctionRef::Local(class_id))) =
+                    map.get("__ctor")
+                {
+                    if property == "constructor" {
+                        return Ok(QmlValue::Function(FunctionRef::Local(*class_id)));
+                    }
+                    if let Some(getter_id) = self.class_getter_lookup(*class_id, property) {
+                        let (value, _) = self.call_closure_with_this(
+                            getter_id,
+                            Vec::new(),
+                            Some(object.clone()),
+                        )?;
+                        return Ok(value);
+                    }
+                    if let Some(closure) = self.closure_for(*class_id) {
+                        if let Some(info) = &closure.class_info {
+                            if let Some(value) = self.class_member_lookup(info, property) {
+                                return Ok(value);
+                            }
+                        }
+                        if let Some(value) = closure.prototype.borrow().get(property) {
+                            return Ok(value.clone());
+                        }
+                    }
+                }
+                let value = match property {
+                    "toString" => QmlValue::Function(FunctionRef::Builtin(
+                        "Object.toString".into(),
+                    )),
+                    "valueOf" => QmlValue::Function(FunctionRef::Builtin(
+                        "Object.valueOf".into(),
+                    )),
+                    "hasOwnProperty" => QmlValue::Function(FunctionRef::Builtin(
+                        "Object.hasOwnProperty".into(),
+                    )),
+                    "propertyIsEnumerable" => QmlValue::Function(FunctionRef::Builtin(
+                        "Object.propertyIsEnumerable".into(),
+                    )),
+                    _ => QmlValue::Undefined,
+                };
+                Ok(value)
+            }
+            QmlValue::Function(FunctionRef::Local(id)) => {
+                let Some(closure) = self.closure_for(*id) else {
+                    return Ok(QmlValue::Undefined);
+                };
+                match property {
+                    "prototype" => {
+                        let mut map = closure.prototype.borrow().clone();
+                        if let Some(info) = &closure.class_info {
+                            let info = info.borrow();
+                            for (key, method_id) in &info.methods {
+                                map.insert(
+                                    key.clone(),
+                                    QmlValue::Function(FunctionRef::Local(*method_id)),
+                                );
+                            }
+                            for (key, getter_id) in &info.getters {
+                                map.insert(
+                                    key.clone(),
+                                    QmlValue::Function(FunctionRef::Local(*getter_id)),
+                                );
+                            }
+                        }
+                        map.insert(
+                            "constructor".to_string(),
+                            QmlValue::Function(FunctionRef::Local(*id)),
+                        );
+                        return Ok(QmlValue::Map(map));
+                    }
+                    "name" => {
+                        return Ok(QmlValue::String(
+                            closure.name.clone().unwrap_or_default(),
+                        ))
+                    }
+                    "length" => return Ok(QmlValue::Number(closure.params.len() as f64)),
+                    "call" | "apply" | "bind" => {
+                        return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
+                            "Function.{property}"
+                        ))))
+                    }
+                    _ => {}
+                }
+                if let Some(info) = &closure.class_info {
+                    let getter_id = info.borrow().static_getters.get(property).copied();
+                    if let Some(getter_id) = getter_id {
+                        let (value, _) = self.call_closure_with_this(
+                            getter_id,
+                            Vec::new(),
+                            Some(QmlValue::Function(FunctionRef::Local(*id))),
+                        )?;
+                        return Ok(value);
+                    }
+                    let method_id = info.borrow().static_methods.get(property).copied();
+                    if let Some(method_id) = method_id {
+                        return Ok(QmlValue::Function(FunctionRef::Local(method_id)));
+                    }
+                }
+                if let Some(value) = closure.props.borrow().get(property) {
+                    return Ok(value.clone());
+                }
+                if let Some(value) = closure.prototype.borrow().get(property) {
+                    return Ok(value.clone());
+                }
+                Ok(QmlValue::Undefined)
+            }
+            QmlValue::Function(FunctionRef::Builtin(_)) => Ok(QmlValue::Undefined),
+            QmlValue::Function(FunctionRef::Qml { owner, name }) => Ok(self
+                .host
+                .read_property(*owner, property)
+                .filter(|_| name.is_empty())
+                .unwrap_or(QmlValue::Undefined)),
+            QmlValue::Function(FunctionRef::Signal { owner, signal }) => match property {
+                "connect" | "disconnect" | "call" | "apply" => Ok(QmlValue::Function(
+                    FunctionRef::Builtin(format!("Signal.{property}")),
+                )),
+                _ => {
+                    let _ = (owner, signal);
+                    Ok(QmlValue::Undefined)
+                }
+            },
+            QmlValue::Number(_) => {
+                if is_number_method(property) {
+                    Ok(QmlValue::Function(FunctionRef::Builtin(format!(
+                        "Number.{property}"
+                    ))))
+                } else {
+                    Ok(QmlValue::Undefined)
+                }
+            }
+            QmlValue::Bool(_) => {
+                if matches!(property, "toString" | "valueOf") {
+                    Ok(QmlValue::Function(FunctionRef::Builtin(format!(
+                        "Boolean.{property}"
+                    ))))
+                } else {
+                    Ok(QmlValue::Undefined)
+                }
             }
             QmlValue::Null => Err(JsError::new(format!(
                 "cannot read property '{property}' of null"
@@ -2346,7 +4751,6 @@ impl<'a> Interp<'a> {
             QmlValue::Undefined => Err(JsError::new(format!(
                 "cannot read property '{property}' of undefined"
             ))),
-            _ => Ok(QmlValue::Undefined),
         }
     }
 
@@ -2358,6 +4762,10 @@ impl<'a> Interp<'a> {
             }
             QmlValue::Array(values) => {
                 let Some(idx) = index_to_usize(index) else {
+                    let key = index.to_js_string();
+                    if key == "length" {
+                        return Ok(QmlValue::Number(values.len() as f64));
+                    }
                     return Ok(QmlValue::Undefined);
                 };
                 Ok(values.get(idx).cloned().unwrap_or(QmlValue::Undefined))
@@ -2376,9 +4784,9 @@ impl<'a> Interp<'a> {
                     .map(|ch| QmlValue::String(ch.to_string()))
                     .unwrap_or(QmlValue::Undefined))
             }
-            QmlValue::Map(map) => {
+            QmlValue::Map(_) => {
                 let key = index.to_js_string();
-                Ok(map.get(&key).cloned().unwrap_or(QmlValue::Undefined))
+                self.read_member(object, &key)
             }
             QmlValue::Null => Err(JsError::new("cannot index null")),
             QmlValue::Undefined => Err(JsError::new("cannot index undefined")),
@@ -2406,7 +4814,57 @@ impl<'a> Interp<'a> {
                 let index_value = self.eval_expr(index)?;
                 self.read_index(&object_value, &index_value)
             }
+            AssignTarget::Pattern(_) => Err(JsError::new("cannot read destructuring target")),
         }
+    }
+
+    fn set_map_property(
+        &mut self,
+        mut map: BTreeMap<String, QmlValue>,
+        property: &str,
+        value: QmlValue,
+    ) -> Result<BTreeMap<String, QmlValue>, JsError> {
+        if map
+            .get("__frozen")
+            .is_some_and(QmlValue::is_truthy)
+        {
+            return Ok(map);
+        }
+        if map.contains_key("__regex") && property == "lastIndex" {
+            let index = value.to_number_js().max(0.0).trunc();
+            map.insert("__last_index".to_string(), QmlValue::Number(index));
+            return Ok(map);
+        }
+        if let Some(setter) = map.get(&setter_key(property)).cloned() {
+            if matches!(setter, QmlValue::Function(_)) {
+                let (_, updated) = self.invoke_callable_with_this(
+                    setter,
+                    vec![value],
+                    Some(QmlValue::Map(map.clone())),
+                )?;
+                if let Some(QmlValue::Map(updated_map)) = updated {
+                    return Ok(updated_map);
+                }
+                return Ok(map);
+            }
+        }
+        if let Some(QmlValue::Function(FunctionRef::Local(class_id))) =
+            map.get("__ctor").cloned()
+        {
+            if let Some(setter_id) = self.class_setter_lookup(class_id, property) {
+                let (_, updated) = self.call_closure_with_this(
+                    setter_id,
+                    vec![value],
+                    Some(QmlValue::Map(map.clone())),
+                )?;
+                if let Some(QmlValue::Map(updated_map)) = updated {
+                    return Ok(updated_map);
+                }
+                return Ok(map);
+            }
+        }
+        map.insert(property.to_string(), value);
+        Ok(map)
     }
 
     fn write_target(&mut self, target: &AssignTarget, value: QmlValue) -> Result<(), JsError> {
@@ -2417,32 +4875,83 @@ impl<'a> Interp<'a> {
                 }
                 self.host.write_identifier(name, value)
             }
+            AssignTarget::Pattern(pattern) => self.assign_pattern(pattern, value),
             AssignTarget::Member { object, property } => {
-                if let Expr::Ident(name) = object.as_ref() {
-                    if let Some(scope) = self.local_scope(name) {
-                        let mut borrowed = scope.borrow_mut();
-                        if let Some(slot) = borrowed.get_mut(name) {
-                            match slot {
-                                QmlValue::Map(map) => {
-                                    map.insert(property.clone(), value);
+                // `Ctor.prototype.name = value` and `fn.name = value`.
+                if let Expr::Member {
+                    object: base_object,
+                    property: prototype_property,
+                } = object.as_ref()
+                {
+                    if prototype_property == "prototype" {
+                        if let Expr::Ident(base_name) = base_object.as_ref() {
+                            if let Some(QmlValue::Function(FunctionRef::Local(id))) =
+                                self.lookup_local(base_name)
+                            {
+                                if let Some(closure) = self.closure_for(id) {
+                                    closure
+                                        .prototype
+                                        .borrow_mut()
+                                        .insert(property.clone(), value);
                                     return Ok(());
                                 }
-                                QmlValue::Array(values) => {
-                                    if property == "length" {
-                                        let len = value.to_number_js().max(0.0) as usize;
-                                        values.resize(len, QmlValue::Undefined);
-                                        return Ok(());
-                                    }
-                                    if let Some(index) = parse_index(property) {
-                                        if values.len() <= index {
-                                            values.resize(index + 1, QmlValue::Undefined);
-                                        }
-                                        values[index] = value;
-                                        return Ok(());
-                                    }
-                                }
-                                _ => {}
                             }
+                        }
+                    }
+                }
+                if let Expr::Ident(name) = object.as_ref() {
+                    if let Some(current) = self.lookup_local(name) {
+                        match current {
+                            QmlValue::Map(map) => {
+                                let updated = self.set_map_property(map, property, value)?;
+                                if let Some(scope) = self.local_scope(name) {
+                                    scope
+                                        .borrow_mut()
+                                        .insert(name.clone(), QmlValue::Map(updated));
+                                }
+                                return Ok(());
+                            }
+                            QmlValue::Array(mut values) => {
+                                if property == "length" {
+                                    let len = value.to_number_js().max(0.0) as usize;
+                                    values.resize(len, QmlValue::Undefined);
+                                } else if let Some(index) = parse_index(property) {
+                                    if values.len() <= index {
+                                        values.resize(index + 1, QmlValue::Undefined);
+                                    }
+                                    values[index] = value;
+                                } else {
+                                    return Ok(());
+                                }
+                                if let Some(scope) = self.local_scope(name) {
+                                    scope.borrow_mut().insert(
+                                        name.clone(),
+                                        QmlValue::Array(values),
+                                    );
+                                }
+                                return Ok(());
+                            }
+                            QmlValue::Function(FunctionRef::Local(id)) => {
+                                if let Some(closure) = self.closure_for(id) {
+                                    let static_setter = closure
+                                        .class_info
+                                        .as_ref()
+                                        .and_then(|info| {
+                                            info.borrow().static_setters.get(property).copied()
+                                        });
+                                    if let Some(setter_id) = static_setter {
+                                        let _ = self.call_closure_with_this(
+                                            setter_id,
+                                            vec![value],
+                                            Some(QmlValue::Function(FunctionRef::Local(id))),
+                                        )?;
+                                        return Ok(());
+                                    }
+                                    closure.props.borrow_mut().insert(property.clone(), value);
+                                }
+                                return Ok(());
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2452,23 +4961,36 @@ impl<'a> Interp<'a> {
                         .host
                         .write_property(id, property, value)
                         .map_err(|err| err),
-                    QmlValue::Map(_) => {
-                        if let Expr::Ident(identifier) = object.as_ref() {
-                            if self
-                                .host
-                                .update_map_property(identifier, property, value.clone())?
-                            {
-                                return Ok(());
-                            }
+                    QmlValue::Map(map) => {
+                        let updated = self.set_map_property(map, property, value.clone())?;
+                        if let Ok(target) = expr_to_target(*object.clone()) {
+                            self.write_target(&target, QmlValue::Map(updated))?;
+                            return Ok(());
                         }
-                        // Map values are copied across the QML boundary; keep
-                        // going without failing the whole expression when a
-                        // temporary object is mutated.
+                        if let Expr::Ident(identifier) = object.as_ref() {
+                            let _ = self
+                                .host
+                                .update_map_property(identifier, property, value)?;
+                        }
                         Ok(())
                     }
-                    QmlValue::Array(_) => Err(JsError::new(format!(
-                        "cannot assign property '{property}' on a temporary array"
-                    ))),
+                    QmlValue::Array(mut values) => {
+                        if property == "length" {
+                            let len = value.to_number_js().max(0.0) as usize;
+                            values.resize(len, QmlValue::Undefined);
+                        } else if let Some(index) = parse_index(property) {
+                            if values.len() <= index {
+                                values.resize(index + 1, QmlValue::Undefined);
+                            }
+                            values[index] = value;
+                        } else {
+                            return Ok(());
+                        }
+                        if let Ok(target) = expr_to_target(*object.clone()) {
+                            self.write_target(&target, QmlValue::Array(values))?;
+                        }
+                        Ok(())
+                    }
                     QmlValue::Null => Err(JsError::new("cannot set property of null")),
                     QmlValue::Undefined => Err(JsError::new("cannot set property of undefined")),
                     other => Err(JsError::new(format!(
@@ -2479,30 +5001,38 @@ impl<'a> Interp<'a> {
             }
             AssignTarget::Index { object, index } => {
                 let index_value = self.eval_expr(index)?;
+                let key = index_value.to_js_string();
                 if let Expr::Ident(name) = object.as_ref() {
-                    if let Some(scope) = self.local_scope(name) {
-                        let mut borrowed = scope.borrow_mut();
-                        if let Some(slot) = borrowed.get_mut(name) {
-                            match slot {
-                                QmlValue::Array(values) => {
-                                    if let Some(i) = index_to_usize(&index_value) {
-                                        if values.len() <= i {
-                                            values.resize(i + 1, QmlValue::Undefined);
-                                        }
-                                        values[i] = value;
-                                        return Ok(());
+                    if let Some(current) = self.lookup_local(name) {
+                        match current {
+                            QmlValue::Array(mut values) => {
+                                if let Some(i) = index_to_usize(&index_value) {
+                                    if values.len() <= i {
+                                        values.resize(i + 1, QmlValue::Undefined);
                                     }
-                                }
-                                QmlValue::Map(map) => {
-                                    map.insert(index_value.to_js_string(), value);
+                                    values[i] = value;
+                                    if let Some(scope) = self.local_scope(name) {
+                                        scope.borrow_mut().insert(
+                                            name.clone(),
+                                            QmlValue::Array(values),
+                                        );
+                                    }
                                     return Ok(());
                                 }
-                                _ => {}
                             }
+                            QmlValue::Map(map) => {
+                                let updated = self.set_map_property(map, &key, value)?;
+                                if let Some(scope) = self.local_scope(name) {
+                                    scope
+                                        .borrow_mut()
+                                        .insert(name.clone(), QmlValue::Map(updated));
+                                }
+                                return Ok(());
+                            }
+                            _ => {}
                         }
                     }
                 }
-                let key = index_value.to_js_string();
                 if let Expr::Ident(identifier) = object.as_ref() {
                     if self
                         .host
@@ -2514,7 +5044,27 @@ impl<'a> Interp<'a> {
                 let object_value = self.eval_expr(object)?;
                 match object_value {
                     QmlValue::Object(id) => self.host.write_property(id, &key, value),
-                    QmlValue::Map(_) | QmlValue::Array(_) => Ok(()),
+                    QmlValue::Map(map) => {
+                        let updated = self.set_map_property(map, &key, value)?;
+                        if let Ok(target) = expr_to_target(*object.clone()) {
+                            self.write_target(&target, QmlValue::Map(updated))?;
+                        }
+                        Ok(())
+                    }
+                    QmlValue::Array(mut values) => {
+                        if let Some(i) = index_to_usize(&index_value) {
+                            if values.len() <= i {
+                                values.resize(i + 1, QmlValue::Undefined);
+                            }
+                            values[i] = value;
+                        }
+                        if let Ok(target) = expr_to_target(*object.clone()) {
+                            self.write_target(&target, QmlValue::Array(values))?;
+                        }
+                        Ok(())
+                    }
+                    QmlValue::Null => Err(JsError::new("cannot set property of null")),
+                    QmlValue::Undefined => Err(JsError::new("cannot set property of undefined")),
                     _ => Err(JsError::new("invalid indexed assignment target")),
                 }
             }
@@ -2568,14 +5118,29 @@ impl<'a> Interp<'a> {
             AssignOp::Mul => QmlValue::Number(current.to_number_js() * right.to_number_js()),
             AssignOp::Div => QmlValue::Number(current.to_number_js() / right.to_number_js()),
             AssignOp::Mod => QmlValue::Number(current.to_number_js() % right.to_number_js()),
+            AssignOp::Pow => QmlValue::Number(
+                current.to_number_js().powf(right.to_number_js()),
+            ),
             AssignOp::BitXor => QmlValue::Number(
-                ((current.to_number_js() as i64) ^ (right.to_number_js() as i64)) as f64,
+                (js_to_int32(current.to_number_js()) ^ js_to_int32(right.to_number_js())) as f64,
             ),
             AssignOp::BitAnd => QmlValue::Number(
-                ((current.to_number_js() as i64) & (right.to_number_js() as i64)) as f64,
+                (js_to_int32(current.to_number_js()) & js_to_int32(right.to_number_js())) as f64,
             ),
             AssignOp::BitOr => QmlValue::Number(
-                ((current.to_number_js() as i64) | (right.to_number_js() as i64)) as f64,
+                (js_to_int32(current.to_number_js()) | js_to_int32(right.to_number_js())) as f64,
+            ),
+            AssignOp::Shl => QmlValue::Number(
+                (js_to_int32(current.to_number_js())
+                    << (right.to_number_js() as u32 & 31)) as f64,
+            ),
+            AssignOp::Shr => QmlValue::Number(
+                (js_to_int32(current.to_number_js())
+                    >> (right.to_number_js() as u32 & 31)) as f64,
+            ),
+            AssignOp::UShr => QmlValue::Number(
+                ((js_to_int32(current.to_number_js()) as u32)
+                    >> (right.to_number_js() as u32 & 31)) as f64,
             ),
             _ => unreachable!(),
         };
@@ -2587,168 +5152,374 @@ impl<'a> Interp<'a> {
         // Special-cased global namespaces and constructors.
         if let Expr::Member { object, property } = callee {
             if let Expr::Ident(namespace) = object.as_ref() {
-                match namespace.as_str() {
-                    "Math" => {
-                        let args = self.eval_args(args_expr)?;
-                        return eval_math(property, &args);
-                    }
-                    "console" => {
-                        let args = self.eval_args(args_expr)?;
-                        let message = args
-                            .iter()
-                            .map(QmlValue::to_js_string)
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        self.host.log(&message);
-                        return Ok(QmlValue::Undefined);
-                    }
-                    "Date" if property == "now" => {
-                        return Ok(QmlValue::Number(self.host.now_ms()));
-                    }
-                    "Date" if property == "UTC" => {
-                        let args = self.eval_args(args_expr)?;
-                        return Ok(QmlValue::Number(date_utc_from_args(&args)));
-                    }
-                    "Date" if property == "parse" => {
-                        let args = self.eval_args(args_expr)?;
-                        let text = args.first().map(QmlValue::to_js_string).unwrap_or_default();
-                        return Ok(QmlValue::Number(parse_iso_date_ms(&text).unwrap_or(f64::NAN)));
-                    }
-                    "Qt" if property == "callLater" && self.lookup_local("Qt").is_none() => {
-                        let args = self.eval_args(args_expr)?;
-                        if let Some(callback) = args.first().cloned() {
-                            let scope = self.host.current_scope_object();
-                            self.deferred.borrow_mut().push_back(DeferredCall {
-                                callback,
-                                args: args[1..].to_vec(),
-                                scope,
-                            });
+                if self.lookup_local(namespace).is_none() {
+                    match namespace.as_str() {
+                        "Math" => {
+                            let args = self.eval_args(args_expr)?;
+                            return eval_math(property, &args);
                         }
-                        return Ok(QmlValue::Undefined);
-                    }
-                    "Array" if property == "isArray" => {
-                        let args = self.eval_args(args_expr)?;
-                        return Ok(QmlValue::Bool(matches!(
-                            args.first(),
-                            Some(QmlValue::Array(_))
-                        )));
-                    }
-                    "Number" if property == "isFinite" => {
-                        let args = self.eval_args(args_expr)?;
-                        return Ok(QmlValue::Bool(
-                            args.first()
-                                .and_then(QmlValue::as_f64)
-                                .is_some_and(f64::is_finite),
-                        ));
-                    }
-                    "Number" if property == "isInteger" => {
-                        let args = self.eval_args(args_expr)?;
-                        return Ok(QmlValue::Bool(
-                            args.first()
-                                .and_then(QmlValue::as_f64)
-                                .is_some_and(f64::is_finite),
-                        ));
-                    }
-                    "Object" => {
-                        let args = self.eval_args(args_expr)?;
-                        return call_object_static(property, &args);
-                    }
-                    "Array" => {
-                        let args = self.eval_args(args_expr)?;
-                        if let Some(result) = call_array_static(property, &args) {
-                            return Ok(result);
+                        "console" => {
+                            let args = self.eval_args(args_expr)?;
+                            let message = args
+                                .iter()
+                                .map(QmlValue::to_js_string)
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            self.host.log(&message);
+                            return Ok(QmlValue::Undefined);
                         }
-                    }
-                    "String" => {
-                        let args = self.eval_args(args_expr)?;
-                        match property.as_str() {
-                            "fromCharCode" => {
-                                let text: String = args
-                                    .iter()
-                                    .filter_map(|arg| arg.as_f64())
-                                    .filter_map(|code| char::from_u32(code as u32))
-                                    .collect();
-                                return Ok(QmlValue::String(text));
-                            }
-                            "fromCodePoint" => {
-                                let text: String = args
-                                    .iter()
-                                    .filter_map(|arg| arg.as_f64())
-                                    .filter_map(|code| char::from_u32(code as u32))
-                                    .collect();
-                                return Ok(QmlValue::String(text));
-                            }
-                            _ => {}
+                        "Date" if property == "now" => {
+                            return Ok(QmlValue::Number(self.host.now_ms()));
                         }
-                    }
-                    "JSON" => {
-                        let args = self.eval_args(args_expr)?;
-                        return match property.as_str() {
-                            "stringify" => Ok(QmlValue::String(
-                                args.first()
-                                    .map(json_stringify)
-                                    .unwrap_or_else(|| "undefined".to_string()),
-                            )),
-                            "parse" => {
-                                let text = args
-                                    .first()
-                                    .map(QmlValue::to_js_string)
-                                    .unwrap_or_default();
-                                Ok(json_parse(&text)?)
+                        "Date" if property == "UTC" => {
+                            let args = self.eval_args(args_expr)?;
+                            return Ok(QmlValue::Number(date_utc_from_args(&args)));
+                        }
+                        "Date" if property == "parse" => {
+                            let args = self.eval_args(args_expr)?;
+                            let text = args
+                                .first()
+                                .map(QmlValue::to_js_string)
+                                .unwrap_or_default();
+                            return Ok(QmlValue::Number(
+                                parse_iso_date_ms(&text).unwrap_or(f64::NAN),
+                            ));
+                        }
+                        "Qt" if property == "callLater" => {
+                            let args = self.eval_args(args_expr)?;
+                            if let Some(callback) = args.first().cloned() {
+                                let scope = self.host.current_scope_object();
+                                self.deferred.borrow_mut().push_back(DeferredCall {
+                                    callback,
+                                    args: args[1..].to_vec(),
+                                    scope,
+                                });
                             }
-                            _ => Err(JsError::new(format!(
-                                "JSON.{property} is not supported by MiniJs"
-                            ))),
-                        };
+                            return Ok(QmlValue::Undefined);
+                        }
+                        "Array" => {
+                            let args = self.eval_args(args_expr)?;
+                            match property.as_str() {
+                                "isArray" => {
+                                    return Ok(QmlValue::Bool(matches!(
+                                        args.first(),
+                                        Some(QmlValue::Array(_))
+                                    )))
+                                }
+                                "of" => return Ok(QmlValue::Array(args)),
+                                "from" => return self.array_from_call(&args),
+                                _ => {}
+                            }
+                        }
+                        "Number" => {
+                            let args = self.eval_args(args_expr)?;
+                            match property.as_str() {
+                                "isFinite" => {
+                                    return Ok(QmlValue::Bool(
+                                        args.first()
+                                            .and_then(QmlValue::as_f64)
+                                            .is_some_and(f64::is_finite),
+                                    ))
+                                }
+                                "isInteger" | "isSafeInteger" => {
+                                    let safe = property == "isSafeInteger";
+                                    return Ok(QmlValue::Bool(args
+                                        .first()
+                                        .and_then(QmlValue::as_f64)
+                                        .is_some_and(|value| {
+                                            value.is_finite()
+                                                && value.fract() == 0.0
+                                                && (!safe || value.abs() <= 9_007_199_254_740_991.0)
+                                        })));
+                                }
+                                "isNaN" => {
+                                    return Ok(QmlValue::Bool(matches!(
+                                        args.first(),
+                                        Some(QmlValue::Number(value)) if value.is_nan()
+                                    )))
+                                }
+                                "parseInt" => {
+                                    return Ok(QmlValue::Number(js_parse_int(&args)))
+                                }
+                                "parseFloat" => {
+                                    return Ok(QmlValue::Number(js_parse_float(&args)))
+                                }
+                                _ => {}
+                            }
+                        }
+                        "Object" => {
+                            let args = self.eval_args(args_expr)?;
+                            if matches!(property.as_str(), "keys" | "values" | "entries") {
+                                return self.object_static_entries(property, &args);
+                            }
+                            if property == "assign" {
+                                let mut result = match args.first() {
+                                    Some(QmlValue::Map(map)) => map.clone(),
+                                    Some(QmlValue::Array(values)) => {
+                                        let mut map = BTreeMap::new();
+                                        for (index, value) in values.iter().enumerate() {
+                                            map.insert(index.to_string(), value.clone());
+                                        }
+                                        map
+                                    }
+                                    _ => BTreeMap::new(),
+                                };
+                                for source in args.iter().skip(1).cloned().collect::<Vec<_>>() {
+                                    if let QmlValue::Map(_) = &source {
+                                        for key in object_own_keys(&source) {
+                                            let value = self.object_property_value(&source, &key)?;
+                                            result.insert(key, value);
+                                        }
+                                    } else {
+                                        merge_spread_into_map(&mut result, &source);
+                                    }
+                                }
+                                if matches!(
+                                    args_expr.first(),
+                                    Some(Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. })
+                                ) {
+                                    if let Ok(target) = expr_to_target(args_expr[0].clone()) {
+                                        let _ = self.write_target(
+                                            &target,
+                                            QmlValue::Map(result.clone()),
+                                        );
+                                    }
+                                }
+                                return Ok(QmlValue::Map(result));
+                            }
+                            if matches!(property.as_str(), "freeze" | "seal" | "preventExtensions") {
+                                let result = call_object_static(property, &args)?;
+                                if matches!(
+                                    args_expr.first(),
+                                    Some(Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. })
+                                ) {
+                                    if let Ok(target) = expr_to_target(args_expr[0].clone()) {
+                                        let _ = self.write_target(&target, result.clone());
+                                    }
+                                }
+                                return Ok(result);
+                            }
+                            if property == "defineProperty" {
+                                let result = self.object_define_property(&args)?;
+                                if matches!(
+                                    args_expr.first(),
+                                    Some(Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. })
+                                ) {
+                                    if let Ok(target) = expr_to_target(args_expr[0].clone()) {
+                                        let _ = self.write_target(
+                                            &target,
+                                            QmlValue::Map(result.clone()),
+                                        );
+                                    }
+                                }
+                                return Ok(QmlValue::Map(result));
+                            }
+                            return call_object_static(property, &args);
+                        }
+                        "String" => {
+                            let args = self.eval_args(args_expr)?;
+                            match property.as_str() {
+                                "fromCharCode" => {
+                                    let text: String = args
+                                        .iter()
+                                        .map(QmlValue::to_number_js)
+                                        .map(|code| {
+                                            char::from_u32((code as i64 & 0xffff) as u32)
+                                                .unwrap_or('\u{fffd}')
+                                        })
+                                        .collect();
+                                    return Ok(QmlValue::String(text));
+                                }
+                                "fromCodePoint" => {
+                                    let text: String = args
+                                        .iter()
+                                        .filter_map(|arg| arg.as_f64())
+                                        .filter_map(|code| char::from_u32(code as u32))
+                                        .collect();
+                                    return Ok(QmlValue::String(text));
+                                }
+                                "raw" => {
+                                    if let Some(QmlValue::Array(parts)) = args.first() {
+                                        let mut out = String::new();
+                                        if let Some(QmlValue::String(first)) = parts.first() {
+                                            out.push_str(first);
+                                        }
+                                        for (index, part) in parts.iter().skip(1).enumerate() {
+                                            if let Some(arg) = args.get(index + 1) {
+                                                out.push_str(&arg.to_js_string());
+                                            }
+                                            out.push_str(&part.to_js_string());
+                                        }
+                                        return Ok(QmlValue::String(out));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        "JSON" => {
+                            let args = self.eval_args(args_expr)?;
+                            return match property.as_str() {
+                                "stringify" => self.json_stringify_call(&args),
+                                "parse" => {
+                                    let text = args
+                                        .first()
+                                        .map(QmlValue::to_js_string)
+                                        .unwrap_or_default();
+                                    let parsed = json_parse(&text)?;
+                                    if let Some(reviver @ QmlValue::Function(_)) = args.get(1) {
+                                        self.json_revive(parsed, reviver, "")
+                                    } else {
+                                        Ok(parsed)
+                                    }
+                                }
+                                _ => Err(JsError::new(format!(
+                                    "JSON.{property} is not supported by MiniJs"
+                                ))),
+                            };
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
 
-        if let Expr::FunctionExpr { params, body, .. } = callee {
+        if let Expr::FunctionExpr {
+            params,
+            body,
+            arrow,
+            name,
+        } = callee
+        {
             let args = self.eval_args(args_expr)?;
-            let id = self.make_closure(params.clone(), Rc::clone(body));
+            let id = self.make_closure_full(
+                params.clone(),
+                Rc::clone(body),
+                *arrow,
+                name.clone(),
+                None,
+            );
             return self.call_closure(id, args);
         }
 
         if let Expr::Ident(name) = callee {
+            if name == "Function" && self.lookup_local(name).is_none() {
+                let args = self.eval_args(args_expr)?;
+                let (body_source, param_args) = match args.split_last() {
+                    Some((last, rest)) => (last.to_js_string(), rest),
+                    None => (String::new(), &[][..]),
+                };
+                let mut params = Vec::new();
+                for arg in param_args {
+                    for piece in arg.to_js_string().split(',') {
+                        let piece = piece.trim();
+                        if !piece.is_empty() {
+                            params.push(Param {
+                                pattern: Pattern::Ident(piece.to_string()),
+                                rest: false,
+                            });
+                        }
+                    }
+                }
+                let program = cached_program(&self.cache, &self.pointer_cache, &body_source)?;
+                let id = self.make_closure_full(
+                    params,
+                    Rc::new((*program).clone()),
+                    false,
+                    Some("anonymous".to_string()),
+                    None,
+                );
+                return Ok(QmlValue::Function(FunctionRef::Local(id)));
+            }
+            if name == "super" {
+                if let Some(QmlValue::Function(FunctionRef::Local(super_id))) =
+                    self.lookup_local("super")
+                {
+                    let args = self.eval_args(args_expr)?;
+                    let this_value = self
+                        .lookup_local("this")
+                        .unwrap_or(QmlValue::Undefined);
+                    let (result, updated) = self.call_closure_with_this(
+                        super_id,
+                        args,
+                        Some(this_value),
+                    )?;
+                    if let Some(updated_this) = updated {
+                        if let Some(scope) = self.local_scope("this") {
+                            scope.borrow_mut().insert("this".to_string(), updated_this);
+                        }
+                    }
+                    return Ok(result);
+                }
+            }
             if let Some(value) = self.lookup_local(name) {
                 let args = self.eval_args(args_expr)?;
+                if matches!(value, QmlValue::Function(FunctionRef::Local(id)) if {
+                    self.closure_for(id).and_then(|c| c.class_info.clone()).is_some_and(|ci| ci.borrow().is_class)
+                }) {
+                    return Err(self.throw_value(make_error_value(
+                        "TypeError",
+                        &format!("Class constructor {name} cannot be invoked without 'new'"),
+                    )));
+                }
                 return self.invoke_value(value, args);
             }
-            if let Some(result) = builtin_function(name, self, args_expr)? {
+            let args_for_builtin = self.eval_args(args_expr)?;
+            if let Some(result) = builtin_call(name, &args_for_builtin, self.host.now_ms()) {
                 return Ok(result);
             }
-            let args = self.eval_args(args_expr)?;
-            if let Some(result) = self.host.call_global_function(name, &args) {
+            if let Some(result) = self.host.call_global_function(name, &args_for_builtin) {
                 return result;
             }
-            if self.host.call_signal(name, &args) {
+            if self.host.call_signal(name, &args_for_builtin) {
                 return Ok(QmlValue::Undefined);
             }
-            if let Some(result) = self.host.call_scope_method(name, &args) {
+            if let Some(result) = self.host.call_scope_method(name, &args_for_builtin) {
                 return result;
             }
             if let Some(info) = self.host.lookup_function(name) {
-                return self.call_qml_function(&info, args);
+                return self.call_qml_function(&info, args_for_builtin);
             }
             if let Some(value) = self.lookup_host_identifier(name) {
                 if matches!(value, QmlValue::Function(_)) {
-                    return self.invoke_value(value, args);
+                    return self.invoke_value(value, args_for_builtin);
                 }
             }
             return Err(JsError::new(format!("unknown function '{name}'")));
         }
 
         if let Expr::Member { object, property } = callee {
-            // Don't read the member as a property: it is a method invocation.
-            if let Expr::Ident(name) = object.as_ref() {
-                if matches!(name.as_str(), "Math" | "console" | "Date" | "JSON" | "Array" | "Number")
-                    && self.lookup_local(name).is_none()
-                {
-                    // Already handled above for known namespaces; fall through
-                    // for unknown namespace methods.
+            if let Expr::Ident(base_name) = object.as_ref() {
+                if base_name == "super" {
+                    if let Some(QmlValue::Function(FunctionRef::Local(super_id))) =
+                        self.lookup_local("super")
+                    {
+                        let member = self.closure_for(super_id).and_then(|closure| {
+                            if let Some(info) = &closure.class_info {
+                                self.class_member_lookup(info, property)
+                            } else {
+                                closure.prototype.borrow().get(property).cloned()
+                            }
+                        });
+                        if let Some(func) = member {
+                            let args = self.eval_args(args_expr)?;
+                            let this_value = self
+                                .lookup_local("this")
+                                .unwrap_or(QmlValue::Undefined);
+                            let (result, updated) = self.invoke_callable_with_this(
+                                func,
+                                args,
+                                Some(this_value),
+                            )?;
+                            if let Some(updated_this) = updated {
+                                if let Some(scope) = self.local_scope("this") {
+                                    scope
+                                        .borrow_mut()
+                                        .insert("this".to_string(), updated_this);
+                                }
+                            }
+                            return Ok(result);
+                        }
+                    }
                 }
             }
             if property == "call" {
@@ -2763,30 +5534,21 @@ impl<'a> Interp<'a> {
             }
             if matches!(
                 property.as_str(),
-                "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "sort"
+                "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "sort" | "fill" | "copyWithin"
             ) {
                 if let Some(result) = self.try_mutate_array_method(object, property, args_expr)? {
                     return Ok(result);
                 }
             }
-            let receiver = self.eval_expr(object)?;
+            let mut receiver = self.eval_expr(object)?;
             let args = self.eval_args(args_expr)?;
-            if let QmlValue::Map(map) = &receiver {
-                if map.contains_key("__date_ms") {
-                    if let Some(new_ms) = date_set_ms(map, property, &args)? {
-                        if let Expr::Ident(name) = object.as_ref() {
-                            if let Some(scope) = self.local_scope(name) {
-                                let mut borrowed = scope.borrow_mut();
-                                if let Some(QmlValue::Map(slot)) = borrowed.get_mut(name) {
-                                    slot.insert("__date_ms".into(), QmlValue::Number(new_ms));
-                                }
-                            }
-                        }
-                        return Ok(QmlValue::Number(new_ms));
-                    }
+            let result = self.call_method_on_value_mut(&mut receiver, property, args)?;
+            if matches!(receiver, QmlValue::Map(_) | QmlValue::Array(_)) {
+                if let Ok(target) = expr_to_target((**object).clone()) {
+                    let _ = self.write_target(&target, receiver);
                 }
             }
-            self.call_method_on_value(&receiver, property, args)
+            Ok(result)
         } else {
             let callee_value = self.eval_expr(callee)?;
             let args = self.eval_args(args_expr)?;
@@ -2794,30 +5556,99 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn invoke_value(&mut self, value: QmlValue, args: Vec<QmlValue>) -> Result<QmlValue, JsError> {
-        match value {
-            QmlValue::Function(FunctionRef::Qml { owner, name }) => {
-                if let Some(info) = self.host.function_info(owner, &name) {
-                    self.call_qml_function(&info, args)
+    fn array_from_call(&mut self, args: &[QmlValue]) -> Result<QmlValue, JsError> {
+        let source = args.first().cloned().unwrap_or(QmlValue::Undefined);
+        let mut items = if let QmlValue::Map(map) = &source {
+            if !map.contains_key("__set") && !map.contains_key("__map") {
+                if let Some(QmlValue::Number(length)) = map.get("length") {
+                    let mut out = Vec::new();
+                    for index in 0..(length.max(0.0) as usize).min(100_000) {
+                        out.push(
+                            map.get(&index.to_string())
+                                .cloned()
+                                .unwrap_or(QmlValue::Undefined),
+                        );
+                    }
+                    out
                 } else {
-                    Err(JsError::new(format!("unknown function '{name}'")))
+                    self.iterable_items(&source).unwrap_or_default()
                 }
+            } else {
+                self.iterable_items(&source).unwrap_or_default()
             }
-            QmlValue::Function(FunctionRef::Local(id)) => self.call_closure(id, args),
-            QmlValue::Function(FunctionRef::Signal { owner, signal }) => {
-                self.host.emit_object_signal(owner, &signal, &args)?;
-                Ok(QmlValue::Undefined)
+        } else {
+            self.iterable_items(&source).unwrap_or_default()
+        };
+        if let Some(callback) = args.get(1).cloned() {
+            if matches!(callback, QmlValue::Function(_)) {
+                let this_arg = args.get(2).cloned();
+                let mut mapped = Vec::with_capacity(items.len());
+                for (index, item) in items.into_iter().enumerate() {
+                    let (value, _) = self.invoke_callable_with_this(
+                        callback.clone(),
+                        vec![item, QmlValue::Number(index as f64)],
+                        this_arg.clone(),
+                    )?;
+                    mapped.push(value);
+                }
+                items = mapped;
             }
-            QmlValue::Function(FunctionRef::Builtin(kind)) => {
-                call_builtin_value(&kind, &args)
-            }
-            _ => Err(JsError::new("value is not callable")),
         }
+        Ok(QmlValue::Array(items))
     }
 
-    fn call_method_on_value(
+    fn object_define_property(
         &mut self,
-        receiver: &QmlValue,
+        args: &[QmlValue],
+    ) -> Result<BTreeMap<String, QmlValue>, JsError> {
+        let mut target = match args.first() {
+            Some(QmlValue::Map(map)) => map.clone(),
+            _ => BTreeMap::new(),
+        };
+        let key = args.get(1).map(QmlValue::to_js_string).unwrap_or_default();
+        let descriptor = args.get(2).cloned().unwrap_or(QmlValue::Undefined);
+        if let QmlValue::Map(descriptor) = descriptor {
+            let enumerable = descriptor
+                .get("enumerable")
+                .is_some_and(QmlValue::is_truthy);
+            if enumerable {
+                target.remove(&non_enumerable_key(&key));
+            } else {
+                target.insert(non_enumerable_key(&key), QmlValue::Bool(true));
+            }
+            if let Some(getter) = descriptor.get("get").cloned() {
+                target.insert(getter_key(&key), getter);
+            }
+            if let Some(setter) = descriptor.get("set").cloned() {
+                target.insert(setter_key(&key), setter);
+            }
+            if let Some(value) = descriptor.get("value").cloned() {
+                target.remove(&getter_key(&key));
+                target.remove(&setter_key(&key));
+                target.insert(key, value);
+            }
+        } else {
+            target.insert(key, descriptor);
+        }
+        Ok(target)
+    }
+
+    fn invoke_value(&mut self, value: QmlValue, args: Vec<QmlValue>) -> Result<QmlValue, JsError> {
+        if let QmlValue::Map(map) = &value {
+            if let Some(QmlValue::Function(func)) = map.get("__callable") {
+                let func = QmlValue::Function(func.clone());
+                return self
+                    .invoke_callable_with_this(func, args, None)
+                    .map(|(value, _)| value);
+            }
+        }
+        self.invoke_callable_with_this(value, args, None)
+            .map(|(value, _)| value)
+    }
+
+    fn call_method_on_value_mut(
+        &mut self,
+        receiver: &mut QmlValue,
         property: &str,
         args: Vec<QmlValue>,
     ) -> Result<QmlValue, JsError> {
@@ -2859,66 +5690,192 @@ impl<'a> Interp<'a> {
                     Ok(QmlValue::Undefined)
                 }
                 "call" => {
-                    let mut rest = args;
-                    if !rest.is_empty() {
-                        rest.remove(0);
-                    }
-                    self.invoke_value(receiver.clone(), rest)
+                    let this_arg = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                    let rest = if args.is_empty() { Vec::new() } else { args[1..].to_vec() };
+                    let value = QmlValue::Function(FunctionRef::Signal {
+                        owner: *owner,
+                        signal: signal.clone(),
+                    });
+                    let _ = this_arg;
+                    self.invoke_value(value, rest)
                 }
                 "apply" => {
-                    let mut rest = args;
-                    let applied = if rest.len() >= 2 {
-                        rest.remove(0);
-                        match rest.remove(1) {
-                            QmlValue::Array(values) => values,
-                            _ => Vec::new(),
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                    self.invoke_value(receiver.clone(), applied)
+                    let applied = args.get(1).cloned().unwrap_or(QmlValue::Undefined);
+                    let rest = self.iterable_items(&applied).unwrap_or_default();
+                    let value = QmlValue::Function(FunctionRef::Signal {
+                        owner: *owner,
+                        signal: signal.clone(),
+                    });
+                    self.invoke_value(value, rest)
                 }
                 _ => Err(JsError::new(format!(
                     "'{property}' is not a function on signal"
                 ))),
             },
-            QmlValue::Function(FunctionRef::Local(_)) | QmlValue::Function(FunctionRef::Builtin(_)) => {
+            QmlValue::Function(FunctionRef::Local(id)) => {
+                let id = *id;
+                let closure = self.closure_for(id);
                 match property {
                     "call" => {
-                        let mut rest = args;
-                        if !rest.is_empty() {
-                            rest.remove(0);
-                        }
-                        self.invoke_value(receiver.clone(), rest)
+                        let this_arg = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                        let rest = if args.is_empty() { Vec::new() } else { args[1..].to_vec() };
+                        let (value, _) = self.call_closure_with_this(id, rest, Some(this_arg))?;
+                        return Ok(value);
                     }
                     "apply" => {
-                        let mut rest = args;
-                        if rest.len() >= 2 {
-                            rest.remove(0);
-                            let applied = match rest.remove(1) {
-                                QmlValue::Array(values) => values,
-                                _ => Vec::new(),
-                            };
-                            self.invoke_value(receiver.clone(), applied)
-                        } else {
-                            self.invoke_value(receiver.clone(), Vec::new())
+                        let this_arg = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                        let applied = args.get(1).cloned().unwrap_or(QmlValue::Undefined);
+                        let rest = self.iterable_items(&applied).unwrap_or_default();
+                        let (value, _) = self.call_closure_with_this(id, rest, Some(this_arg))?;
+                        return Ok(value);
+                    }
+                    "bind" => {
+                        let this_arg = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                        let bound_args = if args.is_empty() { Vec::new() } else { args[1..].to_vec() };
+                        let bound_id = self.make_bound_closure(
+                            QmlValue::Function(FunctionRef::Local(id)),
+                            this_arg,
+                            bound_args,
+                        );
+                        return Ok(QmlValue::Function(FunctionRef::Local(bound_id)));
+                    }
+                    _ => {}
+                }
+                if let Some(closure) = closure {
+                    if let Some(info) = &closure.class_info {
+                        let method_id = info.borrow().static_methods.get(property).copied();
+                        if let Some(method_id) = method_id {
+                            let (value, _) = self.call_closure_with_this(
+                                method_id,
+                                args,
+                                Some(receiver.clone()),
+                            )?;
+                            return Ok(value);
                         }
                     }
-                    _ => Err(JsError::new(format!(
-                        "'{property}' is not a function on function"
-                    ))),
+                    if let Some(value) = closure.props.borrow().get(property).cloned() {
+                        if matches!(value, QmlValue::Function(_)) {
+                            let (value, _) = self.invoke_callable_with_this(
+                                value,
+                                args,
+                                Some(receiver.clone()),
+                            )?;
+                            return Ok(value);
+                        }
+                    }
                 }
+                Err(JsError::new(format!(
+                    "'{property}' is not a function on function"
+                )))
+            }
+            QmlValue::Function(FunctionRef::Builtin(kind)) => {
+                let kind = kind.clone();
+                match property {
+                    "call" => {
+                        let this_arg = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                        let rest = if args.is_empty() { Vec::new() } else { args[1..].to_vec() };
+                        if kind.contains('.') {
+                            // Prototype/static builtins invoked through `.call` are handled
+                            // by `try_prototype_call`; fall back to calling the builtin.
+                        }
+                        match &this_arg {
+                            QmlValue::String(value)
+                                if kind == "String.call" || kind.starts_with("String.") =>
+                            {
+                                let method = kind.split_once('.').map(|(_, m)| m).unwrap_or("");
+                                if is_string_method(method) {
+                                    return self.call_string_method_value(
+                                        value.clone(),
+                                        method,
+                                        rest,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                        if kind == "Function.call" || kind.is_empty() {
+                            return Ok(QmlValue::Undefined);
+                        }
+                        return call_builtin_value(&kind, &rest);
+                    }
+                    "apply" => {
+                        let applied = args.get(1).cloned().unwrap_or(QmlValue::Undefined);
+                        let rest = self.iterable_items(&applied).unwrap_or_default();
+                        if kind.starts_with("Math.") {
+                            return eval_math(kind.trim_start_matches("Math."), &rest);
+                        }
+                        if kind.starts_with("String.") {
+                            let this_arg = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                            if let QmlValue::String(text) = this_arg {
+                                return self.call_string_method_value(
+                                    text,
+                                    kind.trim_start_matches("String."),
+                                    rest,
+                                );
+                            }
+                        }
+                        if kind.starts_with("Array.") {
+                            let this_arg = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                            if let QmlValue::Array(values) = this_arg {
+                                return call_array_method(&values, kind.trim_start_matches("Array."), &rest);
+                            }
+                        }
+                        return call_builtin_value(&kind, &rest);
+                    }
+                    "bind" => {
+                        let this_arg = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                        let bound_args = if args.is_empty() { Vec::new() } else { args[1..].to_vec() };
+                        let bound_id = self.make_bound_closure(
+                            QmlValue::Function(FunctionRef::Builtin(kind)),
+                            this_arg,
+                            bound_args,
+                        );
+                        return Ok(QmlValue::Function(FunctionRef::Local(bound_id)));
+                    }
+                    _ => {}
+                }
+                call_builtin_value(&kind, &args)
             }
             QmlValue::String(value) => {
-                self.call_string_method_value(value.clone(), property, args)
+                let value = value.clone();
+                self.call_string_method_value(value, property, args)
             }
             QmlValue::Array(values) => {
                 if is_callback_method(property) {
                     if let Some(callback) = args.first().cloned() {
                         if matches!(callback, QmlValue::Function(_)) {
+                            if property == "sort" {
+                                let mut sorted = values.clone();
+                                let mut swapped = true;
+                                while swapped {
+                                    swapped = false;
+                                    for index in 0..sorted.len().saturating_sub(1) {
+                                        let (cmp, _) = self.invoke_callable_with_this(
+                                            callback.clone(),
+                                            vec![
+                                                sorted[index].clone(),
+                                                sorted[index + 1].clone(),
+                                            ],
+                                            None,
+                                        )?;
+                                        if cmp.to_number_js() > 0.0 {
+                                            sorted.swap(index, index + 1);
+                                            swapped = true;
+                                        }
+                                    }
+                                }
+                                *values = sorted;
+                                return Ok(QmlValue::Array(values.clone()));
+                            }
                             return self.call_array_callback_values(values, property, &args);
                         }
                     }
+                }
+                if matches!(
+                    property,
+                    "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "sort" | "fill" | "copyWithin"
+                ) {
+                    return mutate_array_in_place(values, property, &args);
                 }
                 call_array_method(values, property, &args)
             }
@@ -2926,25 +5883,99 @@ impl<'a> Interp<'a> {
             QmlValue::Bool(value) => call_bool_method(*value, property, &args),
             QmlValue::Map(map) => {
                 if map.contains_key("__regex") {
-                    return call_regex_method(map, property, &args, &self.regex_cache);
+                    return call_regex_method_mut(map, property, &args, &self.regex_cache);
                 }
                 if map.contains_key("__date_ms") {
                     if let Some(new_ms) = date_set_ms(map, property, &args)? {
+                        map.insert("__date_ms".into(), QmlValue::Number(new_ms));
                         return Ok(QmlValue::Number(new_ms));
                     }
                     return call_date_method(map, property, &args);
                 }
-                if property == "toString" {
-                    return Ok(QmlValue::String("[object Object]".into()));
+                if map.contains_key("__set") {
+                    return self.call_set_method(map, property, &args);
                 }
-                if property == "hasOwnProperty" {
-                    let key = args.first().map(QmlValue::to_js_string).unwrap_or_default();
-                    return Ok(QmlValue::Bool(map.contains_key(&key)));
+                if map.contains_key("__map") {
+                    return self.call_map_method(map, property, &args);
+                }
+                if map.contains_key("__error_name") {
+                    match property {
+                        "toString" => return Ok(QmlValue::String(QmlValue::Map(map.clone()).to_js_string())),
+                        _ => {}
+                    }
                 }
                 if let Some(value) = map.get(property).cloned() {
                     if matches!(value, QmlValue::Function(_)) {
-                        return self.invoke_value(value, args);
+                        let (result, updated) = self.invoke_callable_with_this(
+                            value,
+                            args,
+                            Some(QmlValue::Map(map.clone())),
+                        )?;
+                        if let Some(QmlValue::Map(updated_map)) = updated {
+                            *map = updated_map;
+                        }
+                        return Ok(result);
                     }
+                }
+                if let Some(QmlValue::Function(FunctionRef::Local(class_id))) =
+                    map.get("__ctor").cloned()
+                {
+                    if let Some(closure) = self.closure_for(class_id) {
+                        if let Some(info) = &closure.class_info {
+                            let method_id = info.borrow().methods.get(property).copied();
+                            if let Some(method_id) = method_id {
+                                let (result, updated) = self.call_closure_with_this(
+                                    method_id,
+                                    args,
+                                    Some(QmlValue::Map(map.clone())),
+                                )?;
+                                if let Some(QmlValue::Map(updated_map)) = updated {
+                                    *map = updated_map;
+                                }
+                                return Ok(result);
+                            }
+                            // A getter that returns a function may be called.
+                            let getter_id = info.borrow().getters.get(property).copied();
+                            if let Some(getter_id) = getter_id {
+                                let (value, _) = self.call_closure_with_this(
+                                    getter_id,
+                                    Vec::new(),
+                                    Some(QmlValue::Map(map.clone())),
+                                )?;
+                                if matches!(value, QmlValue::Function(_)) {
+                                    return self.invoke_value(value, args);
+                                }
+                            }
+                        }
+                        if let Some(value) = closure.prototype.borrow().get(property).cloned() {
+                            if matches!(value, QmlValue::Function(_)) {
+                                let (result, updated) = self.invoke_callable_with_this(
+                                    value,
+                                    args,
+                                    Some(QmlValue::Map(map.clone())),
+                                )?;
+                                if let Some(QmlValue::Map(updated_map)) = updated {
+                                    *map = updated_map;
+                                }
+                                return Ok(result);
+                            }
+                        }
+                    }
+                }
+                match property {
+                    "toString" => return Ok(QmlValue::String("[object Object]".into())),
+                    "valueOf" => return Ok(QmlValue::Map(map.clone())),
+                    "hasOwnProperty" => {
+                        let key = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+                        return Ok(QmlValue::Bool(map.contains_key(&key)));
+                    }
+                    "propertyIsEnumerable" => {
+                        let key = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+                        return Ok(QmlValue::Bool(
+                            map.contains_key(&key) && !is_internal_key(&key),
+                        ));
+                    }
+                    _ => {}
                 }
                 Err(JsError::new(format!(
                     "'{property}' is not a function on object"
@@ -2959,10 +5990,172 @@ impl<'a> Interp<'a> {
         }
     }
 
+    fn call_set_method(
+        &mut self,
+        map: &mut BTreeMap<String, QmlValue>,
+        property: &str,
+        args: &[QmlValue],
+    ) -> Result<QmlValue, JsError> {
+        let mut items = match map.get("__set") {
+            Some(QmlValue::Array(values)) => values.clone(),
+            _ => Vec::new(),
+        };
+        let result = match property {
+            "add" => {
+                if let Some(value) = args.first().cloned() {
+                    if !items.iter().any(|existing| existing.strict_eq(&value)) {
+                        items.push(value);
+                    }
+                }
+                map.insert("__set".into(), QmlValue::Array(items));
+                return Ok(QmlValue::Map(map.clone()));
+            }
+            "has" => {
+                let probe = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                QmlValue::Bool(items.iter().any(|existing| existing.strict_eq(&probe)))
+            }
+            "delete" => {
+                let probe = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                let before = items.len();
+                items.retain(|existing| !existing.strict_eq(&probe));
+                map.insert("__set".into(), QmlValue::Array(items));
+                QmlValue::Bool(map.get("__set").and_then(QmlValue::as_array).map(|v| v.len()) != Some(before))
+            }
+            "clear" => {
+                map.insert("__set".into(), QmlValue::Array(Vec::new()));
+                QmlValue::Undefined
+            }
+            "values" | "keys" => QmlValue::Array(items),
+            "entries" => QmlValue::Array(
+                items
+                    .into_iter()
+                    .map(|item| QmlValue::Array(vec![item.clone(), item]))
+                    .collect(),
+            ),
+            "forEach" => {
+                if let Some(callback) = args.first().cloned() {
+                    for item in items {
+                        self.invoke_value(callback.clone(), vec![item.clone(), item])?;
+                    }
+                }
+                QmlValue::Undefined
+            }
+            _ => {
+                return Err(JsError::new(format!(
+                    "Set.{property} is not supported by MiniJs"
+                )))
+            }
+        };
+        Ok(result)
+    }
+
+    fn call_map_method(
+        &mut self,
+        map: &mut BTreeMap<String, QmlValue>,
+        property: &str,
+        args: &[QmlValue],
+    ) -> Result<QmlValue, JsError> {
+        let mut entries = match map.get("__map") {
+            Some(QmlValue::Array(values)) => values.clone(),
+            _ => Vec::new(),
+        };
+        let find_entry = |entries: &[QmlValue], key: &QmlValue| -> Option<usize> {
+            entries.iter().position(|entry| {
+                matches!(entry, QmlValue::Array(items) if items.first().is_some_and(|k| k.strict_eq(key)))
+            })
+        };
+        let result = match property {
+            "set" => {
+                let key = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                let value = args.get(1).cloned().unwrap_or(QmlValue::Undefined);
+                if let Some(index) = find_entry(&entries, &key) {
+                    entries[index] = QmlValue::Array(vec![key, value]);
+                } else {
+                    entries.push(QmlValue::Array(vec![key, value]));
+                }
+                map.insert("__map".into(), QmlValue::Array(entries));
+                return Ok(QmlValue::Map(map.clone()));
+            }
+            "get" => {
+                let key = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                find_entry(&entries, &key)
+                    .and_then(|index| match &entries[index] {
+                        QmlValue::Array(items) => items.get(1).cloned(),
+                        _ => None,
+                    })
+                    .unwrap_or(QmlValue::Undefined)
+            }
+            "has" => {
+                let key = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                QmlValue::Bool(find_entry(&entries, &key).is_some())
+            }
+            "delete" => {
+                let key = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                let before = entries.len();
+                entries.retain(|entry| {
+                    !matches!(entry, QmlValue::Array(items) if items.first().is_some_and(|k| k.strict_eq(&key)))
+                });
+                let removed = entries.len() != before;
+                map.insert("__map".into(), QmlValue::Array(entries));
+                QmlValue::Bool(removed)
+            }
+            "clear" => {
+                map.insert("__map".into(), QmlValue::Array(Vec::new()));
+                QmlValue::Undefined
+            }
+            "keys" => QmlValue::Array(
+                entries
+                    .into_iter()
+                    .filter_map(|entry| match entry {
+                        QmlValue::Array(items) => items.into_iter().next(),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            "values" => QmlValue::Array(
+                entries
+                    .into_iter()
+                    .filter_map(|entry| match entry {
+                        QmlValue::Array(items) => items.into_iter().nth(1),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            "entries" => QmlValue::Array(entries),
+            "forEach" => {
+                if let Some(callback) = args.first().cloned() {
+                    for entry in entries {
+                        if let QmlValue::Array(items) = entry {
+                            if items.len() >= 2 {
+                                self.invoke_value(
+                                    callback.clone(),
+                                    vec![items[1].clone(), items[0].clone(), QmlValue::Map(map.clone())],
+                                )?;
+                            }
+                        }
+                    }
+                }
+                QmlValue::Undefined
+            }
+            _ => {
+                return Err(JsError::new(format!(
+                    "Map.{property} is not supported by MiniJs"
+                )))
+            }
+        };
+        Ok(result)
+    }
+
     fn eval_args(&mut self, args_expr: &[Expr]) -> Result<Vec<QmlValue>, JsError> {
-        let mut args = Vec::with_capacity(args_expr.len());
+        let mut args = Vec::new();
         for arg in args_expr {
-            args.push(self.eval_expr(arg)?);
+            if let Expr::Spread(inner) = arg {
+                let spread = self.eval_expr(inner)?;
+                let items = self.iterable_items(&spread)?;
+                args.extend(items);
+            } else {
+                args.push(self.eval_expr(arg)?);
+            }
         }
         Ok(args)
     }
@@ -3106,17 +6299,24 @@ impl<'a> Interp<'a> {
         let Some(callback) = args.first().cloned() else {
             return Err(JsError::new("callback is not a function"));
         };
+        let this_arg = if method == "reduce" || method == "reduceRight" {
+            args.get(2).cloned()
+        } else {
+            args.get(1).cloned()
+        };
+        let snapshot = QmlValue::Array(values.to_vec());
         let result = match method {
             "map" | "flatMap" => {
                 let mut out = Vec::with_capacity(values.len());
                 for (index, value) in values.iter().enumerate() {
-                    let mapped = self.invoke_value(
+                    let (mapped, _) = self.invoke_callable_with_this(
                         callback.clone(),
                         vec![
                             value.clone(),
                             QmlValue::Number(index as f64),
-                            QmlValue::Array(values.to_vec()),
+                            snapshot.clone(),
                         ],
+                        this_arg.clone(),
                     )?;
                     if method == "flatMap" {
                         match mapped {
@@ -3132,13 +6332,14 @@ impl<'a> Interp<'a> {
             "filter" => {
                 let mut out = Vec::new();
                 for (index, value) in values.iter().enumerate() {
-                    let keep = self.invoke_value(
+                    let (keep, _) = self.invoke_callable_with_this(
                         callback.clone(),
                         vec![
                             value.clone(),
                             QmlValue::Number(index as f64),
-                            QmlValue::Array(values.to_vec()),
+                            snapshot.clone(),
                         ],
+                        this_arg.clone(),
                     )?;
                     if keep.is_truthy() {
                         out.push(value.clone());
@@ -3148,35 +6349,44 @@ impl<'a> Interp<'a> {
             }
             "forEach" => {
                 for (index, value) in values.iter().enumerate() {
-                    self.invoke_value(
+                    self.invoke_callable_with_this(
                         callback.clone(),
                         vec![
                             value.clone(),
                             QmlValue::Number(index as f64),
-                            QmlValue::Array(values.to_vec()),
+                            snapshot.clone(),
                         ],
+                        this_arg.clone(),
                     )?;
                 }
                 QmlValue::Undefined
             }
-            "some" | "every" | "find" | "findIndex" => {
+            "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex" => {
                 let mut outcome = if method == "every" {
                     QmlValue::Bool(true)
-                } else if method == "find" {
+                } else if method == "find" || method == "findLast" {
                     QmlValue::Undefined
-                } else if method == "findIndex" {
+                } else if method == "findIndex" || method == "findLastIndex" {
                     QmlValue::Number(-1.0)
                 } else {
                     QmlValue::Bool(false)
                 };
-                for (index, value) in values.iter().enumerate() {
-                    let keep = self.invoke_value(
+                let reverse = method == "findLast" || method == "findLastIndex";
+                let indices: Vec<usize> = if reverse {
+                    (0..values.len()).rev().collect()
+                } else {
+                    (0..values.len()).collect()
+                };
+                for index in indices {
+                    let value = &values[index];
+                    let (keep, _) = self.invoke_callable_with_this(
                         callback.clone(),
                         vec![
                             value.clone(),
                             QmlValue::Number(index as f64),
-                            QmlValue::Array(values.to_vec()),
+                            snapshot.clone(),
                         ],
+                        this_arg.clone(),
                     )?;
                     let truthy = keep.is_truthy();
                     match method {
@@ -3192,13 +6402,13 @@ impl<'a> Interp<'a> {
                                 break;
                             }
                         }
-                        "find" => {
+                        "find" | "findLast" => {
                             if truthy {
                                 outcome = value.clone();
                                 break;
                             }
                         }
-                        "findIndex" => {
+                        "findIndex" | "findLastIndex" => {
                             if truthy {
                                 outcome = QmlValue::Number(index as f64);
                                 break;
@@ -3209,25 +6419,33 @@ impl<'a> Interp<'a> {
                 }
                 outcome
             }
-            "reduce" => {
-                let (mut acc, start) = if args.len() >= 2 {
+            "reduce" | "reduceRight" => {
+                let reverse = method == "reduceRight";
+                let indices: Vec<usize> = if reverse {
+                    (0..values.len()).rev().collect()
+                } else {
+                    (0..values.len()).collect()
+                };
+                let (mut acc, start_pos) = if args.len() >= 2 {
                     (args[1].clone(), 0usize)
-                } else if let Some(first) = values.first() {
-                    (first.clone(), 1usize)
+                } else if let Some(first_index) = indices.first().copied() {
+                    (values[first_index].clone(), 1usize)
                 } else {
                     return Err(JsError::new("reduce of empty array with no initial value"));
                 };
-                for index in start..values.len() {
+                for &index in indices.iter().skip(start_pos) {
                     let value = &values[index];
-                    acc = self.invoke_value(
+                    let (next, _) = self.invoke_callable_with_this(
                         callback.clone(),
                         vec![
                             acc,
                             value.clone(),
                             QmlValue::Number(index as f64),
-                            QmlValue::Array(values.to_vec()),
+                            snapshot.clone(),
                         ],
+                        this_arg.clone(),
                     )?;
+                    acc = next;
                 }
                 acc
             }
@@ -3237,9 +6455,10 @@ impl<'a> Interp<'a> {
                 while swapped {
                     swapped = false;
                     for index in 0..sorted.len().saturating_sub(1) {
-                        let cmp = self.invoke_value(
+                        let (cmp, _) = self.invoke_callable_with_this(
                             callback.clone(),
                             vec![sorted[index].clone(), sorted[index + 1].clone()],
+                            this_arg.clone(),
                         )?;
                         if cmp.to_number_js() > 0.0 {
                             sorted.swap(index, index + 1);
@@ -3263,6 +6482,9 @@ impl<'a> Interp<'a> {
                         if let Some(slot) = borrowed.get_mut(name) {
                             if let QmlValue::Map(map) = slot {
                                 map.remove(property);
+                                map.remove(&getter_key(property));
+                                map.remove(&setter_key(property));
+                                map.remove(&non_enumerable_key(property));
                                 return Ok(true);
                             }
                             if matches!(slot, QmlValue::Array(_)) {
@@ -3283,6 +6505,9 @@ impl<'a> Interp<'a> {
                             match slot {
                                 QmlValue::Map(map) => {
                                     map.remove(&key);
+                                    map.remove(&getter_key(&key));
+                                    map.remove(&setter_key(&key));
+                                    map.remove(&non_enumerable_key(&key));
                                     return Ok(true);
                                 }
                                 QmlValue::Array(values) => {
@@ -3334,12 +6559,16 @@ impl<'a> Interp<'a> {
                         optional: call_optional,
                     }) = steps.get(index + 1)
                     {
-                        if !*call_optional {
-                            let evaluated = self.eval_args(args)?;
-                            current = self.call_method_on_value(&current, property, evaluated)?;
-                            index += 2;
-                            continue;
+                        if *call_optional {
+                            let member = self.read_member(&current, property)?;
+                            if member.is_nullish() {
+                                return Ok(QmlValue::Undefined);
+                            }
                         }
+                        let evaluated = self.eval_args(args)?;
+                        current = self.call_method_on_value_mut(&mut current, property, evaluated)?;
+                        index += 2;
+                        continue;
                     }
                     current = self.read_member(&current, property)?;
                 }
@@ -3353,16 +6582,20 @@ impl<'a> Interp<'a> {
                         optional: call_optional,
                     }) = steps.get(index + 1)
                     {
-                        if !*call_optional {
-                            let evaluated = self.eval_args(args)?;
-                            current = self.call_method_on_value(
-                                &current,
-                                &key.to_js_string(),
-                                evaluated,
-                            )?;
-                            index += 2;
-                            continue;
+                        if *call_optional {
+                            let member = self.read_index(&current, &key)?;
+                            if member.is_nullish() {
+                                return Ok(QmlValue::Undefined);
+                            }
                         }
+                        let evaluated = self.eval_args(args)?;
+                        current = self.call_method_on_value_mut(
+                            &mut current,
+                            &key.to_js_string(),
+                            evaluated,
+                        )?;
+                        index += 2;
+                        continue;
                     }
                     current = self.read_index(&current, &key)?;
                 }
@@ -3408,7 +6641,9 @@ impl<'a> Interp<'a> {
                 "hasOwnProperty" => {
                     let key = rest.first().map(QmlValue::to_js_string).unwrap_or_default();
                     let found = match &receiver {
-                        QmlValue::Map(map) => map.contains_key(&key),
+                        QmlValue::Map(map) => {
+                            map.contains_key(&key) || map.contains_key(&getter_key(&key))
+                        }
                         QmlValue::Array(values) => key
                             .parse::<usize>()
                             .is_ok_and(|index| index < values.len()),
@@ -3418,11 +6653,60 @@ impl<'a> Interp<'a> {
                     };
                     QmlValue::Bool(found)
                 }
-                "toString" => QmlValue::String("[object Object]".into()),
+                "propertyIsEnumerable" => {
+                    let key = rest.first().map(QmlValue::to_js_string).unwrap_or_default();
+                    let found = match &receiver {
+                        QmlValue::Map(map) => {
+                            !is_internal_key(&key)
+                                && (map.contains_key(&key)
+                                    || map.contains_key(&getter_key(&key)))
+                        }
+                        QmlValue::Array(values) => key
+                            .parse::<usize>()
+                            .is_ok_and(|index| index < values.len()),
+                        _ => false,
+                    };
+                    QmlValue::Bool(found)
+                }
+                "valueOf" => receiver.clone(),
+                "toString" => QmlValue::String(object_to_string_tag(&receiver)),
+                "isPrototypeOf" => {
+                    let found = match (&receiver, rest.first()) {
+                        (QmlValue::Map(proto), Some(QmlValue::Map(child))) => child
+                            .get("__proto_obj")
+                            .is_some_and(|p| p.strict_eq(&QmlValue::Map(proto.clone()))),
+                        _ => false,
+                    };
+                    QmlValue::Bool(found)
+                }
                 _ => QmlValue::Undefined,
             },
             "Array" => match &receiver {
                 QmlValue::Array(values) => call_array_method(values, method, rest)?,
+                QmlValue::String(text) => {
+                    let values: Vec<QmlValue> = text
+                        .chars()
+                        .map(|ch| QmlValue::String(ch.to_string()))
+                        .collect();
+                    call_array_method(&values, method, rest)?
+                }
+                QmlValue::Map(map) => {
+                    let mut values = Vec::new();
+                    if let Some(QmlValue::Number(length)) = map.get("length") {
+                        for index in 0..(length.max(0.0) as usize).min(100_000) {
+                            values.push(
+                                map.get(&index.to_string())
+                                    .cloned()
+                                    .unwrap_or(QmlValue::Undefined),
+                            );
+                        }
+                    } else if let Some(QmlValue::Array(entries)) = map.get("__map") {
+                        values = entries.clone();
+                    } else if let Some(QmlValue::Array(items)) = map.get("__set") {
+                        values = items.clone();
+                    }
+                    call_array_method(&values, method, rest)?
+                }
                 _ => QmlValue::Undefined,
             },
             "String" => {
@@ -3552,6 +6836,8 @@ fn eval_binary(op: BinOp, left: &QmlValue, right: &QmlValue) -> QmlValue {
         BinOp::Mul => QmlValue::Number(left.to_number_js() * right.to_number_js()),
         BinOp::Div => QmlValue::Number(left.to_number_js() / right.to_number_js()),
         BinOp::Mod => QmlValue::Number(left.to_number_js() % right.to_number_js()),
+        BinOp::Pow => QmlValue::Number(left.to_number_js().powf(right.to_number_js())),
+        BinOp::In | BinOp::InstanceOf => QmlValue::Bool(false),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             let left_date = date_ms_of(left);
             let right_date = date_ms_of(right);
@@ -3663,6 +6949,7 @@ fn index_to_usize(index: &QmlValue) -> Option<usize> {
     }
 }
 
+#[allow(dead_code)]
 fn builtin_function(
     name: &str,
     interp: &mut Interp<'_>,
@@ -3879,12 +7166,451 @@ fn eval_math(property: &str, args: &[QmlValue]) -> Result<QmlValue, JsError> {
     Ok(QmlValue::Number(value))
 }
 
+fn is_array_method(method: &str) -> bool {
+    matches!(
+        method,
+        "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "sort" | "fill" | "copyWithin" | "join"
+            | "indexOf" | "lastIndexOf" | "includes" | "slice" | "concat" | "at" | "toString"
+            | "toLocaleString" | "flat" | "flatMap" | "map" | "filter"
+            | "forEach" | "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex"
+            | "reduce" | "reduceRight" | "keys" | "values" | "entries"
+    )
+}
+
+fn is_string_method(method: &str) -> bool {
+    matches!(
+        method,
+        "trim" | "trimStart" | "trimEnd" | "trimLeft" | "trimRight" | "toLowerCase"
+            | "toUpperCase" | "toLocaleLowerCase" | "toLocaleUpperCase" | "includes"
+            | "startsWith" | "endsWith" | "indexOf" | "lastIndexOf" | "slice" | "substring"
+            | "substr" | "split" | "charAt" | "charCodeAt" | "codePointAt" | "toString"
+            | "valueOf" | "concat" | "repeat" | "replace" | "replaceAll" | "match" | "matchAll"
+            | "search" | "padStart" | "padEnd" | "localeCompare" | "at" | "normalize" | "raw"
+    )
+}
+
+fn is_number_method(method: &str) -> bool {
+    matches!(
+        method,
+        "toString" | "toFixed" | "toExponential" | "toPrecision" | "valueOf"
+            | "toLocaleString"
+    )
+}
+
+fn is_regex_method(method: &str) -> bool {
+    matches!(method, "test" | "exec" | "toString" | "compile")
+}
+
+fn is_date_method(method: &str) -> bool {
+    matches!(
+        method,
+        "getTime" | "valueOf" | "getFullYear" | "getUTCFullYear" | "getMonth" | "getUTCMonth"
+            | "getDate" | "getUTCDate" | "getDay" | "getUTCDay" | "getHours" | "getUTCHours"
+            | "getMinutes" | "getUTCMinutes" | "getSeconds" | "getUTCSeconds"
+            | "getMilliseconds" | "getUTCMilliseconds" | "getTimezoneOffset" | "toString"
+            | "toISOString" | "toJSON" | "toDateString" | "toTimeString" | "toUTCString"
+            | "toLocaleDateString" | "toLocaleTimeString" | "setTime" | "setDate"
+            | "setUTCDate" | "setHours" | "setUTCHours" | "setMinutes" | "setUTCMinutes"
+            | "setSeconds" | "setUTCSeconds" | "setMilliseconds" | "setUTCMilliseconds"
+            | "setMonth" | "setUTCMonth" | "setFullYear" | "setUTCFullYear"
+    )
+}
+
+fn is_set_method(method: &str) -> bool {
+    matches!(method, "add" | "has" | "delete" | "clear" | "forEach" | "values" | "keys" | "entries")
+}
+
+fn is_map_method(method: &str) -> bool {
+    matches!(method, "set" | "get" | "has" | "delete" | "clear" | "forEach" | "values" | "keys" | "entries")
+}
+
+fn date_property_value(map: &BTreeMap<String, QmlValue>, property: &str) -> Option<QmlValue> {
+    match property {
+        "getTime" | "valueOf" => map.get("__date_ms").cloned(),
+        _ => None,
+    }
+}
+
+fn js_parse_int(args: &[QmlValue]) -> f64 {
+    let text = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return f64::NAN;
+    }
+    let mut chars = trimmed.chars().peekable();
+    let mut sign = 1.0;
+    if let Some(ch) = chars.peek().copied() {
+        if ch == '+' || ch == '-' {
+            if ch == '-' {
+                sign = -1.0;
+            }
+            chars.next();
+        }
+    }
+    let rest: String = chars.collect();
+    let mut radix = args
+        .get(1)
+        .map(QmlValue::to_number_js)
+        .filter(|value| value.is_finite())
+        .map(|value| value.trunc() as i64)
+        .unwrap_or(0);
+    let mut digits = rest.as_str();
+    if radix == 0 {
+        if digits.starts_with("0x") || digits.starts_with("0X") {
+            radix = 16;
+            digits = &digits[2..];
+        } else {
+            radix = 10;
+        }
+    } else if radix == 16 && (digits.starts_with("0x") || digits.starts_with("0X")) {
+        digits = &digits[2..];
+    }
+    if !(2..=36).contains(&radix) {
+        return f64::NAN;
+    }
+    let radix = radix as u32;
+    let mut value = 0.0f64;
+    let mut count = 0usize;
+    for ch in digits.chars() {
+        let Some(digit) = ch.to_digit(radix) else { break };
+        value = value * radix as f64 + digit as f64;
+        count += 1;
+    }
+    if count == 0 {
+        f64::NAN
+    } else {
+        sign * value
+    }
+}
+
+fn js_parse_float(args: &[QmlValue]) -> f64 {
+    let text = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return f64::NAN;
+    }
+    if trimmed.starts_with("Infinity") || trimmed.starts_with("+Infinity") {
+        return f64::INFINITY;
+    }
+    if trimmed.starts_with("-Infinity") {
+        return f64::NEG_INFINITY;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0usize;
+    if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+        i += 1;
+    }
+    let mut seen_digit = false;
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        seen_digit = true;
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '.' {
+        i += 1;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            seen_digit = true;
+            i += 1;
+        }
+    }
+    if !seen_digit {
+        return f64::NAN;
+    }
+    if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+        let save = i;
+        i += 1;
+        if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+            i += 1;
+        }
+        let digits_start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digits_start {
+            i = save;
+        }
+    }
+    let slice: String = chars[..i].iter().collect();
+    slice.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+fn builtin_call(name: &str, args: &[QmlValue], now_ms: f64) -> Option<QmlValue> {
+    let value = match name {
+        "Number" => QmlValue::Number(
+            args.first().map(QmlValue::to_number_js).unwrap_or(0.0),
+        ),
+        "String" => QmlValue::String(
+            args.first().map(QmlValue::to_js_string).unwrap_or_default(),
+        ),
+        "Boolean" => QmlValue::Bool(args.first().is_some_and(QmlValue::is_truthy)),
+        "Array" => construct_array(args),
+        "Object" => args
+            .first()
+            .cloned()
+            .unwrap_or_else(|| QmlValue::Map(BTreeMap::new())),
+        "RegExp" => regex_from_constructor_args(args),
+        "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
+        | "EvalError" | "URIError" => {
+            let message = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+            make_error_value(name, &message)
+        }
+        "Set" => construct_set(args),
+        "Map" => construct_map_collection(args),
+        "Date" => QmlValue::String(make_date(args, now_ms).to_js_string()),
+        "parseInt" => QmlValue::Number(js_parse_int(args)),
+        "parseFloat" => QmlValue::Number(js_parse_float(args)),
+        "isNaN" => QmlValue::Bool(
+            args.first()
+                .map(|value| value.to_number_js().is_nan())
+                .unwrap_or(true),
+        ),
+        "isFinite" => QmlValue::Bool(
+            args.first()
+                .map(|value| value.to_number_js().is_finite())
+                .unwrap_or(false),
+        ),
+        "decodeURIComponent" | "decodeURI" => {
+            let text = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+            QmlValue::String(percent_decode(&text))
+        }
+        "encodeURIComponent" | "encodeURI" => {
+            let text = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+            QmlValue::String(percent_encode(&text))
+        }
+        _ => return None,
+    };
+    Some(value)
+}
+
 fn is_callback_method(method: &str) -> bool {
     matches!(
         method,
         "map" | "filter" | "forEach" | "some" | "every" | "find" | "findIndex"
-            | "reduce" | "sort" | "flatMap"
+            | "findLast" | "findLastIndex" | "reduce" | "reduceRight" | "sort" | "flatMap"
     )
+}
+
+fn non_enumerable_key(key: &str) -> String {
+    format!("__nonenum:{key}")
+}
+
+fn is_internal_key(key: &str) -> bool {
+    key.starts_with("__")
+}
+
+fn getter_key(key: &str) -> String {
+    format!("__get:{key}")
+}
+
+fn setter_key(key: &str) -> String {
+    format!("__set:{key}")
+}
+
+fn merge_spread_into_map(map: &mut BTreeMap<String, QmlValue>, value: &QmlValue) {
+    match value {
+        QmlValue::Map(source) => {
+            for (key, value) in source {
+                if is_internal_key(key) {
+                    continue;
+                }
+                map.insert(key.clone(), value.clone());
+            }
+        }
+        QmlValue::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                map.insert(index.to_string(), value.clone());
+            }
+        }
+        QmlValue::String(text) => {
+            for (index, ch) in text.chars().enumerate() {
+                map.insert(index.to_string(), QmlValue::String(ch.to_string()));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn object_to_string_tag(value: &QmlValue) -> String {
+    match value {
+        QmlValue::Undefined => "[object Undefined]".to_string(),
+        QmlValue::Null => "[object Null]".to_string(),
+        QmlValue::Bool(_) => "[object Boolean]".to_string(),
+        QmlValue::Number(_) => "[object Number]".to_string(),
+        QmlValue::String(_) => "[object String]".to_string(),
+        QmlValue::Array(_) => "[object Array]".to_string(),
+        QmlValue::Function(_) => "[object Function]".to_string(),
+        QmlValue::Object(_) => "[object Object]".to_string(),
+        QmlValue::Map(map) => {
+            if map.contains_key("__date_ms") {
+                "[object Date]".to_string()
+            } else if map.contains_key("__regex") {
+                "[object RegExp]".to_string()
+            } else if map.contains_key("__error_name") {
+                "[object Error]".to_string()
+            } else if map.contains_key("__set") {
+                "[object Set]".to_string()
+            } else if map.contains_key("__map") {
+                "[object Map]".to_string()
+            } else {
+                "[object Object]".to_string()
+            }
+        }
+    }
+}
+
+fn make_error_value(name: &str, message: &str) -> QmlValue {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "__error_name".to_string(),
+        QmlValue::String(name.to_string()),
+    );
+    map.insert(
+        "message".to_string(),
+        QmlValue::String(message.to_string()),
+    );
+    map.insert("name".to_string(), QmlValue::String(name.to_string()));
+    QmlValue::Map(map)
+}
+
+fn regex_pattern_arg(value: &QmlValue) -> String {
+    if let QmlValue::Map(map) = value {
+        if let Some(QmlValue::String(pattern)) = map.get("__regex") {
+            return pattern.clone();
+        }
+    }
+    value.to_js_string()
+}
+
+fn regex_from_constructor_args(args: &[QmlValue]) -> QmlValue {
+    if let Some(QmlValue::Map(map)) = args.first() {
+        if map.contains_key("__regex") {
+            let pattern = map
+                .get("__regex")
+                .map(QmlValue::to_js_string)
+                .unwrap_or_default();
+            let flags = match args.get(1) {
+                Some(QmlValue::Undefined) | None => map
+                    .get("__flags")
+                    .map(QmlValue::to_js_string)
+                    .unwrap_or_default(),
+                Some(value) => value.to_js_string(),
+            };
+            return regex_to_qml(&pattern, &flags);
+        }
+    }
+    let pattern = args.first().map(regex_pattern_arg).unwrap_or_default();
+    let flags = args
+        .get(1)
+        .filter(|value| !matches!(value, QmlValue::Undefined))
+        .map(QmlValue::to_js_string)
+        .unwrap_or_default();
+    regex_to_qml(&pattern, &flags)
+}
+
+fn construct_array(values: &[QmlValue]) -> QmlValue {
+    if values.len() == 1 {
+        if let Some(length) = values[0].as_f64() {
+            if length.is_finite() && length >= 0.0 {
+                let len = length.trunc() as usize;
+                return QmlValue::Array(vec![QmlValue::Undefined; len.min(100_000)]);
+            }
+        }
+    }
+    QmlValue::Array(values.to_vec())
+}
+
+fn construct_set(values: &[QmlValue]) -> QmlValue {
+    let mut items: Vec<QmlValue> = Vec::new();
+    if let Some(first) = values.first() {
+        if let QmlValue::Array(source) = first {
+            for item in source {
+                if !items.iter().any(|existing| existing.strict_eq(item)) {
+                    items.push(item.clone());
+                }
+            }
+        } else if let QmlValue::String(text) = first {
+            for ch in text.chars() {
+                let item = QmlValue::String(ch.to_string());
+                if !items.iter().any(|existing| existing.strict_eq(&item)) {
+                    items.push(item);
+                }
+            }
+        } else if let QmlValue::Map(map) = first {
+            if let Some(QmlValue::Array(source)) = map.get("__set") {
+                items = source.clone();
+            }
+        }
+    }
+    let mut map = BTreeMap::new();
+    map.insert("__set".to_string(), QmlValue::Array(items));
+    QmlValue::Map(map)
+}
+
+fn construct_map_collection(values: &[QmlValue]) -> QmlValue {
+    let mut entries: Vec<QmlValue> = Vec::new();
+    if let Some(first) = values.first() {
+        match first {
+            QmlValue::Array(pairs) => {
+                for pair in pairs {
+                    if let QmlValue::Array(items) = pair {
+                        if items.len() >= 2 {
+                            entries.push(QmlValue::Array(vec![
+                                items[0].clone(),
+                                items[1].clone(),
+                            ]));
+                        }
+                    }
+                }
+            }
+            QmlValue::Map(map) => {
+                if let Some(QmlValue::Array(source)) = map.get("__map") {
+                    entries = source.clone();
+                } else {
+                    for (key, value) in map {
+                        if is_internal_key(key) {
+                            continue;
+                        }
+                        entries.push(QmlValue::Array(vec![
+                            QmlValue::String(key.clone()),
+                            value.clone(),
+                        ]));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut map = BTreeMap::new();
+    map.insert("__map".to_string(), QmlValue::Array(entries));
+    QmlValue::Map(map)
+}
+
+fn construct_builtin(kind: &str, args: &[QmlValue], now_ms: f64) -> Result<QmlValue, JsError> {
+    match kind {
+        "Date" => Ok(make_date(args, now_ms)),
+        "Array" => Ok(construct_array(args)),
+        "RegExp" => Ok(regex_from_constructor_args(args)),
+        "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
+        | "EvalError" | "URIError" => {
+            let message = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+            Ok(make_error_value(kind, &message))
+        }
+        "Set" => Ok(construct_set(args)),
+        "Map" => Ok(construct_map_collection(args)),
+        "String" => Ok(QmlValue::String(
+            args.first().map(QmlValue::to_js_string).unwrap_or_default(),
+        )),
+        "Number" => Ok(QmlValue::Number(
+            args.first().map(QmlValue::to_number_js).unwrap_or(0.0),
+        )),
+        "Boolean" => Ok(QmlValue::Bool(
+            args.first().is_some_and(QmlValue::is_truthy),
+        )),
+        "Object" => Ok(args
+            .first()
+            .cloned()
+            .unwrap_or_else(|| QmlValue::Map(BTreeMap::new()))),
+        _ => Err(JsError::new(format!("{kind} is not a constructor"))),
+    }
 }
 
 fn regex_to_qml(pattern: &str, flags: &str) -> QmlValue {
@@ -3892,6 +7618,54 @@ fn regex_to_qml(pattern: &str, flags: &str) -> QmlValue {
     map.insert("__regex".into(), QmlValue::String(pattern.to_string()));
     map.insert("__flags".into(), QmlValue::String(flags.to_string()));
     QmlValue::Map(map)
+}
+
+fn convert_js_regex_pattern(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == 'u' {
+                if i + 2 < chars.len() && chars[i + 2] == '{' {
+                    let mut j = i + 3;
+                    let mut hex = String::new();
+                    while j < chars.len() && chars[j] != '}' {
+                        hex.push(chars[j]);
+                        j += 1;
+                    }
+                    if j < chars.len() {
+                        out.push_str(&format!("\\x{{{hex}}}"));
+                        i = j + 1;
+                        continue;
+                    }
+                } else if i + 5 < chars.len() {
+                    let hex: String = chars[i + 2..i + 6].iter().collect();
+                    if u32::from_str_radix(&hex, 16).is_ok() {
+                        out.push_str(&format!("\\x{{{hex}}}"));
+                        i += 6;
+                        continue;
+                    }
+                }
+            }
+            out.push('\\');
+            out.push(next);
+            i += 2;
+            continue;
+        }
+        if chars[i] == '(' && chars.get(i + 1) == Some(&'?') && chars.get(i + 2) == Some(&'<') {
+            let after = chars.get(i + 3).copied();
+            if after != Some('=') && after != Some('!') {
+                out.push_str("(?P<");
+                i += 3;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn build_rust_regex(pattern: &str, flags: &str) -> Option<RustRegex> {
@@ -3909,10 +7683,13 @@ fn build_rust_regex(pattern: &str, flags: &str) -> Option<RustRegex> {
     if pattern.starts_with('/') && pattern.ends_with('/') && pattern.len() >= 2 {
         pattern = pattern[1..pattern.len() - 1].to_string();
     }
+    let pattern = convert_js_regex_pattern(&pattern);
     if prefix.is_empty() {
         RustRegex::new(&pattern).ok()
     } else {
-        RustRegex::new(&format!("(?{prefix}){pattern}")).ok().or_else(|| RustRegex::new(&pattern).ok())
+        RustRegex::new(&format!("(?{prefix}){pattern}"))
+            .ok()
+            .or_else(|| RustRegex::new(&pattern).ok())
     }
 }
 
@@ -3971,8 +7748,63 @@ fn expand_replacement(template: &str, caps: &regex::Captures<'_>) -> String {
     out
 }
 
-fn call_regex_method(
-    map: &BTreeMap<String, QmlValue>,
+fn char_to_byte(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(byte_index, _)| byte_index)
+        .unwrap_or(text.len())
+}
+
+fn byte_to_char(text: &str, byte_index: usize) -> usize {
+    text[..byte_index.min(text.len())].chars().count()
+}
+
+fn regex_exec_from(
+    regex: &RustRegex,
+    text: &str,
+    start_char: usize,
+    sticky: bool,
+) -> Option<(usize, usize, Vec<Option<String>>)> {
+    let start_byte = char_to_byte(text, start_char);
+    let slice = &text[start_byte..];
+    let caps = regex.captures(slice)?;
+    let whole = caps.get(0)?;
+    if sticky && whole.start() != 0 {
+        return None;
+    }
+    let start = byte_to_char(text, start_byte + whole.start());
+    let end = byte_to_char(text, start_byte + whole.end());
+    let groups = (1..caps.len())
+        .map(|index| caps.get(index).map(|cap| cap.as_str().to_string()))
+        .collect();
+    Some((start, end, groups))
+}
+
+fn regex_match_values(text: &str, start_byte: usize, end_byte: usize, groups: &[Option<String>]) -> QmlValue {
+    let mut values = Vec::with_capacity(groups.len() + 1);
+    values.push(QmlValue::String(text[start_byte..end_byte].to_string()));
+    for group in groups {
+        values.push(match group {
+            Some(text) => QmlValue::String(text.clone()),
+            None => QmlValue::Undefined,
+        });
+    }
+    QmlValue::Array(values)
+}
+
+fn regex_match_values_chars(
+    text: &str,
+    start: usize,
+    end: usize,
+    groups: &[Option<String>],
+) -> QmlValue {
+    let start_byte = char_to_byte(text, start);
+    let end_byte = char_to_byte(text, end);
+    regex_match_values(text, start_byte, end_byte, groups)
+}
+
+fn call_regex_method_mut(
+    map: &mut BTreeMap<String, QmlValue>,
     property: &str,
     args: &[QmlValue],
     cache: &Rc<RefCell<FastMap<(String, String), Option<Rc<RustRegex>>>>>,
@@ -3980,38 +7812,80 @@ fn call_regex_method(
     let Some(regex) = regex_from_qml(map, cache) else {
         return Ok(match property {
             "test" => QmlValue::Bool(false),
-            "exec" | "match" => QmlValue::Null,
+            "exec" => QmlValue::Null,
             _ => QmlValue::Undefined,
         });
     };
+    let pattern = map.get("__regex").map(QmlValue::to_js_string).unwrap_or_default();
+    let flags = map.get("__flags").map(QmlValue::to_js_string).unwrap_or_default();
+    let global = flags.contains('g');
+    let sticky = flags.contains('y');
+    let text = args.first().map(QmlValue::to_js_string).unwrap_or_default();
     match property {
-        "test" => {
-            let text = args.first().map(QmlValue::to_js_string).unwrap_or_default();
-            Ok(QmlValue::Bool(regex.is_match(&text)))
-        }
-        "exec" => {
-            let text = args.first().map(QmlValue::to_js_string).unwrap_or_default();
-            if let Some(caps) = regex.captures(&text) {
-                let values = caps
-                    .iter()
-                    .map(|m| {
-                        QmlValue::String(m.map(|m| m.as_str().to_string()).unwrap_or_default())
-                    })
-                    .collect();
-                Ok(QmlValue::Array(values))
+        "test" | "exec" => {
+            let last_index = map
+                .get("__last_index")
+                .and_then(QmlValue::as_f64)
+                .map(|value| value.max(0.0).trunc() as usize)
+                .unwrap_or(0);
+            let start_char = if global || sticky { last_index } else { 0 };
+            let found = regex_exec_from(&regex, &text, start_char, sticky);
+            if global || sticky {
+                let next_index = match &found {
+                    Some((start, end, _)) => {
+                        if end == start {
+                            end + 1
+                        } else {
+                            *end
+                        }
+                    }
+                    None => 0,
+                };
+                map.insert(
+                    "__last_index".to_string(),
+                    QmlValue::Number(next_index as f64),
+                );
+            }
+            if property == "test" {
+                Ok(QmlValue::Bool(found.is_some()))
             } else {
-                Ok(QmlValue::Null)
+                match found {
+                    Some((start, end, groups)) => {
+                        Ok(regex_match_values_chars(&text, start, end, &groups))
+                    }
+                    None => Ok(QmlValue::Null),
+                }
             }
         }
-        "toString" => {
-            let pattern = map.get("__regex").map(QmlValue::to_js_string).unwrap_or_default();
-            let flags = map.get("__flags").map(QmlValue::to_js_string).unwrap_or_default();
-            Ok(QmlValue::String(format!("/{pattern}/{flags}")))
+        "toString" => Ok(QmlValue::String(format!("/{pattern}/{flags}"))),
+        "compile" => {
+            if let Some(QmlValue::String(new_pattern)) = args.first() {
+                map.insert("__regex".to_string(), QmlValue::String(new_pattern.clone()));
+            }
+            if let Some(new_flags) = args.get(1) {
+                map.insert(
+                    "__flags".to_string(),
+                    QmlValue::String(new_flags.to_js_string()),
+                );
+            }
+            map.insert("__last_index".to_string(), QmlValue::Number(0.0));
+            Ok(QmlValue::Map(map.clone()))
         }
         other => Err(JsError::new(format!(
             "RegExp.{other} is not supported by MiniJs"
         ))),
     }
+}
+
+#[allow(dead_code)]
+fn call_regex_method(
+    map: &BTreeMap<String, QmlValue>,
+    property: &str,
+    args: &[QmlValue],
+    cache: &Rc<RefCell<FastMap<(String, String), Option<Rc<RustRegex>>>>>,
+) -> Result<QmlValue, JsError> {
+    let mut copy = map.clone();
+    call_regex_method_mut(&mut copy, property, args, cache)
 }
 
 fn date_ms_of(value: &QmlValue) -> Option<f64> {
@@ -4403,59 +8277,94 @@ fn js_to_int32(value: f64) -> i32 {
     }
 }
 
+fn object_own_keys(value: &QmlValue) -> Vec<String> {
+    match value {
+        QmlValue::Map(map) => {
+            let mut keys: Vec<String> = map
+                .keys()
+                .filter(|key| {
+                    !is_internal_key(key) && !map.contains_key(&non_enumerable_key(key))
+                })
+                .cloned()
+                .collect();
+            for key in map.keys() {
+                if let Some(name) = key.strip_prefix("__get:") {
+                    if map.contains_key(&non_enumerable_key(name)) {
+                        continue;
+                    }
+                    if !keys.iter().any(|existing| existing == name) {
+                        keys.push(name.to_string());
+                    }
+                }
+            }
+            keys.sort();
+            keys
+        }
+        QmlValue::Array(values) => (0..values.len()).map(|index| index.to_string()).collect(),
+        QmlValue::String(text) => (0..text.chars().count())
+            .map(|index| index.to_string())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn object_read_value(value: &QmlValue, key: &str) -> QmlValue {
+    match value {
+        QmlValue::Map(map) => map
+            .get(&getter_key(key))
+            .map(|_| QmlValue::Undefined)
+            .or_else(|| map.get(key).cloned())
+            .unwrap_or(QmlValue::Undefined),
+        QmlValue::Array(values) => key
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| values.get(index).cloned())
+            .unwrap_or(QmlValue::Undefined),
+        QmlValue::String(text) => key
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| text.chars().nth(index))
+            .map(|ch| QmlValue::String(ch.to_string()))
+            .unwrap_or(QmlValue::Undefined),
+        _ => QmlValue::Undefined,
+    }
+}
+
 fn call_object_static(
     property: &str,
     args: &[QmlValue],
 ) -> Result<QmlValue, JsError> {
-    let keys_of = |value: &QmlValue| -> Vec<QmlValue> {
-        match value {
-            QmlValue::Map(map) => map
-                .keys()
-                .map(|key| QmlValue::String(key.clone()))
-                .collect(),
-            QmlValue::Array(values) => (0..values.len())
-                .map(|index| QmlValue::String(index.to_string()))
-                .collect(),
-            QmlValue::String(text) => (0..text.chars().count())
-                .map(|index| QmlValue::String(index.to_string()))
-                .collect(),
-            _ => Vec::new(),
-        }
-    };
     let value = match property {
         "keys" | "getOwnPropertyNames" => {
-            QmlValue::Array(args.first().map(keys_of).unwrap_or_default())
+            let keys = args
+                .first()
+                .map(object_own_keys)
+                .unwrap_or_default()
+                .into_iter()
+                .map(QmlValue::String)
+                .collect();
+            QmlValue::Array(keys)
         }
         "values" => {
             let values = match args.first() {
-                Some(QmlValue::Map(map)) => map.values().cloned().collect(),
-                Some(QmlValue::Array(values)) => values.clone(),
-                _ => Vec::new(),
+                Some(value) => object_own_keys(value)
+                    .into_iter()
+                    .map(|key| object_read_value(value, &key))
+                    .collect(),
+                None => Vec::new(),
             };
             QmlValue::Array(values)
         }
         "entries" => {
             let entries = match args.first() {
-                Some(QmlValue::Map(map)) => map
-                    .iter()
-                    .map(|(key, value)| {
-                        QmlValue::Array(vec![
-                            QmlValue::String(key.clone()),
-                            value.clone(),
-                        ])
+                Some(value) => object_own_keys(value)
+                    .into_iter()
+                    .map(|key| {
+                        let entry = object_read_value(value, &key);
+                        QmlValue::Array(vec![QmlValue::String(key), entry])
                     })
                     .collect(),
-                Some(QmlValue::Array(values)) => values
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        QmlValue::Array(vec![
-                            QmlValue::String(index.to_string()),
-                            value.clone(),
-                        ])
-                    })
-                    .collect(),
-                _ => Vec::new(),
+                None => Vec::new(),
             };
             QmlValue::Array(entries)
         }
@@ -4465,6 +8374,12 @@ fn call_object_static(
                 for entry in entries {
                     if let QmlValue::Array(pair) = entry {
                         if let (Some(key), Some(value)) = (pair.first(), pair.get(1)) {
+                            map.insert(key.to_js_string(), value.clone());
+                        }
+                    } else if let QmlValue::Map(pair) = entry {
+                        if let (Some(key), Some(value)) =
+                            (pair.get("0"), pair.get("1"))
+                        {
                             map.insert(key.to_js_string(), value.clone());
                         }
                     }
@@ -4485,22 +8400,161 @@ fn call_object_static(
                 _ => BTreeMap::new(),
             };
             for source in args.iter().skip(1) {
-                if let QmlValue::Map(map) = source {
-                    for (key, value) in map {
-                        result.insert(key.clone(), value.clone());
+                match source {
+                    QmlValue::Map(map) => {
+                        for (key, value) in map {
+                            if !is_internal_key(key) {
+                                result.insert(key.clone(), value.clone());
+                            }
+                        }
+                        for key in map.keys() {
+                            if let Some(name) = key.strip_prefix("__get:") {
+                                if let Some(getter) = map.get(key) {
+                                    result.insert(getter_key(name), getter.clone());
+                                }
+                            }
+                        }
                     }
-                } else if let QmlValue::Array(values) = source {
-                    for (index, value) in values.iter().enumerate() {
-                        result.insert(index.to_string(), value.clone());
-                    }
+                    other => merge_spread_into_map(&mut result, other),
                 }
             }
             QmlValue::Map(result)
         }
         "freeze" | "seal" | "preventExtensions" => {
-            args.first().cloned().unwrap_or(QmlValue::Undefined)
+            let mut value = args.first().cloned().unwrap_or(QmlValue::Undefined);
+            if let QmlValue::Map(map) = &mut value {
+                map.insert("__frozen".to_string(), QmlValue::Bool(true));
+            }
+            value
         }
-        "create" => QmlValue::Map(BTreeMap::new()),
+        "isFrozen" | "isSealed" => QmlValue::Bool(matches!(
+            args.first(),
+            Some(QmlValue::Map(map)) if map.get("__frozen").is_some_and(QmlValue::is_truthy)
+        )),
+        "isExtensible" => QmlValue::Bool(!matches!(
+            args.first(),
+            Some(QmlValue::Map(map)) if map.get("__frozen").is_some_and(QmlValue::is_truthy)
+        )),
+        "create" => {
+            let mut map = BTreeMap::new();
+            if let Some(QmlValue::Map(proto)) = args.first() {
+                let proto_value = QmlValue::Map(proto.clone());
+                if !matches!(proto_value, QmlValue::Map(_) if proto.is_empty()) || !proto.is_empty() {
+                    map.insert("__proto_obj".to_string(), proto_value);
+                }
+            }
+            if let Some(QmlValue::Map(properties)) = args.get(1) {
+                for (key, descriptor) in properties {
+                    if let QmlValue::Map(descriptor) = descriptor {
+                        if let Some(getter) = descriptor.get("get").cloned() {
+                            map.insert(getter_key(key), getter);
+                            continue;
+                        }
+                        if let Some(setter) = descriptor.get("set").cloned() {
+                            map.insert(setter_key(key), setter);
+                            continue;
+                        }
+                        if let Some(value) = descriptor.get("value").cloned() {
+                            map.insert(key.clone(), value);
+                        }
+                    } else {
+                        map.insert(key.clone(), descriptor.clone());
+                    }
+                }
+            }
+            QmlValue::Map(map)
+        }
+        "getPrototypeOf" => match args.first() {
+            Some(QmlValue::Map(map)) => map
+                .get("__proto_obj")
+                .cloned()
+                .unwrap_or(QmlValue::Null),
+            _ => QmlValue::Null,
+        },
+        "setPrototypeOf" => {
+            let mut target = match args.first() {
+                Some(QmlValue::Map(map)) => map.clone(),
+                other => {
+                    return Ok(other.cloned().unwrap_or(QmlValue::Undefined))
+                }
+            };
+            target.remove("__proto_obj");
+            if let Some(proto @ QmlValue::Map(_)) = args.get(1) {
+                target.insert("__proto_obj".to_string(), proto.clone());
+            }
+            QmlValue::Map(target)
+        }
+        "getOwnPropertyDescriptor" => {
+            let object = args.first().cloned().unwrap_or(QmlValue::Undefined);
+            let key = args.get(1).map(QmlValue::to_js_string).unwrap_or_default();
+            match object {
+                QmlValue::Map(map) => {
+                    if let Some(getter) = map.get(&getter_key(&key)) {
+                        let mut descriptor = BTreeMap::new();
+                        descriptor.insert("get".to_string(), getter.clone());
+                        if let Some(setter) = map.get(&setter_key(&key)) {
+                            descriptor.insert("set".to_string(), setter.clone());
+                        }
+                        descriptor.insert("enumerable".to_string(), QmlValue::Bool(true));
+                        descriptor.insert("configurable".to_string(), QmlValue::Bool(true));
+                        QmlValue::Map(descriptor)
+                    } else if let Some(value) = map.get(&key) {
+                        let mut descriptor = BTreeMap::new();
+                        descriptor.insert("value".to_string(), value.clone());
+                        descriptor.insert("writable".to_string(), QmlValue::Bool(true));
+                        descriptor.insert("enumerable".to_string(), QmlValue::Bool(true));
+                        descriptor.insert("configurable".to_string(), QmlValue::Bool(true));
+                        QmlValue::Map(descriptor)
+                    } else {
+                        QmlValue::Undefined
+                    }
+                }
+                QmlValue::Array(values) => key
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| values.get(index))
+                    .map(|value| {
+                        let mut descriptor = BTreeMap::new();
+                        descriptor.insert("value".to_string(), value.clone());
+                        descriptor.insert("writable".to_string(), QmlValue::Bool(true));
+                        descriptor.insert("enumerable".to_string(), QmlValue::Bool(true));
+                        descriptor.insert("configurable".to_string(), QmlValue::Bool(true));
+                        QmlValue::Map(descriptor)
+                    })
+                    .unwrap_or(QmlValue::Undefined),
+                _ => QmlValue::Undefined,
+            }
+        }
+        "defineProperty" | "defineProperties" => {
+            let mut target = match args.first() {
+                Some(QmlValue::Map(map)) => map.clone(),
+                _ => BTreeMap::new(),
+            };
+            let key = args.get(1).map(QmlValue::to_js_string).unwrap_or_default();
+            let descriptor = args.get(2).cloned().unwrap_or(QmlValue::Undefined);
+            if let QmlValue::Map(descriptor) = descriptor {
+                let enumerable = descriptor
+                    .get("enumerable")
+                    .is_some_and(QmlValue::is_truthy);
+                if enumerable {
+                    target.remove(&non_enumerable_key(&key));
+                } else {
+                    target.insert(non_enumerable_key(&key), QmlValue::Bool(true));
+                }
+                if let Some(getter) = descriptor.get("get").cloned() {
+                    target.insert(getter_key(&key), getter);
+                }
+                if let Some(setter) = descriptor.get("set").cloned() {
+                    target.insert(setter_key(&key), setter);
+                }
+                if let Some(value) = descriptor.get("value").cloned() {
+                    target.insert(key, value);
+                }
+            } else {
+                target.insert(key, descriptor);
+            }
+            QmlValue::Map(target)
+        }
         "is" => {
             let left = args.first().cloned().unwrap_or(QmlValue::Undefined);
             let right = args.get(1).cloned().unwrap_or(QmlValue::Undefined);
@@ -4508,36 +8562,28 @@ fn call_object_static(
                 (&left, &right),
                 (QmlValue::Number(a), QmlValue::Number(b)) if a.is_nan() && b.is_nan()
             );
-            QmlValue::Bool(both_nan || left.strict_eq(&right))
+            let opposite_zero = matches!(
+                (&left, &right),
+                (QmlValue::Number(a), QmlValue::Number(b))
+                    if *a == 0.0 && *b == 0.0 && a.is_sign_negative() != b.is_sign_negative()
+            );
+            QmlValue::Bool(both_nan || (!opposite_zero && left.strict_eq(&right)))
         }
         "hasOwn" => {
             let object = args.first().cloned().unwrap_or(QmlValue::Undefined);
             let key = args.get(1).map(QmlValue::to_js_string).unwrap_or_default();
             let found = match object {
-                QmlValue::Map(map) => map.contains_key(&key),
+                QmlValue::Map(map) => {
+                    map.contains_key(&key) || map.contains_key(&getter_key(&key))
+                }
                 QmlValue::Array(values) => key
                     .parse::<usize>()
                     .is_ok_and(|index| index < values.len()),
+                QmlValue::String(text) => key == "length"
+                    || key.parse::<usize>().is_ok_and(|index| index < text.chars().count()),
                 _ => false,
             };
             QmlValue::Bool(found)
-        }
-        "defineProperty" => {
-            let mut target = match args.first() {
-                Some(QmlValue::Map(map)) => map.clone(),
-                _ => BTreeMap::new(),
-            };
-            let key = args.get(1).map(QmlValue::to_js_string).unwrap_or_default();
-            let descriptor = args.get(2).cloned().unwrap_or(QmlValue::Undefined);
-            let value = match descriptor {
-                QmlValue::Map(map) => map
-                    .get("value")
-                    .cloned()
-                    .unwrap_or(QmlValue::Undefined),
-                other => other,
-            };
-            target.insert(key, value);
-            QmlValue::Map(target)
         }
         other => {
             return Err(JsError::new(format!(
@@ -4561,7 +8607,15 @@ fn call_array_static(property: &str, args: &[QmlValue]) -> Option<QmlValue> {
                     .chars()
                     .map(|ch| QmlValue::String(ch.to_string()))
                     .collect(),
-                Some(QmlValue::Map(map)) => map.values().cloned().collect(),
+                Some(QmlValue::Map(map)) => {
+                    if let Some(QmlValue::Array(values)) = map.get("__set") {
+                        values.clone()
+                    } else if let Some(QmlValue::Array(values)) = map.get("__map") {
+                        values.clone()
+                    } else {
+                        map.values().cloned().collect()
+                    }
+                }
                 _ => Vec::new(),
             };
             Some(QmlValue::Array(values))
@@ -4572,16 +8626,122 @@ fn call_array_static(property: &str, args: &[QmlValue]) -> Option<QmlValue> {
 }
 
 fn call_builtin_value(kind: &str, args: &[QmlValue]) -> Result<QmlValue, JsError> {
+    if let Some(method) = kind.strip_prefix("Math.") {
+        return eval_math(method, args);
+    }
+    if let Some(method) = kind.strip_prefix("Object.") {
+        if matches!(method, "hasOwnProperty" | "toString" | "valueOf" | "propertyIsEnumerable") {
+            return Err(JsError::new(format!(
+                "Object.prototype.{method} must be called with a receiver"
+            )));
+        }
+        return call_object_static(method, args);
+    }
+    if let Some(method) = kind.strip_prefix("Array.") {
+        if let Some(value) = call_array_static(method, args) {
+            return Ok(value);
+        }
+        return Err(JsError::new(format!(
+            "Array.{method} is not supported by MiniJs"
+        )));
+    }
+    if let Some(method) = kind.strip_prefix("Number.") {
+        return match method {
+            "isFinite" => Ok(QmlValue::Bool(
+                args.first()
+                    .and_then(QmlValue::as_f64)
+                    .is_some_and(f64::is_finite),
+            )),
+            "isInteger" => Ok(QmlValue::Bool(
+                args.first()
+                    .and_then(QmlValue::as_f64)
+                    .is_some_and(|value| value.is_finite() && value.fract() == 0.0),
+            )),
+            "isSafeInteger" => Ok(QmlValue::Bool(
+                args.first()
+                    .and_then(QmlValue::as_f64)
+                    .is_some_and(|value| {
+                        value.is_finite()
+                            && value.fract() == 0.0
+                            && value.abs() <= 9_007_199_254_740_991.0
+                    }),
+            )),
+            "isNaN" => Ok(QmlValue::Bool(matches!(
+                args.first(),
+                Some(QmlValue::Number(value)) if value.is_nan()
+            ))),
+            "parseInt" => Ok(QmlValue::Number(js_parse_int(args))),
+            "parseFloat" => Ok(QmlValue::Number(js_parse_float(args))),
+            other => Err(JsError::new(format!(
+                "Number.{other} is not supported by MiniJs"
+            ))),
+        };
+    }
+    if let Some(method) = kind.strip_prefix("String.") {
+        return match method {
+            "fromCharCode" => Ok(QmlValue::String(
+                args.iter()
+                    .map(QmlValue::to_number_js)
+                    .map(|code| {
+                        char::from_u32((code as i64 & 0xffff) as u32).unwrap_or('\u{fffd}')
+                    })
+                    .collect(),
+            )),
+            "fromCodePoint" => Ok(QmlValue::String(
+                args.iter()
+                    .filter_map(|arg| arg.as_f64())
+                    .filter_map(|code| char::from_u32(code as u32))
+                    .collect(),
+            )),
+            other => Err(JsError::new(format!(
+                "String.{other} is not supported by MiniJs"
+            ))),
+        };
+    }
+    if let Some(method) = kind.strip_prefix("JSON.") {
+        return match method {
+            "stringify" => {
+                let value = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                json_stringify_value(&value, args.get(2).map(QmlValue::to_js_string).as_deref())
+            }
+            "parse" => json_parse(&args.first().map(QmlValue::to_js_string).unwrap_or_default()),
+            other => Err(JsError::new(format!(
+                "JSON.{other} is not supported by MiniJs"
+            ))),
+        };
+    }
+    if let Some(method) = kind.strip_prefix("Date.") {
+        return match method {
+            "UTC" => Ok(QmlValue::Number(date_utc_from_args(args))),
+            "parse" => Ok(QmlValue::Number(
+                parse_iso_date_ms(&args.first().map(QmlValue::to_js_string).unwrap_or_default())
+                    .unwrap_or(f64::NAN),
+            )),
+            other => Err(JsError::new(format!(
+                "Date.{other} is not supported by MiniJs"
+            ))),
+        };
+    }
+    if kind.starts_with("console.") {
+        return Ok(QmlValue::Undefined);
+    }
     match kind {
         "hasOwnProperty" => {
             let key = args.first().map(QmlValue::to_js_string).unwrap_or_default();
             Ok(QmlValue::Bool(key == "length"))
         }
         "toString" => Ok(QmlValue::String("[object Object]".into())),
+        "valueOf" => Ok(QmlValue::Map(BTreeMap::new())),
         "function" | "noop" => Ok(QmlValue::Undefined),
-        other => Err(JsError::new(format!(
-            "built-in function {other} is not callable in this context"
-        ))),
+        "Error.toString" => Ok(QmlValue::String("[object Error]".into())),
+        other => {
+            if let Some(value) = builtin_call(other, args, 0.0) {
+                return Ok(value);
+            }
+            Err(JsError::new(format!(
+                "built-in function {other} is not callable in this context"
+            )))
+        }
     }
 }
 
@@ -4595,6 +8755,63 @@ fn next_pseudo_random() -> f64 {
     ((x >> 11) as f64) / ((1u64 << 53) as f64)
 }
 
+fn js_normalize_string(value: &str, form: &str) -> String {
+    if !matches!(form, "NFD" | "NFKD") {
+        return value.to_string();
+    }
+    let mut out = String::new();
+    for ch in value.chars() {
+        match ch {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => { out.push('a'); out.push('\u{0301}'); }
+            'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => { out.push('A'); out.push('\u{0301}'); }
+            'é' | 'è' | 'ê' | 'ë' => { out.push('e'); out.push('\u{0301}'); }
+            'É' | 'È' | 'Ê' | 'Ë' => { out.push('E'); out.push('\u{0301}'); }
+            'í' | 'ì' | 'î' | 'ï' => { out.push('i'); out.push('\u{0301}'); }
+            'Í' | 'Ì' | 'Î' | 'Ï' => { out.push('I'); out.push('\u{0301}'); }
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => { out.push('o'); out.push('\u{0301}'); }
+            'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => { out.push('O'); out.push('\u{0301}'); }
+            'ú' | 'ù' | 'û' | 'ü' => { out.push('u'); out.push('\u{0301}'); }
+            'Ú' | 'Ù' | 'Û' | 'Ü' => { out.push('U'); out.push('\u{0301}'); }
+            'ñ' => { out.push('n'); out.push('\u{0303}'); }
+            'Ñ' => { out.push('N'); out.push('\u{0303}'); }
+            'ç' => { out.push('c'); out.push('\u{0327}'); }
+            'Ç' => { out.push('C'); out.push('\u{0327}'); }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn expand_string_replacement(template: &str, matched: &str, offset: usize, original: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = template.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                '$' => { out.push('$'); i += 2; continue; }
+                '&' => { out.push_str(matched); i += 2; continue; }
+                '`' => {
+                    let end = char_to_byte(original, offset);
+                    out.push_str(&original[..end]);
+                    i += 2;
+                    continue;
+                }
+                '\'' => {
+                    let start = char_to_byte(original, offset + matched.chars().count());
+                    out.push_str(&original[start..]);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 fn call_string_method(
     value: &str,
     method: &str,
@@ -4602,6 +8819,13 @@ fn call_string_method(
     cache: &Rc<RefCell<FastMap<(String, String), Option<Rc<RustRegex>>>>>,
 ) -> Result<QmlValue, JsError> {
     let chars = || value.chars().collect::<Vec<char>>();
+    let arg_amount = |index: usize, default: f64| -> f64 {
+        args.get(index)
+            .filter(|arg| !matches!(arg, QmlValue::Undefined))
+            .map(QmlValue::to_number_js)
+            .filter(|number| !number.is_nan())
+            .unwrap_or(default)
+    };
     let arg_str = |index: usize| -> std::borrow::Cow<'_, str> {
         match args.get(index) {
             Some(QmlValue::String(text)) => std::borrow::Cow::Borrowed(text.as_str()),
@@ -4609,113 +8833,228 @@ fn call_string_method(
             None => std::borrow::Cow::Borrowed("undefined"),
         }
     };
+    let limit_of = || -> Option<usize> {
+        args.last()
+            .filter(|_| args.len() >= 2 || method == "split")
+            .and_then(|arg| match arg {
+                QmlValue::Undefined => None,
+                other => {
+                    let number = other.to_number_js();
+                    if number.is_nan() {
+                        Some(0)
+                    } else if number <= 0.0 {
+                        Some(0)
+                    } else if number.is_infinite() {
+                        None
+                    } else {
+                        Some(number.trunc() as usize)
+                    }
+                }
+            })
+    };
+    // `split` has its own limit at index 1; other methods do not.
+    let split_limit = if method == "split" {
+        args.get(1).and_then(|arg| match arg {
+            QmlValue::Undefined => None,
+            other => {
+                let number = other.to_number_js();
+                if number.is_nan() || number <= 0.0 {
+                    Some(0)
+                } else if number.is_infinite() {
+                    None
+                } else {
+                    Some(number.trunc() as usize)
+                }
+            }
+        })
+    } else {
+        None
+    };
+    let _ = limit_of;
     let result = match method {
         "trim" => QmlValue::String(value.trim().to_string()),
-        "trimStart" => QmlValue::String(value.trim_start().to_string()),
-        "trimEnd" => QmlValue::String(value.trim_end().to_string()),
-        "toLowerCase" => QmlValue::String(value.to_lowercase()),
-        "toUpperCase" => QmlValue::String(value.to_uppercase()),
-        "includes" => QmlValue::Bool(value.contains(arg_str(0).as_ref())),
-        "startsWith" => QmlValue::Bool(value.starts_with(arg_str(0).as_ref())),
-        "endsWith" => QmlValue::Bool(value.ends_with(arg_str(0).as_ref())),
+        "trimStart" | "trimLeft" => QmlValue::String(value.trim_start().to_string()),
+        "trimEnd" | "trimRight" => QmlValue::String(value.trim_end().to_string()),
+        "toLowerCase" | "toLocaleLowerCase" => QmlValue::String(value.to_lowercase()),
+        "toUpperCase" | "toLocaleUpperCase" => QmlValue::String(value.to_uppercase()),
+        "includes" => {
+            let needle = arg_str(0).into_owned();
+            let from = arg_amount(1, 0.0).max(0.0).trunc() as usize;
+            let all = chars();
+            let hay: String = all.iter().skip(from.min(all.len())).collect();
+            QmlValue::Bool(hay.contains(needle.as_str()))
+        }
+        "startsWith" => {
+            let needle = arg_str(0).into_owned();
+            let from = arg_amount(1, 0.0).max(0.0).trunc() as usize;
+            let all = chars();
+            let hay: String = all.iter().skip(from.min(all.len())).collect();
+            QmlValue::Bool(hay.starts_with(needle.as_str()))
+        }
+        "endsWith" => {
+            let needle = arg_str(0).into_owned();
+            let all = chars();
+            let end = match args.get(1) {
+                Some(QmlValue::Undefined) | None => all.len(),
+                Some(other) => other.to_number_js().max(0.0).min(all.len() as f64) as usize,
+            };
+            let hay: String = all.iter().take(end).collect();
+            QmlValue::Bool(hay.ends_with(needle.as_str()))
+        }
         "indexOf" => {
             let needle = arg_str(0).into_owned();
-            let from = args
-                .get(1)
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.max(0.0) as usize)
-                .unwrap_or(0);
-            if from == 0 {
-                match value.find(needle.as_str()) {
-                    Some(byte_index) => {
-                        QmlValue::Number(value[..byte_index].chars().count() as f64)
-                    }
-                    None => QmlValue::Number(-1.0),
-                }
+            let all = chars();
+            let from = arg_amount(1, 0.0);
+            let from = if from < 0.0 { 0 } else { from.trunc() as usize };
+            if from >= all.len() && !needle.is_empty() {
+                QmlValue::Number(-1.0)
             } else {
-                let chars = chars();
-                if from >= chars.len() {
-                    QmlValue::Number(-1.0)
-                } else {
-                    let hay: String = chars.iter().skip(from).collect();
-                    match hay.find(needle.as_str()) {
-                        Some(byte_index) => {
-                            let char_index = hay[..byte_index].chars().count() + from;
-                            QmlValue::Number(char_index as f64)
-                        }
-                        None => QmlValue::Number(-1.0),
-                    }
+                let start_byte = char_to_byte(value, from);
+                match value[start_byte..].find(needle.as_str()) {
+                    Some(byte_index) => QmlValue::Number(
+                        (from + value[start_byte..start_byte + byte_index].chars().count()) as f64
+                    ),
+                    None => QmlValue::Number(-1.0),
                 }
             }
         }
         "lastIndexOf" => {
             let needle = arg_str(0).into_owned();
-            match value.rfind(needle.as_str()) {
-                Some(byte_index) => {
-                    QmlValue::Number(value[..byte_index].chars().count() as f64)
+            let all = chars();
+            let max_from = match args.get(1) {
+                Some(QmlValue::Undefined) | None => all.len(),
+                Some(other) => {
+                    let value = other.to_number_js();
+                    if value.is_nan() { 0 } else if value < 0.0 { 0 } else if value.is_infinite() { all.len() } else { (value.trunc() as usize).min(all.len()) }
                 }
-                None => QmlValue::Number(-1.0),
-            }
-        }
-        "slice" | "substring" => {
-            let chars = chars();
-            let len = chars.len() as i64;
-            let normalize = |raw: i64, allow_negative: bool| -> usize {
-                let mut index = raw;
-                if allow_negative && index < 0 {
-                    index = (len + index).max(0);
-                }
-                index.clamp(0, len) as usize
             };
+            let mut found = -1.0;
+            for index in 0..=all.len() {
+                if index > max_from {
+                    break;
+                }
+                let byte_index = char_to_byte(value, index);
+                if value[byte_index..].starts_with(needle.as_str()) {
+                    found = index as f64;
+                }
+            }
+            QmlValue::Number(found)
+        }
+        "slice" | "substring" | "substr" => {
+            let all = chars();
+            let len = all.len() as i64;
             let start_raw = args
                 .first()
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.trunc() as i64)
-                .unwrap_or(0);
-            let end_raw = args
-                .get(1)
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.trunc() as i64)
-                .unwrap_or(len);
-            let allow_negative = method == "slice";
-            let start = normalize(start_raw, allow_negative);
-            let end = normalize(end_raw, allow_negative);
-            let (start, end) = if method == "substring" && start > end {
-                (end, start)
+                .filter(|arg| !matches!(arg, QmlValue::Undefined))
+                .map(QmlValue::to_number_js)
+                .unwrap_or(0.0);
+            let start_raw = if start_raw.is_nan() { 0 } else { start_raw.trunc() as i64 };
+            if method == "substr" {
+                let mut start = start_raw;
+                if start < 0 {
+                    start = (len + start).max(0);
+                }
+                start = start.clamp(0, len);
+                let count = match args.get(1) {
+                    Some(QmlValue::Undefined) | None => len - start,
+                    Some(other) => {
+                        let value = other.to_number_js();
+                        if value.is_nan() { 0 } else { value.trunc().max(0.0) as i64 }
+                    }
+                };
+                let end = (start + count).min(len);
+                QmlValue::String(all[start as usize..end as usize].iter().collect())
             } else {
-                (start, end)
-            };
-            let text: String = if start < end {
-                chars[start..end].iter().collect()
-            } else {
-                String::new()
-            };
-            QmlValue::String(text)
+                let normalize = |raw: i64, allow_negative: bool| -> usize {
+                    let mut index = raw;
+                    if allow_negative && index < 0 {
+                        index = (len + index).max(0);
+                    }
+                    index.clamp(0, len) as usize
+                };
+                let end_raw = match args.get(1) {
+                    Some(QmlValue::Undefined) | None => len,
+                    Some(other) => {
+                        let value = other.to_number_js();
+                        if value.is_nan() { 0 } else { value.trunc() as i64 }
+                    }
+                };
+                let allow_negative = method == "slice";
+                let start = normalize(start_raw, allow_negative);
+                let end = normalize(end_raw, allow_negative);
+                let (start, end) = if method == "substring" && start > end {
+                    (end, start)
+                } else {
+                    (start, end)
+                };
+                let text: String = if start < end {
+                    all[start..end].iter().collect()
+                } else {
+                    String::new()
+                };
+                QmlValue::String(text)
+            }
         }
         "split" => {
-            if let Some(QmlValue::Map(map)) = args.first() {
+            let limit = split_limit.unwrap_or(usize::MAX);
+            if limit == 0 {
+                QmlValue::Array(Vec::new())
+            } else if let Some(QmlValue::Map(map)) = args.first() {
                 if map.contains_key("__regex") {
                     if let Some(regex) = regex_from_qml(map, cache) {
-                        QmlValue::Array(
-                            regex
-                                .split(value)
-                                .map(|part| QmlValue::String(part.to_string()))
-                                .collect(),
-                        )
+                        let mut parts: Vec<QmlValue> = Vec::new();
+                        let mut last_char = 0usize;
+                        let mut search_char = 0usize;
+                        let total_chars = value.chars().count();
+                        while search_char <= total_chars && parts.len() < limit {
+                            let Some((start, end, groups)) = regex_exec_from(&regex, value, search_char, false) else { break };
+                            if start == end && start == last_char && search_char > 0 {
+                                if search_char >= total_chars { break; }
+                                search_char += 1;
+                                continue;
+                            }
+                            let start_byte = char_to_byte(value, start);
+                            let last_byte = char_to_byte(value, last_char);
+                            parts.push(QmlValue::String(value[last_byte..start_byte].to_string()));
+                            for group in groups {
+                                if parts.len() >= limit { break; }
+                                parts.push(match group {
+                                    Some(text) => QmlValue::String(text),
+                                    None => QmlValue::Undefined,
+                                });
+                            }
+                            last_char = end;
+                            search_char = if end == start { start + 1 } else { end };
+                        }
+                        if parts.len() < limit {
+                            let last_byte = char_to_byte(value, last_char);
+                            parts.push(QmlValue::String(value[last_byte..].to_string()));
+                        }
+                        QmlValue::Array(parts)
                     } else {
                         QmlValue::Array(vec![QmlValue::String(value.to_string())])
                     }
                 } else {
-                    QmlValue::Array(vec![QmlValue::String(value.to_string())])
+                    let needle = arg_str(0).into_owned();
+                    let mut out: Vec<QmlValue> = value
+                        .split(needle.as_str())
+                        .take(limit)
+                        .map(|part| QmlValue::String(part.to_string()))
+                        .collect();
+                    if out.is_empty() && limit > 0 {
+                        out.push(QmlValue::String(value.to_string()));
+                    }
+                    QmlValue::Array(out)
                 }
             } else if args.is_empty() || matches!(args.first(), Some(QmlValue::Undefined)) {
                 QmlValue::Array(vec![QmlValue::String(value.to_string())])
             } else {
-                let separator = arg_str(0);
+                let separator = arg_str(0).into_owned();
                 if separator.is_empty() {
                     QmlValue::Array(
                         value
                             .chars()
+                            .take(limit)
                             .map(|ch| QmlValue::String(ch.to_string()))
                             .collect(),
                     )
@@ -4723,6 +9062,7 @@ fn call_string_method(
                     QmlValue::Array(
                         value
                             .split(separator.as_ref() as &str)
+                            .take(limit)
                             .map(|part| QmlValue::String(part.to_string()))
                             .collect(),
                     )
@@ -4730,38 +9070,37 @@ fn call_string_method(
             }
         }
         "charAt" => {
-            let chars = chars();
-            let index = args
-                .first()
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.trunc() as i64)
-                .unwrap_or(0);
+            let all = chars();
+            let index = arg_amount(0, 0.0).trunc() as i64;
             let text = if index >= 0 {
-                chars
-                    .get(index as usize)
-                    .map(|ch| ch.to_string())
-                    .unwrap_or_default()
+                all.get(index as usize).map(|ch| ch.to_string()).unwrap_or_default()
             } else {
                 String::new()
             };
             QmlValue::String(text)
         }
         "charCodeAt" => {
-            let chars = chars();
-            let index = args
-                .first()
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.trunc() as i64)
-                .unwrap_or(0);
+            let all = chars();
+            let index = arg_amount(0, 0.0).trunc() as i64;
             let code = if index >= 0 {
-                chars
-                    .get(index as usize)
-                    .map(|ch| *ch as u32 as f64)
-                    .unwrap_or(f64::NAN)
+                all.get(index as usize).map(|ch| *ch as u32 as f64).unwrap_or(f64::NAN)
             } else {
                 f64::NAN
             };
             QmlValue::Number(code)
+        }
+        "codePointAt" => {
+            let all = chars();
+            let index = arg_amount(0, 0.0).trunc() as i64;
+            let code = if index >= 0 {
+                all.get(index as usize).map(|ch| *ch as u32 as f64)
+            } else {
+                None
+            };
+            match code {
+                Some(code) => QmlValue::Number(code),
+                None => QmlValue::Undefined,
+            }
         }
         "toString" | "valueOf" => QmlValue::String(value.to_string()),
         "concat" => {
@@ -4772,15 +9111,11 @@ fn call_string_method(
             QmlValue::String(text)
         }
         "repeat" => {
-            let count = args
-                .first()
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.max(0.0).trunc() as usize)
-                .unwrap_or(0);
+            let count = arg_amount(0, 0.0).max(0.0).trunc() as usize;
             QmlValue::String(value.repeat(count.min(10_000)))
         }
         "replace" | "replaceAll" => {
-            let replacement = arg_str(1).into_owned();
+            let replacement = args.get(1).map(QmlValue::to_js_string).unwrap_or_else(|| "undefined".to_string());
             if let Some(QmlValue::Map(map)) = args.first() {
                 if map.contains_key("__regex") {
                     if let Some(regex) = regex_from_qml(map, cache) {
@@ -4808,24 +9143,72 @@ fn call_string_method(
             }
             let search = arg_str(0).into_owned();
             if method == "replaceAll" {
-                QmlValue::String(value.replace(&search, &replacement))
+                let mut out = String::new();
+                let mut rest = value;
+                let mut offset = 0usize;
+                if search.is_empty() {
+                    for (idx, ch) in value.char_indices() {
+                        out.push_str(&expand_string_replacement(&replacement, "", offset, value));
+                        out.push(ch);
+                        offset += 1;
+                        let _ = idx;
+                    }
+                    out.push_str(&expand_string_replacement(&replacement, "", offset, value));
+                } else {
+                    while let Some(index) = rest.find(search.as_str()) {
+                        out.push_str(&rest[..index]);
+                        out.push_str(&expand_string_replacement(&replacement, search.as_str(), offset, value));
+                        rest = &rest[index + search.len()..];
+                        offset += rest[..0].chars().count();
+                        offset += search.chars().count();
+                    }
+                    out.push_str(rest);
+                }
+                QmlValue::String(out)
+            } else if let Some(index) = value.find(search.as_str()) {
+                let offset = value[..index].chars().count();
+                let mut out = String::new();
+                out.push_str(&value[..index]);
+                out.push_str(&expand_string_replacement(&replacement, search.as_str(), offset, value));
+                out.push_str(&value[index + search.len()..]);
+                QmlValue::String(out)
             } else {
-                QmlValue::String(value.replacen(&search, &replacement, 1))
+                QmlValue::String(value.to_string())
             }
         }
         "match" => {
             if let Some(QmlValue::Map(map)) = args.first() {
-                if let Some(regex) = regex_from_qml(map, cache) {
-                    if let Some(caps) = regex.captures(value) {
-                        QmlValue::Array(
-                            caps.iter()
-                                .map(|m| {
-                                    QmlValue::String(
-                                        m.map(|m| m.as_str().to_string()).unwrap_or_default(),
-                                    )
-                                })
-                                .collect(),
-                        )
+                if map.contains_key("__regex") {
+                    if let Some(regex) = regex_from_qml(map, cache) {
+                        let global = map
+                            .get("__flags")
+                            .map(|flags| flags.to_js_string().contains('g'))
+                            .unwrap_or(false);
+                        if global {
+                            let mut matches = Vec::new();
+                            let mut search_char = 0usize;
+                            let total_chars = value.chars().count();
+                            while search_char <= total_chars {
+                                let Some((start, end, _)) = regex_exec_from(&regex, value, search_char, false) else { break };
+                                let start_byte = char_to_byte(value, start);
+                                let end_byte = char_to_byte(value, end);
+                                matches.push(QmlValue::String(value[start_byte..end_byte].to_string()));
+                                search_char = if end == start { end + 1 } else { end };
+                                if end == start && end >= total_chars { break; }
+                            }
+                            if matches.is_empty() {
+                                QmlValue::Null
+                            } else {
+                                QmlValue::Array(matches)
+                            }
+                        } else {
+                            match regex_exec_from(&regex, value, 0, false) {
+                                Some((start, end, groups)) => {
+                                    regex_match_values_chars(value, start, end, &groups)
+                                }
+                                None => QmlValue::Null,
+                            }
+                        }
                     } else {
                         QmlValue::Null
                     }
@@ -4834,21 +9217,62 @@ fn call_string_method(
                 }
             } else {
                 let needle = arg_str(0).into_owned();
-                if value.find(&needle).is_some() {
-                    QmlValue::Array(vec![QmlValue::String(needle)])
+                if let Some(index) = value.find(&needle) {
+                    if needle.is_empty() {
+                        QmlValue::Array(vec![QmlValue::String(String::new())])
+                    } else {
+                        let _ = index;
+                        QmlValue::Array(vec![QmlValue::String(needle)])
+                    }
                 } else {
                     QmlValue::Null
                 }
             }
         }
+        "matchAll" => {
+            if let Some(QmlValue::Map(map)) = args.first() {
+                if map.contains_key("__regex") {
+                    if let Some(regex) = regex_from_qml(map, cache) {
+                        let mut out = Vec::new();
+                        let mut search_char = map
+                            .get("__last_index")
+                            .and_then(QmlValue::as_f64)
+                            .map(|value| value.max(0.0).trunc() as usize)
+                            .unwrap_or(0);
+                        let total_chars = value.chars().count();
+                        loop {
+                            let Some((start, end, groups)) = regex_exec_from(&regex, value, search_char, false) else { break };
+                            out.push(regex_match_values_chars(value, start, end, &groups));
+                            search_char = if end == start { end + 1 } else { end };
+                            if end == start && end >= total_chars { break; }
+                            if search_char > total_chars { break; }
+                        }
+                        QmlValue::Array(out)
+                    } else {
+                        QmlValue::Array(Vec::new())
+                    }
+                } else {
+                    QmlValue::Array(Vec::new())
+                }
+            } else {
+                let needle = arg_str(0).into_owned();
+                let mut out = Vec::new();
+                let mut cursor = 0usize;
+                while let Some(relative) = value[cursor..].find(&needle) {
+                    let start = cursor + relative;
+                    out.push(QmlValue::Array(vec![QmlValue::String(needle.clone())]));
+                    cursor = if needle.is_empty() { start + 1 } else { start + needle.len() };
+                    if cursor > value.len() { break; }
+                }
+                QmlValue::Array(out)
+            }
+        }
         "search" => {
             if let Some(QmlValue::Map(map)) = args.first() {
                 if let Some(regex) = regex_from_qml(map, cache) {
-                    if let Some(m) = regex.find(value) {
-                        let idx = value[..m.start()].chars().count() as f64;
-                        QmlValue::Number(idx)
-                    } else {
-                        QmlValue::Number(-1.0)
+                    match regex_exec_from(&regex, value, 0, false) {
+                        Some((start, _, _)) => QmlValue::Number(start as f64),
+                        None => QmlValue::Number(-1.0),
                     }
                 } else {
                     QmlValue::Number(-1.0)
@@ -4864,13 +9288,9 @@ fn call_string_method(
             }
         }
         "padStart" | "padEnd" => {
-            let width = args
-                .first()
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.max(0.0) as usize)
-                .unwrap_or(0);
+            let width = arg_amount(0, 0.0).max(0.0) as usize;
             let fill = if args.len() > 1 {
-                arg_str(1).into_owned()
+                args[1].to_js_string()
             } else {
                 " ".to_string()
             };
@@ -4896,42 +9316,20 @@ fn call_string_method(
                 std::cmp::Ordering::Greater => 1.0,
             })
         }
-        "substr" => {
-            let chars = chars();
-            let len = chars.len() as i64;
-            let mut start = args
-                .first()
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.trunc() as i64)
-                .unwrap_or(0);
-            if start < 0 {
-                start = (len + start).max(0);
-            }
-            start = start.clamp(0, len);
-            let count = args
-                .get(1)
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.trunc().max(0.0) as usize)
-                .unwrap_or((len - start) as usize);
-            let end = (start as usize + count).min(chars.len());
-            QmlValue::String(chars[start as usize..end].iter().collect())
-        }
-        "trimLeft" => QmlValue::String(value.trim_start().to_string()),
-        "trimRight" => QmlValue::String(value.trim_end().to_string()),
         "at" => {
-            let chars = chars();
-            let len = chars.len() as i64;
-            let index = args
-                .first()
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.trunc() as i64)
-                .unwrap_or(0);
+            let all = chars();
+            let len = all.len() as i64;
+            let index = arg_amount(0, 0.0).trunc() as i64;
             let index = if index < 0 { len + index } else { index };
             if index >= 0 && index < len {
-                QmlValue::String(chars[index as usize].to_string())
+                QmlValue::String(all[index as usize].to_string())
             } else {
                 QmlValue::Undefined
             }
+        }
+        "normalize" => {
+            let form = arg_str(0).into_owned();
+            QmlValue::String(js_normalize_string(value, &form))
         }
         other => {
             return Err(JsError::new(format!(
@@ -4970,8 +9368,9 @@ fn mutate_array_in_place(
             let len = values.len() as i64;
             let start_raw = args
                 .first()
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.trunc() as i64)
+                .filter(|value| !matches!(value, QmlValue::Undefined))
+                .map(QmlValue::to_number_js)
+                .map(|v| if v.is_nan() { 0 } else { v.trunc() as i64 })
                 .unwrap_or(0);
             let start = if start_raw < 0 {
                 (len + start_raw).max(0) as usize
@@ -4980,8 +9379,9 @@ fn mutate_array_in_place(
             };
             let delete_count = if args.len() >= 2 {
                 args.get(1)
-                    .and_then(QmlValue::as_f64)
-                    .map(|v| v.trunc().max(0.0) as usize)
+                    .filter(|value| !matches!(value, QmlValue::Undefined))
+                    .map(QmlValue::to_number_js)
+                    .map(|v| if v.is_nan() { 0 } else { v.trunc().max(0.0) as usize })
                     .unwrap_or(0)
             } else {
                 values.len().saturating_sub(start)
@@ -4998,9 +9398,64 @@ fn mutate_array_in_place(
             Ok(QmlValue::Array(values.clone()))
         }
         "sort" => {
-            // Default lexicographic sort; comparator callbacks are handled in
-            // call_array_method when possible.
-            values.sort_by(|a, b| a.to_js_string().cmp(&b.to_js_string()));
+            if let Some(callback) = args.first().cloned() {
+                if matches!(callback, QmlValue::Function(_)) {
+                    return Err(JsError::new("sort callback requires interpreter"));
+                }
+            }
+            values.sort_by(|a, b| {
+                let a = match a {
+                    QmlValue::Null | QmlValue::Undefined => String::new(),
+                    other => other.to_js_string(),
+                };
+                let b = match b {
+                    QmlValue::Null | QmlValue::Undefined => String::new(),
+                    other => other.to_js_string(),
+                };
+                a.cmp(&b)
+            });
+            Ok(QmlValue::Array(values.clone()))
+        }
+        "fill" => {
+            let fill = args.first().cloned().unwrap_or(QmlValue::Undefined);
+            let len = values.len() as i64;
+            let start = match args.get(1) {
+                Some(QmlValue::Undefined) | None => 0usize,
+                Some(other) => {
+                    let mut i = other.to_number_js().trunc() as i64;
+                    if i < 0 { i = (len + i).max(0); }
+                    i.clamp(0, len) as usize
+                }
+            };
+            let end = match args.get(2) {
+                Some(QmlValue::Undefined) | None => values.len(),
+                Some(other) => {
+                    let mut i = other.to_number_js().trunc() as i64;
+                    if i < 0 { i = (len + i).max(0); }
+                    i.clamp(0, len) as usize
+                }
+            };
+            for index in start..end.min(values.len()) {
+                values[index] = fill.clone();
+            }
+            Ok(QmlValue::Array(values.clone()))
+        }
+        "copyWithin" => {
+            let len = values.len() as i64;
+            let normalize = |raw: f64| -> usize {
+                let mut i = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
+                if i < 0 { i = (len + i).max(0); }
+                i.clamp(0, len) as usize
+            };
+            let target = normalize(args.first().map(QmlValue::to_number_js).unwrap_or(0.0));
+            let start = normalize(args.get(1).map(QmlValue::to_number_js).unwrap_or(0.0));
+            let end = normalize(args.get(2).map(QmlValue::to_number_js).unwrap_or(len as f64));
+            let copied: Vec<QmlValue> = values[start..end.min(values.len())].to_vec();
+            let max = values.len().saturating_sub(target);
+            let count = copied.len().min(max);
+            for (offset, item) in copied.into_iter().take(count).enumerate() {
+                values[target + offset] = item;
+            }
             Ok(QmlValue::Array(values.clone()))
         }
         other => Err(JsError::new(format!(
@@ -5046,16 +9501,69 @@ fn call_array_method(
         }
         "indexOf" => {
             let needle = args.first().cloned().unwrap_or(QmlValue::Undefined);
-            let position = values
-                .iter()
-                .position(|value| value.strict_eq(&needle))
-                .map(|index| index as f64)
-                .unwrap_or(-1.0);
+            let len = values.len() as i64;
+            let from = match args.get(1) {
+                Some(QmlValue::Undefined) | None => 0i64,
+                Some(other) => {
+                    let value = other.to_number_js();
+                    if value.is_nan() { 0 } else if value < 0.0 { (len + value.trunc() as i64).max(0) } else { (value.trunc() as i64).min(len) }
+                }
+            };
+            let position = if from >= len {
+                -1.0
+            } else {
+                values[from as usize..]
+                    .iter()
+                    .position(|value| value.strict_eq(&needle))
+                    .map(|index| (from as usize + index) as f64)
+                    .unwrap_or(-1.0)
+            };
             QmlValue::Number(position)
+        }
+        "lastIndexOf" => {
+            let needle = args.first().cloned().unwrap_or(QmlValue::Undefined);
+            let len = values.len() as i64;
+            let from = match args.get(1) {
+                Some(QmlValue::Undefined) | None => len - 1,
+                Some(other) => {
+                    let value = other.to_number_js();
+                    if value.is_nan() { 0 } else if value < 0.0 { len + value.trunc() as i64 } else { (value.trunc() as i64).min(len - 1) }
+                }
+            };
+            let mut found = -1.0;
+            let mut index = from.min(len - 1);
+            while index >= 0 {
+                if values[index as usize].strict_eq(&needle) {
+                    found = index as f64;
+                    break;
+                }
+                index -= 1;
+            }
+            QmlValue::Number(found)
         }
         "includes" => {
             let needle = args.first().cloned().unwrap_or(QmlValue::Undefined);
-            QmlValue::Bool(values.iter().any(|value| value.strict_eq(&needle)))
+            let len = values.len() as i64;
+            let from = match args.get(1) {
+                Some(QmlValue::Undefined) | None => 0i64,
+                Some(other) => {
+                    let value = other.to_number_js();
+                    if value.is_nan() { 0 } else if value < 0.0 { (len + value.trunc() as i64).max(0) } else { value.trunc() as i64 }
+                }
+            };
+            let same = |a: &QmlValue, b: &QmlValue| -> bool {
+                if let (QmlValue::Number(x), QmlValue::Number(y)) = (a, b) {
+                    x == y || (x.is_nan() && y.is_nan())
+                } else {
+                    a.strict_eq(b)
+                }
+            };
+            let found = if from < 0 || from >= len {
+                false
+            } else {
+                values[from as usize..].iter().any(|value| same(value, &needle))
+            };
+            QmlValue::Bool(found)
         }
         "slice" => {
             let len = values.len() as i64;
@@ -5068,14 +9576,16 @@ fn call_array_method(
             };
             let start = normalize(
                 args.first()
-                    .and_then(QmlValue::as_f64)
-                    .map(|v| v.trunc() as i64)
+                    .filter(|arg| !matches!(arg, QmlValue::Undefined))
+                    .map(QmlValue::to_number_js)
+                    .map(|v| if v.is_nan() { 0 } else { v.trunc() as i64 })
                     .unwrap_or(0),
             );
             let end = normalize(
                 args.get(1)
-                    .and_then(QmlValue::as_f64)
-                    .map(|v| v.trunc() as i64)
+                    .filter(|arg| !matches!(arg, QmlValue::Undefined))
+                    .map(QmlValue::to_number_js)
+                    .map(|v| if v.is_nan() { 0 } else { v.trunc() as i64 })
                     .unwrap_or(len),
             );
             if start < end {
@@ -5098,8 +9608,9 @@ fn call_array_method(
             let len = values.len() as i64;
             let index = args
                 .first()
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.trunc() as i64)
+                .filter(|arg| !matches!(arg, QmlValue::Undefined))
+                .map(QmlValue::to_number_js)
+                .map(|v| if v.is_nan() { 0 } else { v.trunc() as i64 })
                 .unwrap_or(0);
             let index = if index < 0 { len + index } else { index };
             if index >= 0 && index < len {
@@ -5108,7 +9619,7 @@ fn call_array_method(
                 QmlValue::Undefined
             }
         }
-        "toString" => QmlValue::String(
+        "toString" | "toLocaleString" => QmlValue::String(
             values
                 .iter()
                 .map(|value| match value {
@@ -5123,23 +9634,21 @@ fn call_array_method(
             let len = values.len() as i64;
             let start = args
                 .get(1)
+                .filter(|arg| !matches!(arg, QmlValue::Undefined))
                 .and_then(QmlValue::as_f64)
                 .map(|v| {
                     let mut i = v.trunc() as i64;
-                    if i < 0 {
-                        i = (len + i).max(0);
-                    }
+                    if i < 0 { i = (len + i).max(0); }
                     i.clamp(0, len) as usize
                 })
                 .unwrap_or(0);
             let end = args
                 .get(2)
+                .filter(|arg| !matches!(arg, QmlValue::Undefined))
                 .and_then(QmlValue::as_f64)
                 .map(|v| {
                     let mut i = v.trunc() as i64;
-                    if i < 0 {
-                        i = (len + i).max(0);
-                    }
+                    if i < 0 { i = (len + i).max(0); }
                     i.clamp(0, len) as usize
                 })
                 .unwrap_or(values.len());
@@ -5150,12 +9659,20 @@ fn call_array_method(
             QmlValue::Array(out)
         }
         "flat" => {
-            let depth = args
-                .first()
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.max(0.0) as usize)
-                .unwrap_or(1);
-            QmlValue::Array(flatten_array(values, depth))
+            let depth = match args.first() {
+                Some(QmlValue::Number(value)) if value.is_infinite() => 1000,
+                Some(QmlValue::Undefined) | None => 1,
+                Some(value) => {
+                    let number = value.to_number_js();
+                    if number.is_nan() { 0 } else { number.max(0.0).trunc() as usize }
+                }
+            };
+            QmlValue::Array(flatten_array(values, depth.min(1000)))
+        }
+        "copyWithin" => {
+            let mut out = values.to_vec();
+            mutate_array_in_place(&mut out, "copyWithin", args)?;
+            QmlValue::Array(out)
         }
         "reverse" => {
             let mut out = values.to_vec();
@@ -5164,9 +9681,34 @@ fn call_array_method(
         }
         "sort" => {
             let mut out = values.to_vec();
-            out.sort_by(|a, b| a.to_js_string().cmp(&b.to_js_string()));
+            out.sort_by(|a, b| {
+                let a = match a {
+                    QmlValue::Null | QmlValue::Undefined => String::new(),
+                    other => other.to_js_string(),
+                };
+                let b = match b {
+                    QmlValue::Null | QmlValue::Undefined => String::new(),
+                    other => other.to_js_string(),
+                };
+                a.cmp(&b)
+            });
             QmlValue::Array(out)
         }
+        "keys" => QmlValue::Array(
+            (0..values.len())
+                .map(|index| QmlValue::Number(index as f64))
+                .collect(),
+        ),
+        "values" => QmlValue::Array(values.to_vec()),
+        "entries" => QmlValue::Array(
+            values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    QmlValue::Array(vec![QmlValue::Number(index as f64), value.clone()])
+                })
+                .collect(),
+        ),
         other => {
             return Err(JsError::new(format!(
                 "Array.{other} is not supported by MiniJs"
@@ -5176,18 +9718,154 @@ fn call_array_method(
     Ok(result)
 }
 
+fn format_radix_integer(mut value: u64, radix: u32) -> String {
+    if value == 0 {
+        return "0".to_string();
+    }
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = Vec::new();
+    while value > 0 {
+        out.push(digits[(value % radix as u64) as usize] as char);
+        value /= radix as u64;
+    }
+    out.iter().rev().collect()
+}
+
+fn js_number_to_radix(value: f64, radix: u32) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-Infinity".to_string()
+        } else {
+            "Infinity".to_string()
+        };
+    }
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let negative = value < 0.0;
+    let abs = value.abs();
+    let integer = abs.trunc() as u64;
+    let fraction = abs - abs.trunc();
+    let mut out = format_radix_integer(integer, radix);
+    if fraction > 0.0 {
+        let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        out.push('.');
+        let mut frac = fraction;
+        for _ in 0..16 {
+            frac *= radix as f64;
+            let digit = frac.floor() as usize;
+            out.push(digits[digit.min(radix as usize - 1)] as char);
+            frac -= digit as f64;
+            if frac <= 1e-12 {
+                break;
+            }
+        }
+    }
+    if negative {
+        format!("-{out}")
+    } else {
+        out
+    }
+}
+
+fn js_number_to_precision(value: f64, precision: usize) -> String {
+    if !value.is_finite() {
+        return QmlValue::Number(value).to_js_string();
+    }
+    if value == 0.0 {
+        if precision <= 1 {
+            return "0".to_string();
+        }
+        return format!("0.{}", "0".repeat(precision - 1));
+    }
+    let abs = value.abs();
+    let exponent = abs.log10().floor() as i32;
+    if exponent < -6 || exponent >= precision as i32 {
+        let text = format!("{:.*e}", precision.saturating_sub(1), value);
+        if let Some((mantissa, exp)) = text.split_once('e') {
+            let exp_num: i32 = exp.parse().unwrap_or(0);
+            let sign = if exp_num >= 0 { "+" } else { "-" };
+            return format!("{mantissa}e{sign}{}", exp_num.abs());
+        }
+        text
+    } else {
+        let decimals = (precision as i32 - (exponent + 1)).max(0) as usize;
+        format!("{value:.decimals$}")
+    }
+}
+
 fn call_number_method(value: f64, method: &str, args: &[QmlValue]) -> Result<QmlValue, JsError> {
     let result = match method {
-        "toString" => QmlValue::String(QmlValue::Number(value).to_js_string()),
+        "toString" => {
+            let radix = args
+                .first()
+                .filter(|arg| !matches!(arg, QmlValue::Undefined))
+                .map(QmlValue::to_number_js)
+                .filter(|value| value.is_finite())
+                .map(|value| value.trunc() as u32)
+                .unwrap_or(10);
+            if !(2..=36).contains(&radix) {
+                return Err(JsError::new("toString() radix argument must be between 2 and 36"));
+            }
+            if radix == 10 {
+                QmlValue::String(QmlValue::Number(value).to_js_string())
+            } else {
+                QmlValue::String(js_number_to_radix(value, radix))
+            }
+        }
         "toFixed" => {
             let digits = args
                 .first()
-                .and_then(QmlValue::as_f64)
-                .map(|v| v.clamp(0.0, 20.0) as usize)
+                .filter(|arg| !matches!(arg, QmlValue::Undefined))
+                .map(QmlValue::to_number_js)
+                .filter(|value| value.is_finite())
+                .map(|value| value.clamp(0.0, 100.0) as usize)
                 .unwrap_or(0);
-            QmlValue::String(format!("{value:.digits$}"))
+            if !value.is_finite() || value.abs() >= 1e21 {
+                QmlValue::String(QmlValue::Number(value).to_js_string())
+            } else {
+                QmlValue::String(format!("{value:.digits$}"))
+            }
+        }
+        "toExponential" => {
+            if !value.is_finite() {
+                QmlValue::String(QmlValue::Number(value).to_js_string())
+            } else {
+                let text = match args.first().filter(|arg| !matches!(arg, QmlValue::Undefined)) {
+                    Some(arg) => {
+                        let digits = arg
+                            .to_number_js()
+                            .clamp(0.0, 100.0) as usize;
+                        format!("{value:.digits$e}")
+                    }
+                    None => format!("{value:e}"),
+                };
+                if let Some((mantissa, exp)) = text.split_once('e') {
+                    let exp_num: i32 = exp.parse().unwrap_or(0);
+                    let sign = if exp_num >= 0 { "+" } else { "-" };
+                    QmlValue::String(format!("{mantissa}e{sign}{}", exp_num.abs()))
+                } else {
+                    QmlValue::String(text)
+                }
+            }
+        }
+        "toPrecision" => {
+            match args.first().filter(|arg| !matches!(arg, QmlValue::Undefined)) {
+                None => QmlValue::String(QmlValue::Number(value).to_js_string()),
+                Some(arg) => {
+                    let precision = arg.to_number_js();
+                    if !precision.is_finite() || precision < 1.0 || precision > 100.0 {
+                        return Err(JsError::new("toPrecision() argument must be between 1 and 100"));
+                    }
+                    QmlValue::String(js_number_to_precision(value, precision.trunc() as usize))
+                }
+            }
         }
         "valueOf" => QmlValue::Number(value),
+        "toLocaleString" => QmlValue::String(QmlValue::Number(value).to_js_string()),
         other => {
             return Err(JsError::new(format!(
                 "Number.{other} is not supported by MiniJs"
@@ -5600,46 +10278,154 @@ fn json_parse(text: &str) -> Result<QmlValue, JsError> {
     Ok(value)
 }
 
-fn json_stringify(value: &QmlValue) -> String {
-    match value {
-        QmlValue::Undefined => "undefined".to_string(),
-        QmlValue::Null => "null".to_string(),
-        QmlValue::Bool(value) => value.to_string(),
-        QmlValue::Number(value) => QmlValue::Number(*value).to_js_string(),
-        QmlValue::String(value) => {
-            let escaped = value
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\t', "\\t");
-            format!("\"{escaped}\"")
+fn json_escape_string(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            other => out.push(other),
         }
+    }
+    out
+}
+
+fn json_stringify_inner(value: &QmlValue, gap: Option<&str>, depth: usize) -> Option<String> {
+    match value {
+        QmlValue::Undefined | QmlValue::Function(_) => None,
+        QmlValue::Null => Some("null".to_string()),
+        QmlValue::Bool(value) => Some(value.to_string()),
+        QmlValue::Number(value) => {
+            if value.is_finite() {
+                Some(QmlValue::Number(*value).to_js_string())
+            } else {
+                Some("null".to_string())
+            }
+        }
+        QmlValue::String(value) => Some(format!("\"{}\"", json_escape_string(value))),
         QmlValue::Array(values) => {
-            let inner = values
-                .iter()
-                .map(|item| match item {
-                    QmlValue::Undefined | QmlValue::Function(_) => "null".to_string(),
-                    other => json_stringify(other),
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("[{inner}]")
+            if values.is_empty() {
+                return Some("[]".to_string());
+            }
+            let mut items = Vec::new();
+            for item in values {
+                items.push(
+                    json_stringify_inner(item, gap, depth + 1)
+                        .unwrap_or_else(|| "null".to_string()),
+                );
+            }
+            if let Some(gap) = gap {
+                let indent = gap.repeat(depth + 1);
+                let closing = gap.repeat(depth);
+                Some(format!(
+                    "[\n{}\n{}]",
+                    items
+                        .iter()
+                        .map(|item| format!("{indent}{item}"))
+                        .collect::<Vec<_>>()
+                        .join(",\n"),
+                    closing
+                ))
+            } else {
+                Some(format!("[{}]", items.join(",")))
+            }
         }
         QmlValue::Map(map) => {
-            let inner = map
+            if map.contains_key("__date_ms") {
+                let ms = map.get("__date_ms").and_then(QmlValue::as_f64).unwrap_or(f64::NAN);
+                if ms.is_finite() {
+                    let (year, month, day, hours, minutes, seconds, millis) = date_decompose(ms);
+                    return Some(format!(
+                        "\"{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z\""
+                    ));
+                }
+                return Some("null".to_string());
+            }
+            let mut entries = Vec::new();
+            let mut keys: Vec<String> = map
                 .iter()
-                .filter(|(_, value)| !matches!(value, QmlValue::Undefined | QmlValue::Function(_)))
-                .map(|(key, value)| {
-                    format!("\"{}\":{}", key.replace('"', "\\\""), json_stringify(value))
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("{{{inner}}}")
+                .filter(|(key, _)| !is_internal_key(key))
+                .map(|(key, _)| key.clone())
+                .collect();
+            // Include getter properties as well.
+            for key in map.keys() {
+                if let Some(name) = key.strip_prefix("__get:") {
+                    if !keys.iter().any(|existing| existing == name) {
+                        keys.push(name.to_string());
+                    }
+                }
+            }
+            keys.sort();
+            for key in keys {
+                let one_line = json_escape_string(&key);
+                let value_text = if let Some(getter) = map.get(&getter_key(&key)) {
+                    let _ = getter;
+                    Some("null".to_string())
+                } else {
+                    match map.get(&key) {
+                        Some(value) => json_stringify_inner(value, gap, depth + 1),
+                        None => Some("null".to_string()),
+                    }
+                };
+                if let Some(value_text) = value_text {
+                    entries.push((one_line, value_text));
+                }
+            }
+            if entries.is_empty() {
+                return Some("{}".to_string());
+            }
+            if let Some(gap) = gap {
+                let indent = gap.repeat(depth + 1);
+                let closing = gap.repeat(depth);
+                Some(format!(
+                    "{{\n{}\n{}}}",
+                    entries
+                        .iter()
+                        .map(|(key, value)| format!("{indent}\"{key}\": {value}"))
+                        .collect::<Vec<_>>()
+                        .join(",\n"),
+                    closing
+                ))
+            } else {
+                Some(format!(
+                    "{{{}}}",
+                    entries
+                        .iter()
+                        .map(|(key, value)| format!("\"{key}\":{value}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ))
+            }
         }
-        QmlValue::Object(_) => "{}".to_string(),
-        QmlValue::Function(_) => "undefined".to_string(),
+        QmlValue::Object(_) => Some("{}".to_string()),
     }
+}
+
+fn json_stringify_value(value: &QmlValue, pretty: Option<&str>) -> Result<QmlValue, JsError> {
+    let gap = pretty.and_then(|text| {
+        if text.is_empty() {
+            None
+        } else if let Ok(number) = text.parse::<usize>() {
+            Some(" ".repeat(number.min(10)))
+        } else {
+            Some(text.chars().take(10).collect())
+        }
+    });
+    match json_stringify_inner(value, gap.as_deref(), 0) {
+        Some(text) => Ok(QmlValue::String(text)),
+        None => Ok(QmlValue::Undefined),
+    }
+}
+
+#[allow(dead_code)]
+fn json_stringify(value: &QmlValue) -> String {
+    json_stringify_inner(value, None, 0).unwrap_or_else(|| "null".to_string())
 }
 
 // Keep ObjectId referenced in this module for FunctionInfo re-exports and
