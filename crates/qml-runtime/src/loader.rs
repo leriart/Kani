@@ -1050,13 +1050,14 @@ impl Engine {
         scope_object: ObjectId,
     ) -> Result<ObjectId, LoadError> {
         let object_id = self.allocate_object_id();
-        let object = QmlObject::new(
+        let mut object = QmlObject::new(
             object_id,
             decl.type_name.clone(),
             metadata.builtin,
             scope,
             scope_object,
         );
+        object.default_property = metadata.default_property.clone();
         self.insert_object(object);
         self.attach_parent(object_id, parent);
         {
@@ -1268,13 +1269,14 @@ impl Engine {
         let metadata = self.resolve_type(decl, imports)?;
         let scope_id = self.allocate_scope_id();
         let object_id = self.allocate_object_id();
-        let object = QmlObject::new(
+        let mut object = QmlObject::new(
             object_id,
             decl.type_name.clone(),
             metadata.builtin,
             scope_id,
             object_id,
         );
+        object.default_property = metadata.default_property.clone();
         self.insert_scope(ScopeData {
             id: scope_id,
             parent: lexical_parent,
@@ -1367,6 +1369,7 @@ impl Engine {
         parent: ObjectId,
         scope: ScopeId,
     ) -> Result<AsyncNode, LoadError> {
+        let parent = self.default_attachment_target(parent);
         if self.lookup_inline_component(scope, &decl.type_name).is_some()
             || self.resolve_file_component(scope, &decl.type_name).is_some()
         {
@@ -1817,7 +1820,8 @@ impl Engine {
                 }
                 continue;
             }
-            self.instantiate_child(child, object, scope)?;
+            let target = self.default_attachment_target(object);
+            self.instantiate_child(child, target, scope)?;
         }
         Ok(())
     }
@@ -2264,8 +2268,9 @@ impl Engine {
                     children.push(child.clone());
                     continue;
                 }
-                let child_id = self.instantiate_child(child, object, scope)?;
-                self.apply_child_post_instantiation(child_id, child, object);
+                let target = self.default_attachment_target(object);
+                let child_id = self.instantiate_child(child, target, scope)?;
+                self.apply_child_post_instantiation(child_id, child, target);
             }
         }
 
@@ -2496,6 +2501,11 @@ impl Engine {
                 Some(property.line),
             )
         };
+        if property.is_default {
+            if let Some(object_data) = self.objects.get_mut(&object) {
+                object_data.default_property = Some(property.name.clone());
+            }
+        }
         if property.kind == PropertyKind::Alias {
             if let Some(ValueExpr::Binding(source)) = &property.default {
                 self.aliases.insert(pid, source.clone());

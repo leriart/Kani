@@ -86,9 +86,36 @@ pub(crate) enum PendingEvent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyntheticProperty {
+    Children,
+    Data,
+    ChildrenRect,
+}
+
+impl SyntheticProperty {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "children" => Some(Self::Children),
+            "data" => Some(Self::Data),
+            "childrenRect" => Some(Self::ChildrenRect),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Children => "children",
+            Self::Data => "data",
+            Self::ChildrenRect => "childrenRect",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AliasTarget {
     Property(PropertyId),
     Object(ObjectId),
+    Synthetic { object: ObjectId, property: SyntheticProperty },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -526,6 +553,7 @@ impl Engine {
             scope,
             scope_object,
         );
+        object.default_property = metadata.default_property.clone();
         for meta in &metadata.properties {
             if !object.has_property(&meta.name) {
                 object.add_property(
@@ -867,6 +895,24 @@ impl Engine {
         None
     }
 
+    fn resolve_alias_property_target(
+        &self,
+        object: ObjectId,
+        name: &str,
+        alias_pid: Option<PropertyId>,
+    ) -> Option<AliasTarget> {
+        if let Some(pid) = self.property_id(object, name) {
+            if Some(pid) == alias_pid {
+                return None;
+            }
+            return Some(AliasTarget::Property(pid));
+        }
+        if let Some(property) = SyntheticProperty::from_name(name) {
+            return Some(AliasTarget::Synthetic { object, property });
+        }
+        None
+    }
+
     fn resolve_alias_source(&self, alias_pid: PropertyId) -> Option<AliasTarget> {
         let depth = self.alias_depth.get();
         if depth >= 24 {
@@ -891,12 +937,7 @@ impl Engine {
                 if let Some(object) = self.resolve_alias_identifier(owner, segments[0]) {
                     return Some(AliasTarget::Object(object));
                 }
-                if let Some(pid) = self.property_id(owner, segments[0]) {
-                    if pid != alias_pid {
-                        return Some(AliasTarget::Property(pid));
-                    }
-                }
-                return None;
+                return self.resolve_alias_property_target(owner, segments[0], Some(alias_pid));
             }
             let mut current = self.resolve_alias_identifier(owner, segments[0])?;
             for segment in &segments[1..segments.len() - 1] {
@@ -905,11 +946,125 @@ impl Engine {
                 current = value.as_object()?;
             }
             let target_name = segments[segments.len() - 1];
-            let pid = self.property_id(current, target_name)?;
-            Some(AliasTarget::Property(pid))
+            self.resolve_alias_property_target(current, target_name, None)
         })();
         self.alias_depth.set(depth);
         result
+    }
+
+    /// Current value of the dynamically computed `children`, `data` and
+    /// `childrenRect` properties. Explicit non-list `data`/`children`
+    /// properties (for example `FileView.data`) are left untouched.
+    fn dynamic_common_property(&self, object: ObjectId, name: &str) -> Option<QmlValue> {
+        let obj = self.objects.get(&object)?;
+        if obj.destroyed {
+            return None;
+        }
+        match name {
+            "children" | "data" => {
+                let declared = obj.property(name);
+                if let Some(property) = declared {
+                    let is_list = property.kind == PropertyKind::List
+                        || matches!(property.default_value, QmlValue::Array(_));
+                    let dynamic_var = matches!(
+                        property.kind,
+                        PropertyKind::Var | PropertyKind::Variant
+                    ) && matches!(
+                        property.default_value,
+                        QmlValue::Undefined | QmlValue::Null
+                    );
+                    if !is_list && !dynamic_var {
+                        return None;
+                    }
+                } else if obj.dynamic_properties.contains_key(name) {
+                    return None;
+                }
+                let children: Vec<QmlValue> = obj
+                    .children
+                    .iter()
+                    .filter(|child| {
+                        **child != object
+                            && self
+                                .objects
+                                .get(child)
+                                .is_some_and(|child_obj| !child_obj.destroyed)
+                    })
+                    .map(|child| QmlValue::Object(*child))
+                    .collect();
+                if !children.is_empty() {
+                    return Some(QmlValue::Array(children));
+                }
+                match declared {
+                    Some(property) => {
+                        if matches!(property.value, QmlValue::Array(_)) {
+                            Some(property.value.clone())
+                        } else {
+                            None
+                        }
+                    }
+                    None => Some(QmlValue::Array(Vec::new())),
+                }
+            }
+            "childrenRect" => {
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                let mut any = false;
+                for child in &obj.children {
+                    if *child == object {
+                        continue;
+                    }
+                    let Some(child_obj) = self.objects.get(child) else {
+                        continue;
+                    };
+                    if child_obj.destroyed {
+                        continue;
+                    }
+                    let number = |name: &str| -> f64 {
+                        child_obj
+                            .property_index(name)
+                            .and_then(|index| {
+                                self.read_property_raw(PropertyId {
+                                    object: *child,
+                                    index,
+                                })
+                            })
+                            .and_then(|value| value.as_f64())
+                            .unwrap_or(0.0)
+                    };
+                    let x = number("x");
+                    let y = number("y");
+                    let width = number("width");
+                    let height = number("height");
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x + width);
+                    max_y = max_y.max(y + height);
+                    any = true;
+                }
+                let (x, y, width, height) = if any {
+                    (min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
+                let mut rect = BTreeMap::new();
+                rect.insert("x".to_string(), QmlValue::Number(x));
+                rect.insert("y".to_string(), QmlValue::Number(y));
+                rect.insert("width".to_string(), QmlValue::Number(width));
+                rect.insert("height".to_string(), QmlValue::Number(height));
+                Some(QmlValue::Map(rect))
+            }
+            _ => None,
+        }
+    }
+
+    fn read_synthetic_property(
+        &self,
+        object: ObjectId,
+        property: SyntheticProperty,
+    ) -> Option<QmlValue> {
+        self.dynamic_common_property(object, property.name())
     }
 
     pub(crate) fn ensure_alias_resolved(&mut self, alias_pid: PropertyId) -> Option<AliasTarget> {
@@ -956,6 +1111,9 @@ impl Engine {
                         continue;
                     }
                     AliasTarget::Object(object) => return Some(QmlValue::Object(object)),
+                    AliasTarget::Synthetic { object, property } => {
+                        return self.read_synthetic_property(object, property);
+                    }
                 }
             }
             if self.aliases.contains_key(&current) {
@@ -966,13 +1124,49 @@ impl Engine {
                             continue;
                         }
                         AliasTarget::Object(object) => return Some(QmlValue::Object(object)),
+                        AliasTarget::Synthetic { object, property } => {
+                            return self.read_synthetic_property(object, property);
+                        }
                     }
                 }
             }
             let (_, property) = self.property_info(current)?;
+            if let Some(value) = self.dynamic_common_property(current.object, &property.name) {
+                return Some(value);
+            }
             return Some(property.value.clone());
         }
         None
+    }
+
+    /// Object that should receive declarative children of `object`, following
+    /// type metadata default properties and user `default property alias`
+    /// declarations (for example `contentItem.data` -> `contentItem`).
+    pub(crate) fn default_attachment_target(&mut self, object: ObjectId) -> ObjectId {
+        let Some(name) = self
+            .objects
+            .get(&object)
+            .and_then(|obj| obj.default_property.clone())
+        else {
+            return object;
+        };
+        let Some(pid) = self.property_id(object, &name) else {
+            return object;
+        };
+        if self.aliases.contains_key(&pid) {
+            if let Some(target) = self.ensure_alias_resolved(pid) {
+                return match target {
+                    AliasTarget::Property(target_pid) => target_pid.object,
+                    AliasTarget::Object(id) => id,
+                    AliasTarget::Synthetic { object, .. } => object,
+                };
+            }
+            return object;
+        }
+        match self.read_property_raw(pid) {
+            Some(QmlValue::Object(id)) if self.objects.contains_key(&id) => id,
+            _ => object,
+        }
     }
 
     pub(crate) fn ensure_group(&mut self, owner: ObjectId, prefix: &str) -> ObjectId {
@@ -1321,6 +1515,9 @@ impl Engine {
         if let Some(value) = obj.dynamic_properties.get(name) {
             return Ok(value.clone());
         }
+        if let Some(value) = self.dynamic_common_property(object, name) {
+            return Ok(value);
+        }
         Err(RuntimeError::UnknownProperty {
             object,
             property: name.to_string(),
@@ -1425,6 +1622,11 @@ impl Engine {
                     AliasTarget::Object(_) => {
                         return Err(JsError::new(
                             "cannot assign to an object alias property",
+                        ));
+                    }
+                    AliasTarget::Synthetic { .. } => {
+                        return Err(JsError::new(
+                            "cannot assign to a computed child-list property",
                         ));
                     }
                 }
@@ -1790,6 +1992,9 @@ impl Engine {
                 && match target {
                     AliasTarget::Property(target_pid) => target_pid.object != object,
                     AliasTarget::Object(target_object) => *target_object != object,
+                    AliasTarget::Synthetic { object: target_object, .. } => {
+                        *target_object != object
+                    }
                 }
         });
         self.reverse_aliases.retain(|target, aliases| {
@@ -3188,10 +3393,36 @@ impl Engine {
     }
 
     pub(crate) fn set_container_property(&mut self, object: ObjectId, name: &str, value: QmlValue) {
+        let is_loader = self
+            .objects
+            .get(&object)
+            .is_some_and(|obj| obj.builtin == BuiltinKind::Loader);
+        let previous_object = if name == "item" && is_loader {
+            self.property_id(object, "item")
+                .and_then(|pid| self.read_property_raw(pid))
+                .and_then(|value| value.as_object())
+        } else {
+            None
+        };
+        let new_item = if name == "item" && is_loader {
+            value.as_object()
+        } else {
+            None
+        };
         if let Some(pid) = self.property_id(object, name) {
             let _ = self.assign_property_id(pid, value, true, false);
         } else if let Some(obj) = self.objects.get_mut(&object) {
             obj.dynamic_properties.insert(name.to_string(), value);
+        }
+        if let Some(new_item) = new_item {
+            if previous_object != Some(new_item)
+                && self
+                    .objects
+                    .get(&new_item)
+                    .is_some_and(|item| !item.destroyed)
+            {
+                let _ = self.emit_signal(object, "loaded", Vec::new());
+            }
         }
     }
 
@@ -3305,6 +3536,44 @@ impl Engine {
         self.loader_items.insert(loader, item);
     }
 
+    fn push_model_values_specs(
+        values: Vec<QmlValue>,
+        specs: &mut Vec<(usize, QmlValue, BTreeMap<String, QmlValue>)>,
+    ) {
+        for (index, value) in values.into_iter().enumerate() {
+            let roles = match &value {
+                QmlValue::Map(row) => row.clone(),
+                _ => BTreeMap::new(),
+            };
+            specs.push((index, value, roles));
+        }
+    }
+
+    fn push_map_model_specs(
+        map: &BTreeMap<String, QmlValue>,
+        specs: &mut Vec<(usize, QmlValue, BTreeMap<String, QmlValue>)>,
+    ) {
+        let values = map
+            .get("values")
+            .or_else(|| map.get("items"))
+            .and_then(|value| value.as_array())
+            .map(|values| values.to_vec());
+        if let Some(values) = values {
+            Self::push_model_values_specs(values, specs);
+        } else if let Some(count) = map.get("count").and_then(QmlValue::as_f64) {
+            let count = count.trunc().max(0.0) as usize;
+            for index in 0..count {
+                specs.push((
+                    index,
+                    QmlValue::Number(index as f64),
+                    BTreeMap::new(),
+                ));
+            }
+        } else {
+            specs.push((0, QmlValue::Map(map.clone()), map.clone()));
+        }
+    }
+
     fn rebuild_instances(&mut self, container: ObjectId) {
         let Some(obj) = self.objects.get(&container) else {
             return;
@@ -3364,10 +3633,36 @@ impl Engine {
                             row,
                         ));
                     }
+                } else if let Some(obj) = self.objects.get(id) {
+                    let values = obj
+                        .property("values")
+                        .or_else(|| obj.property("items"))
+                        .map(|property| property.value.clone())
+                        .or_else(|| {
+                            obj.dynamic_properties
+                                .get("values")
+                                .or_else(|| obj.dynamic_properties.get("items"))
+                                .cloned()
+                        });
+                    if let Some(QmlValue::Array(values)) = values {
+                        Self::push_model_values_specs(values, &mut specs);
+                    } else if let Some(count) = obj
+                        .property("count")
+                        .and_then(|property| property.value.as_f64())
+                    {
+                        let count = count.trunc().max(0.0) as usize;
+                        for index in 0..count {
+                            specs.push((
+                                index,
+                                QmlValue::Number(index as f64),
+                                BTreeMap::new(),
+                            ));
+                        }
+                    }
                 }
             }
             QmlValue::Map(map) => {
-                specs.push((0, QmlValue::Map(map.clone()), map.clone()));
+                Self::push_map_model_specs(map, &mut specs);
             }
             _ => {}
         }
@@ -3739,6 +4034,9 @@ impl JsHost for Engine {
                             return self.read_property_raw(target_pid);
                         }
                         AliasTarget::Object(id) => return Some(QmlValue::Object(id)),
+                        AliasTarget::Synthetic { object, property } => {
+                            return self.read_synthetic_property(object, property);
+                        }
                     }
                 }
             }
@@ -3762,6 +4060,9 @@ impl JsHost for Engine {
         {
             return Some(value);
         }
+        if let Some(value) = self.dynamic_common_property(object, name) {
+            return Some(value);
+        }
         if matches!(
             name,
             "left" | "right" | "top" | "bottom"
@@ -3779,6 +4080,16 @@ impl JsHost for Engine {
         if name == "anchors" || name == "easing" {
             let group = self.ensure_group(object, name);
             return Some(QmlValue::Object(group));
+        }
+        if let Some(function) = self
+            .objects
+            .get(&object)
+            .and_then(|obj| obj.functions.get(name))
+        {
+            return Some(QmlValue::Function(FunctionRef::Qml {
+                owner: object,
+                name: function.name.clone(),
+            }));
         }
         if self.native_methods.contains_key(&(object, name.to_string())) {
             return Some(QmlValue::Function(FunctionRef::Builtin(format!(
@@ -3824,6 +4135,15 @@ impl JsHost for Engine {
             };
             if obj.property_index(name).is_some() || obj.dynamic_properties.contains_key(name) {
                 return self.read_property(object, name);
+            }
+            if let Some(value) = self.dynamic_common_property(object, name) {
+                return Some(value);
+            }
+            if let Some(function) = obj.functions.get(name) {
+                return Some(QmlValue::Function(FunctionRef::Qml {
+                    owner: object,
+                    name: function.name.clone(),
+                }));
             }
             if object == current && name == "anchors" {
                 let group = self.ensure_group(current, "anchors");

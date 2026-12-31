@@ -224,6 +224,7 @@ impl TypeRegistry {
         self.register(
             TypeMetadata::new("QtObject")
                 .with_property("objectName", PropertyKind::String, QmlValue::String(String::new()))
+                .with_default_property("data")
                 .with_method("destroy", &[], "Reserved: destroy the object"),
         );
 
@@ -322,6 +323,7 @@ impl TypeRegistry {
                 .with_property("status", PropertyKind::Int, QmlValue::Number(0.0))
                 .with_property("progress", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("asynchronous", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_signal("loaded", &[])
                 .with_method("reload", &[], "Reload the source component")
                 .with_method("setSource", &["source"], "Set the loader source and reload");
             if name == "LazyLoader" {
@@ -520,6 +522,8 @@ pub struct QmlObject {
     /// Original custom component name (file stem or inline component name)
     /// when this object is the root of a custom component instance.
     pub component_name: Option<String>,
+    /// Name of the property that receives declarative child objects.
+    pub default_property: Option<String>,
     pub destroyed: bool,
 }
 
@@ -548,6 +552,7 @@ impl QmlObject {
             scope_object,
             component_template: None,
             component_name: None,
+            default_property: None,
             destroyed: false,
         }
     }
