@@ -17,11 +17,16 @@ usan las shells reales (referencia: Kabuto Shell), en tres niveles:
 - **Core**: singleton `Quickshell` (`screens`, `clipboardText`, `env`,
   `hasVersion`, `execDetached`, `iconPath`, rutas y recarga), `ShellRoot`,
   `ShellScreen`, `Variants`, `Scope`, `Singleton`, `LazyLoader`, `Loader`,
-  `Region`, `PanelAnchors`/`PanelMargins`, `ProxyWindowBase`. Varios extras de
-  Quickshell (`PersistentProperties`, `BoundComponent`, `Retainable`,
+  `Region`, `PanelAnchors`/`PanelMargins`, `ProxyWindowBase`.
+  `PersistentProperties`, `BoundComponent`, `Retainable`/`RetainableLock`,
   `TransformWatcher`, `EasingCurve`, `ColorQuantizer`, `ObjectModel`,
-  `ScriptModel`, `QsMenu*`, `DesktopEntries`) son stubs de metadatos sin
-  semántica completa.
+  `ScriptModel`, `ListView` y `GridView` tienen semántica headless real
+  (persistencia por `reloadableId`, componentes enlazados con propagación de
+  valores, señales de ciclo de vida de retainables, cuantización median-cut
+  sobre PPM/PAM/PNG y reutilización de delegates). `QsMenu*` y
+  `DesktopEntries` siguen siendo modelos de metadatos; las vistas no tienen
+  renderizado ni virtualización todavía (`cacheBuffer` se expone, pero todos
+  los delegates se instancian).
 - **Ventanas**: `PanelWindow`, `FloatingWindow`, `PopupWindow`,
   `WlrLayershell` y adjuntos; los objetos QML son modelos nativos que se
   proyectan a `WindowSpec`/`PopupSpec` y los crea la capa Wayland. Quedan
@@ -40,9 +45,17 @@ usan las shells reales (referencia: Kabuto Shell), en tres niveles:
   Hyprland/I3 vivos. `Quickshell.WindowManager` está en `kani-wm`. La caché
   persistente de AST QML y el `Loader` asíncrono con time-slicing están en
   `qml-runtime`; el registro `IpcHandler` en proceso es seguro frente a fugas.
-- **QtQuick**: ítems base, layouts, texto, input, animaciones, estados,
-  `Shape`/`MultiEffect`/shaders WGSL, imágenes y frames de vídeo. `MiniJs` es
-  el evaluador por defecto; QuickJS completo es opcional (feature `quickjs`).
+- **QtQuick**: ítems base, layouts, texto, `TextInput` (edición, selección,
+  echo modes, validadores, inputMask, foco y `Keys`), `State`/
+  `PropertyChanges`/`Transition`, animaciones, `Shape`/`MultiEffect`/shaders
+  WGSL, imágenes y frames de vídeo. `MiniJs` es el evaluador por defecto e
+  implementa template strings, destructuring/spread/rest, getters/setters,
+  clases/prototipos, excepciones, regex, `Set`/`Map`, `JSON`, métodos estándar
+  y coerciones JS (quedan fuera generadores/async, Proxy/Symbol, tagged
+  templates, import dinámico y backreferences/lookbehind de regex); QuickJS
+  completo sigue siendo opcional (feature `quickjs`). `ListModel`/`ObjectModel`/
+  `ScriptModel`, `Repeater`/`Instantiator` y `ListView`/`GridView` (cabeceras,
+  secciones y reutilización de delegates) tienen modelo headless funcional.
   Texto usa una fuente por nodo sin fallback complejo/bidi; no hay
   `MultiEffect` masking ni shaders GLSL/QSB; `Canvas` existe en `kani-canvas`
   pero el runtime QML lo registra como placeholder; multimedia no tiene

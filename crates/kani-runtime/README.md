@@ -271,14 +271,22 @@ screen; the notch window is loaded only when `HandheldMode.enabled` and
 - `RawLevelSource` does not spawn `cava`; only the pure state machine and
   properties are wired. `VideoFrameRelay`/`MediaPlayer` are metadata stubs.
 - `Variants` selects `currentIndex` from optional `available`/`minWidth`/
-  `maxWidth` fields; it does not delay/reuse delegates across model changes
-  like Quickshell's change-aware Variants.
-- QML evaluation uses `qml-runtime`'s `MiniJs` evaluator by default (expanded
-  for common Kabuto patterns: regex literals, `switch`, `try/catch`,
-  `for...in/of`, arrow/function expressions as callbacks, `Object`/`Array`
-  helpers, date stubs, `delete`, bitwise operators). It is still a subset of
-  ECMAScript; the optional `quickjs` feature of `qml-runtime` is not exposed
-  by this crate.
+  `maxWidth` fields and reuses delegate instances across model changes,
+  exposing live `instances`. `ListView`/`GridView` are headless: delegates are
+  instantiated and positioned but not rendered or virtualised (`cacheBuffer`
+  is metadata only).
+- `PersistentProperties`, `BoundComponent`, `Retainable`/`RetainableLock`,
+  `TransformWatcher`, `EasingCurve` and `ColorQuantizer` are implemented in
+  `advanced.rs` with headless semantics: persistence is in-memory plus JSON
+  under the configured state dir when available; retainables track lifecycle
+  counts/signals rather than physically keeping QObjects alive across reload;
+  the quantizer supports PPM/PGM/PBM/PAM and 8-bit non-interlaced PNG sources.
+- QML evaluation uses `qml-runtime`'s `MiniJs` evaluator by default, now with
+  template interpolation, destructuring/spread, getters/setters, classes,
+  exceptions, regex methods, `Set`/`Map`, JSON and broad built-ins. It remains
+  a subset of ECMAScript (no generators/async, Proxy/Symbol, tagged templates,
+  dynamic import, or JS regex backreferences/lookbehind); the optional
+  `quickjs` feature of `qml-runtime` is not exposed by this crate.
 - Some Kabuto typography/visual properties are registered as dynamic metadata
   only; nothing is painted. Service enum values and defaults mirror
   Quickshell's QML layer where needed for Kabuto load-time behavior.

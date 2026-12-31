@@ -30,11 +30,15 @@ partial; both are marked below. Spanish summary:
   `Scope`, `Singleton`, `LazyLoader`, `Loader`, `Region`, `Variants` (one
   delegate per model item with `modelData`/`index`, width/availability
   selection), `ProxyWindowBase`, `PanelAnchors`, `PanelMargins`.
-- **Status**: `PersistentProperties`, `BoundComponent`, `Retainable`,
-  `TransformWatcher`, `EasingCurve`, `ColorQuantizer`, `ObjectModel`,
-  `ScriptModel`, `QsMenu*` and `DesktopEntries` are metadata models/stubs
-  without full Quickshell runtime semantics; `Variants` rebuilds delegates on
-  model changes instead of reusing them.
+- **Status**: `PersistentProperties`, `BoundComponent`, `Retainable`/
+  `RetainableLock`, `TransformWatcher`, `EasingCurve`, `ColorQuantizer`,
+  `ObjectModel`, `ScriptModel`, `ListView` and `GridView` are implemented with
+  headless semantics (persistent properties persist by `reloadableId`, bound
+  components instantiate and propagate values, retainables track lifecycle
+  signals, quantizer supports median-cut over PPM/PAM/PNG sources, and views
+  reuse delegates across model changes). `QsMenu*` and `DesktopEntries` remain
+  metadata models/stubs. Views are headless models without rendering or
+  virtualisation (`cacheBuffer` is exposed; all delegates instantiate).
 
 ### Windows (`Quickshell` / `Quickshell._Window`)
 
@@ -122,10 +126,23 @@ partial; both are marked below. Spanish summary:
   `qmldir`, singletons, `Component`, `Loader`/`LazyLoader`, `Repeater`,
   `Instantiator`, `ListModel`/`ListElement`, `Timer`, `Connections`,
   `Binding`, `Behavior on`, states/transitions and animation groups.
-- **JavaScript**: `MiniJs` covers common Kabuto patterns; full modern
-  ECMAScript requires the optional `quickjs` feature (`rquickjs`) and is not
-  enabled by default in `kani-runtime`.
-- **QtQuick core**: `Item`, `Rectangle`, `Text`, `TextInput`, `Image`,
+- **JavaScript**: `MiniJs` implements modern core language features used by
+  shells: template literals with interpolation, destructuring/rest/spread,
+  getters/setters/computed keys, closures/arrows/`this`, classes and
+  prototypes, exceptions with `try`/`catch`/`finally`, regex literals and
+  methods, `Set`/`Map`, `JSON` edge cases, standard String/Number/Array/Object
+  methods and JS coercions (`String({}) === "[object Object]"`). Remaining
+  gaps are generators/async, Proxy/Symbol, tagged templates, dynamic import
+  and JS-only regex features such as lookbehind/backreferences; optional
+  `quickjs` (`rquickjs`) remains feature-gated.
+- **Models and views**: `ListModel` dynamic roles and mutations,
+  `ObjectModel` diff signals, `ScriptModel`, `Repeater`/`Instantiator` dynamic
+  models, `ListView`/`GridView` selection, positioning, headers and sections,
+  and delegate reuse across `Variants`/view model changes.
+- **QtQuick core**: `Item`, `Rectangle`, `Text`, `TextInput` (editing,
+  selection, echo modes, validators, input masks, `Keys` and focus chain),
+  `State`/`PropertyChanges`/`Transition` (property animations and state
+  restoration), `Image`,
   `AnimatedImage`, `MouseArea`, `Flickable`, `FocusScope`, `Row`, `Column`,
   `Grid`, `Flow`, layouts (`RowLayout`, `ColumnLayout`, `GridLayout`),
   `ListView`, `GridView`, `Canvas`, `Shape`/`ShapePath` and `Path*`,

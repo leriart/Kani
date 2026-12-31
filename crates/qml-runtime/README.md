@@ -26,14 +26,24 @@ harness (`flush()` / `tick()`).
   `Singleton`, imports (directories, files, `qmldir`, `root:`, `qs.*`, scripts
   with `as Namespace`, singletons), strict rollback and lenient mode.
 - **Language/runtime**: `Behavior on`, `NumberAnimation`/`PropertyAnimation`/
-  `ColorAnimation`, `SequentialAnimation`/`ParallelAnimation`, `Timer`,
-  `Connections`, `Binding`, anchors (`fill`, `centerIn`, margins/offsets),
-  headless `Row`/`Column`/`Grid`/`RowLayout`/`ColumnLayout`, component
-  destruction callbacks and safe object teardown.
+  `ColorAnimation`, `SequentialAnimation`/`ParallelAnimation`, `State`/
+  `PropertyChanges`/`Transition` (including animation transitions and state
+  restoration), `Timer` (pause/restart/triggeredOnStart), `Connections`,
+  `Binding`, focus chain/`Keys` dispatch, `TextInput` editing with
+  validators/input masks/echo modes, anchors (`fill`, `centerIn`,
+  margins/offsets), headless `Row`/`Column`/`Grid`/`RowLayout`/`ColumnLayout`,
+  component destruction callbacks and safe object teardown.
+- **Models and views**: dynamic `ListModel` roles/mutations, `ListElement`,
+  `ObjectModel`/`ScriptModel`, `Repeater`/`Instantiator` with delegate reuse
+  and cleanup, headless `ListView`/`GridView` selection, positioning, headers,
+  sections and delegate recycling across model changes.
 - **JavaScript (`js/`)**: `JsEngine`/`JsHost` boundary. `MiniJs` is the
-  deterministic default; `quickjs` feature enables a real `rquickjs` backend
-  with closures, arrow functions, template strings and host-routed property
-  access preserving dependency tracking.
+  deterministic default and covers modern core language features: template
+  literals with interpolation, destructuring/spread/rest/defaults,
+  getters/setters/computed keys, closures/arrows/`this`, classes/prototypes,
+  exceptions (`try`/`catch`/`finally`), regex literals and methods, `Set`/`Map`,
+  JSON edge cases, standard built-ins and JS coercions. The `quickjs` feature
+  enables a real `rquickjs` backend as an optional oracle/runtime.
 - **Persistent QML AST cache (`cache.rs`, `qml-syntax::codec`)**:
   content-hash keyed, versioned binary AST cache (`KQMC`), atomic writes,
   corruption recovery, size/entry eviction, cleanup and stats. Disabled by
@@ -94,8 +104,13 @@ checks (300 create/destroy cycles) and QuickJS integration.
 
 ## Known limitations
 
-- `MiniJs` is a deliberate subset; QuickJS is optional and closures cannot be
-  stored across the generic `QmlValue::Function` boundary.
+- `MiniJs` remains a subset of ECMAScript: generators/async, Proxy/Symbol,
+  tagged templates, dynamic `import`, JS-only regex backreferences/lookbehind
+  and full object identity semantics for `QmlValue::Map` (value-based map)
+  are not implemented. QuickJS is optional and closures cannot be stored
+  across the generic `QmlValue::Function` boundary.
+- `ListView`/`GridView` are headless layout models (no rendering or
+  virtualisation; `cacheBuffer` is exposed but all delegates instantiate).
 - `property alias` to objects is read-only; niche QML/QtQuick visual types and
   `Loader` progress callbacks are limited.
 - Cache stores parsed AST only (not JS bytecode) and remains versioned to the
