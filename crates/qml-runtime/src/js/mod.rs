@@ -200,4 +200,11 @@ pub trait JsEngine {
         params: &[String],
         args: &[QmlValue],
     ) -> Result<JsFlow, JsError>;
+
+    /// Invoke callbacks deferred during script evaluation (for example via
+    /// `Qt.callLater`). Engines that do not support deferred calls return
+    /// immediately.
+    fn drain_deferred(&mut self, _host: &mut dyn JsHost) -> Result<(), JsError> {
+        Ok(())
+    }
 }

@@ -14,6 +14,8 @@ pub enum FunctionRef {
     Qml { owner: ObjectId, name: String },
     /// A named built-in function (mostly used for diagnostics/future JS bridge).
     Builtin(String),
+    /// A MiniJs closure stored in the interpreter's closure table.
+    Local(u64),
 }
 
 /// A dynamically typed QML/JavaScript value.

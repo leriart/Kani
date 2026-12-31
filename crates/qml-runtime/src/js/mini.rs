@@ -5,8 +5,8 @@
 //! simple helper functions in the headless test harness. The public boundary
 //! is [`crate::js::JsEngine`], so a QuickJS-backed engine can replace it later.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -367,7 +367,7 @@ fn lex(source: &str) -> Result<Vec<Token>, JsError> {
         let mut matched = None;
         for op in [
             "===", "!==", "&&=", "||=", "??=", ">>>", "==", "!=", "<=", ">=", "&&", "||", "??",
-            "++", "--", "+=", "-=", "*=", "/=", "%=", "=>", "?.", "**",
+            "++", "--", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "=>", "?.", "**",
         ] {
             if rest.starts_with(op) {
                 matched = Some(op);
@@ -499,6 +499,9 @@ enum AssignOp {
     Mul,
     Div,
     Mod,
+    BitXor,
+    BitAnd,
+    BitOr,
     Or,
     And,
     Nullish,
@@ -578,6 +581,26 @@ enum Expr {
     New {
         callee: Box<Expr>,
         args: Vec<Expr>,
+    },
+    OptionalChain {
+        base: Box<Expr>,
+        steps: Vec<ChainStep>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum ChainStep {
+    Member {
+        property: String,
+        optional: bool,
+    },
+    Index {
+        index: Box<Expr>,
+        optional: bool,
+    },
+    Call {
+        args: Vec<Expr>,
+        optional: bool,
     },
 }
 
@@ -671,6 +694,23 @@ impl Parser {
             }
             other => self.error(format!("expected property name, found {other:?}")),
         }
+    }
+
+    fn parse_call_args_after_paren(&mut self) -> Result<Vec<Expr>, JsError> {
+        let mut args = Vec::new();
+        if !self.is_punct(")") {
+            loop {
+                args.push(self.parse_assignment()?);
+                if !self.eat_punct(",") {
+                    break;
+                }
+                if self.is_punct(")") {
+                    break;
+                }
+            }
+        }
+        self.expect_punct(")")?;
+        Ok(args)
     }
 
     fn parse_param_list(&mut self) -> Result<Vec<String>, JsError> {
@@ -955,6 +995,12 @@ impl Parser {
             Some(AssignOp::Div)
         } else if self.eat_punct("%=") {
             Some(AssignOp::Mod)
+        } else if self.eat_punct("^=") {
+            Some(AssignOp::BitXor)
+        } else if self.eat_punct("&=") {
+            Some(AssignOp::BitAnd)
+        } else if self.eat_punct("|=") {
+            Some(AssignOp::BitOr)
         } else if self.eat_punct("||=") {
             Some(AssignOp::Or)
         } else if self.eat_punct("&&=") {
@@ -1230,66 +1276,109 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, JsError> {
-        let mut expr = self.parse_primary()?;
+        let mut normal = self.parse_primary()?;
+        let mut chain: Option<(Expr, Vec<ChainStep>)> = None;
         loop {
-            if self.eat_punct(".") || self.eat_punct("?.") {
-                let property = self.take_property_name()?;
-                expr = Expr::Member {
-                    object: Box::new(expr),
-                    property,
-                };
-                continue;
-            }
-            if self.eat_punct("[") {
-                let index = self.parse_expression()?;
-                self.expect_punct("]")?;
-                expr = Expr::Index {
-                    object: Box::new(expr),
-                    index: Box::new(index),
-                };
-                continue;
-            }
-            if self.eat_punct("(") {
-                let mut args = Vec::new();
-                if !self.is_punct(")") {
-                    loop {
-                        args.push(self.parse_assignment()?);
-                        if !self.eat_punct(",") {
-                            break;
-                        }
-                        if self.is_punct(")") {
-                            break;
-                        }
+            let step = if self.eat_punct("?.") {
+                if self.eat_punct("[") {
+                    let index = self.parse_expression()?;
+                    self.expect_punct("]")?;
+                    ChainStep::Index {
+                        index: Box::new(index),
+                        optional: true,
+                    }
+                } else if self.eat_punct("(") {
+                    ChainStep::Call {
+                        args: self.parse_call_args_after_paren()?,
+                        optional: true,
+                    }
+                } else {
+                    let property = self.take_property_name()?;
+                    ChainStep::Member {
+                        property,
+                        optional: true,
                     }
                 }
-                self.expect_punct(")")?;
-                expr = Expr::Call {
-                    callee: Box::new(expr),
-                    args,
-                };
-                continue;
-            }
-            if self.eat_punct("++") {
-                let target = expr_to_target(expr)?;
-                expr = Expr::Update {
+            } else if self.eat_punct(".") {
+                let property = self.take_property_name()?;
+                ChainStep::Member {
+                    property,
+                    optional: false,
+                }
+            } else if self.eat_punct("[") {
+                let index = self.parse_expression()?;
+                self.expect_punct("]")?;
+                ChainStep::Index {
+                    index: Box::new(index),
+                    optional: false,
+                }
+            } else if self.eat_punct("(") {
+                ChainStep::Call {
+                    args: self.parse_call_args_after_paren()?,
+                    optional: false,
+                }
+            } else if self.eat_punct("++") {
+                if chain.is_some() {
+                    return self.error("invalid update target in optional chain");
+                }
+                let target = expr_to_target(normal)?;
+                normal = Expr::Update {
                     target,
                     increment: true,
                     prefix: false,
                 };
                 continue;
-            }
-            if self.eat_punct("--") {
-                let target = expr_to_target(expr)?;
-                expr = Expr::Update {
+            } else if self.eat_punct("--") {
+                if chain.is_some() {
+                    return self.error("invalid update target in optional chain");
+                }
+                let target = expr_to_target(normal)?;
+                normal = Expr::Update {
                     target,
                     increment: false,
                     prefix: false,
                 };
                 continue;
+            } else {
+                break;
+            };
+            if let Some((_, steps)) = chain.as_mut() {
+                steps.push(step);
+            } else {
+                let optional = matches!(
+                    step,
+                    ChainStep::Member { optional: true, .. }
+                        | ChainStep::Index { optional: true, .. }
+                        | ChainStep::Call { optional: true, .. }
+                );
+                if optional {
+                    let base = std::mem::replace(&mut normal, Expr::Undefined);
+                    chain = Some((base, vec![step]));
+                } else {
+                    normal = match step {
+                        ChainStep::Member { property, .. } => Expr::Member {
+                            object: Box::new(normal),
+                            property,
+                        },
+                        ChainStep::Index { index, .. } => Expr::Index {
+                            object: Box::new(normal),
+                            index,
+                        },
+                        ChainStep::Call { args, .. } => Expr::Call {
+                            callee: Box::new(normal),
+                            args,
+                        },
+                    };
+                }
             }
-            break;
         }
-        Ok(expr)
+        Ok(match chain {
+            Some((base, steps)) => Expr::OptionalChain {
+                base: Box::new(base),
+                steps,
+            },
+            None => normal,
+        })
     }
 
     fn find_matching_paren(&self) -> Option<usize> {
@@ -1505,6 +1594,19 @@ fn expr_to_target(expr: Expr) -> Result<AssignTarget, JsError> {
 // ---------------------------------------------------------------------------
 
 type Program = Rc<Vec<Stmt>>;
+type Scope = Rc<RefCell<FastMap<String, QmlValue>>>;
+
+#[derive(Debug)]
+struct Closure {
+    params: Vec<String>,
+    body: Rc<Vec<Stmt>>,
+    env: Vec<Scope>,
+}
+
+struct DeferredCall {
+    callback: QmlValue,
+    args: Vec<QmlValue>,
+}
 
 /// Built-in MiniJs evaluator.
 #[derive(Clone, Default)]
@@ -1512,6 +1614,9 @@ pub struct MiniJs {
     cache: Rc<RefCell<FastMap<String, Program>>>,
     pointer_cache: Rc<RefCell<FastMap<(usize, usize), (String, Program)>>>,
     regex_cache: Rc<RefCell<FastMap<(String, String), Option<Rc<RustRegex>>>>>,
+    closures: Rc<RefCell<FastMap<u64, Rc<Closure>>>>,
+    next_closure_id: Rc<Cell<u64>>,
+    deferred: Rc<RefCell<VecDeque<DeferredCall>>>,
 }
 
 impl MiniJs {
@@ -1564,16 +1669,7 @@ impl JsEngine for MiniJs {
 
     fn eval(&mut self, source: &str, host: &mut dyn JsHost) -> Result<QmlValue, JsError> {
         let program = self.program(source)?;
-        let mut interp = Interp {
-            host,
-            cache: Rc::clone(&self.cache),
-            pointer_cache: Rc::clone(&self.pointer_cache),
-            regex_cache: Rc::clone(&self.regex_cache),
-            host_cache: FastMap::default(),
-            scopes: vec![FastMap::default()],
-            functions: vec![FastMap::default()],
-            depth: 0,
-        };
+        let mut interp = self.interp(host, vec![Rc::new(RefCell::new(FastMap::default()))]);
         let flow = interp.exec_stmts(&program)?;
         flow.into_value()
     }
@@ -1593,30 +1689,53 @@ impl JsEngine for MiniJs {
                 args.get(index).cloned().unwrap_or(QmlValue::Undefined),
             );
         }
-        let mut interp = Interp {
+        let mut interp = self.interp(host, vec![Rc::new(RefCell::new(initial))]);
+        interp.exec_stmts(&program)
+    }
+
+    fn drain_deferred(&mut self, host: &mut dyn JsHost) -> Result<(), JsError> {
+        let mut interp = self.interp(host, vec![Rc::new(RefCell::new(FastMap::default()))]);
+        let mut drained = 0usize;
+        loop {
+            let next = self.deferred.borrow_mut().pop_front();
+            let Some(call) = next else { break };
+            drained += 1;
+            if drained > MAX_LOOP_ITERATIONS {
+                return Err(JsError::new("deferred callback limit exceeded"));
+            }
+            interp.invoke_value(call.callback, call.args)?;
+        }
+        Ok(())
+    }
+}
+
+impl MiniJs {
+    fn interp<'a>(&self, host: &'a mut dyn JsHost, scopes: Vec<Scope>) -> Interp<'a> {
+        Interp {
             host,
             cache: Rc::clone(&self.cache),
             pointer_cache: Rc::clone(&self.pointer_cache),
             regex_cache: Rc::clone(&self.regex_cache),
+            closures: Rc::clone(&self.closures),
+            next_closure_id: Rc::clone(&self.next_closure_id),
+            deferred: Rc::clone(&self.deferred),
             host_cache: FastMap::default(),
-            scopes: vec![initial],
-            functions: vec![FastMap::default()],
+            scopes,
             depth: 0,
-        };
-        interp.exec_stmts(&program)
+        }
     }
 }
-
-type LocalFunction = (Vec<String>, Rc<Vec<Stmt>>);
 
 struct Interp<'a> {
     host: &'a mut dyn JsHost,
     cache: Rc<RefCell<FastMap<String, Program>>>,
     pointer_cache: Rc<RefCell<FastMap<(usize, usize), (String, Program)>>>,
     regex_cache: Rc<RefCell<FastMap<(String, String), Option<Rc<RustRegex>>>>>,
+    closures: Rc<RefCell<FastMap<u64, Rc<Closure>>>>,
+    next_closure_id: Rc<Cell<u64>>,
+    deferred: Rc<RefCell<VecDeque<DeferredCall>>>,
     host_cache: FastMap<String, QmlValue>,
-    scopes: Vec<FastMap<String, QmlValue>>,
-    functions: Vec<FastMap<String, LocalFunction>>,
+    scopes: Vec<Scope>,
     depth: usize,
 }
 
@@ -1639,11 +1758,9 @@ impl<'a> Interp<'a> {
         match stmt {
             Stmt::Empty => Ok(JsFlow::Normal(QmlValue::Undefined)),
             Stmt::Block(statements) => {
-                self.scopes.push(FastMap::default());
-                self.functions.push(FastMap::default());
+                self.scopes.push(Rc::new(RefCell::new(FastMap::default())));
                 let result = self.exec_stmts(statements);
                 self.scopes.pop();
-                self.functions.pop();
                 result
             }
             Stmt::VarDecl(decls) => {
@@ -1652,8 +1769,8 @@ impl<'a> Interp<'a> {
                         Some(expr) => self.eval_expr(expr)?,
                         None => QmlValue::Undefined,
                     };
-                    if let Some(scope) = self.scopes.last_mut() {
-                        scope.insert(name.clone(), value);
+                    if let Some(scope) = self.scopes.last() {
+                        scope.borrow_mut().insert(name.clone(), value);
                     }
                 }
                 Ok(JsFlow::Normal(QmlValue::Undefined))
@@ -1697,8 +1814,7 @@ impl<'a> Interp<'a> {
                 update,
                 body,
             } => {
-                self.scopes.push(FastMap::default());
-                self.functions.push(FastMap::default());
+                self.scopes.push(Rc::new(RefCell::new(FastMap::default())));
                 let result = (|| -> Result<JsFlow, JsError> {
                     if let Some(init) = init {
                         match self.exec_stmt(init)? {
@@ -1730,7 +1846,6 @@ impl<'a> Interp<'a> {
                     Ok(JsFlow::Normal(QmlValue::Undefined))
                 })();
                 self.scopes.pop();
-                self.functions.pop();
                 result
             }
             Stmt::Return(expr) => {
@@ -1774,8 +1889,10 @@ impl<'a> Interp<'a> {
                 Ok(JsFlow::Normal(QmlValue::Undefined))
             }
             Stmt::FunctionDecl { name, params, body } => {
-                if let Some(scope) = self.functions.last_mut() {
-                    scope.insert(name.clone(), (params.clone(), Rc::new(body.clone())));
+                let id = self.make_closure(params.clone(), Rc::new(body.clone()));
+                let value = QmlValue::Function(FunctionRef::Local(id));
+                if let Some(scope) = self.scopes.last() {
+                    scope.borrow_mut().insert(name.clone(), value);
                 }
                 Ok(JsFlow::Normal(QmlValue::Undefined))
             }
@@ -1788,11 +1905,10 @@ impl<'a> Interp<'a> {
                 let mut result = self.exec_stmt(body);
                 if let Err(error) = &result {
                     if let Some(handler) = handler {
-                        self.scopes.push(FastMap::default());
-                        self.functions.push(FastMap::default());
+                        self.scopes.push(Rc::new(RefCell::new(FastMap::default())));
                         if let Some(param) = param {
-                            if let Some(scope) = self.scopes.last_mut() {
-                                scope.insert(
+                            if let Some(scope) = self.scopes.last() {
+                                scope.borrow_mut().insert(
                                     param.clone(),
                                     QmlValue::String(error.message.clone()),
                                 );
@@ -1800,7 +1916,6 @@ impl<'a> Interp<'a> {
                         }
                         result = self.exec_stmt(handler);
                         self.scopes.pop();
-                        self.functions.pop();
                     }
                 }
                 if let Some(finalizer) = finalizer {
@@ -1850,12 +1965,11 @@ impl<'a> Interp<'a> {
                         _ => {}
                     }
                 }
-                self.scopes.push(FastMap::default());
-                self.functions.push(FastMap::default());
+                self.scopes.push(Rc::new(RefCell::new(FastMap::default())));
                 let result = (|| -> Result<JsFlow, JsError> {
                     for item in items {
-                        if let Some(scope) = self.scopes.last_mut() {
-                            scope.insert(var_name.clone(), item);
+                        if let Some(scope) = self.scopes.last() {
+                            scope.borrow_mut().insert(var_name.clone(), item);
                         }
                         match self.exec_stmt(body)? {
                             JsFlow::Normal(_) => {}
@@ -1867,7 +1981,6 @@ impl<'a> Interp<'a> {
                     Ok(JsFlow::Normal(QmlValue::Undefined))
                 })();
                 self.scopes.pop();
-                self.functions.pop();
                 result
             }
         }
@@ -1875,11 +1988,61 @@ impl<'a> Interp<'a> {
 
     fn lookup_local(&self, name: &str) -> Option<QmlValue> {
         for scope in self.scopes.iter().rev() {
-            if let Some(value) = scope.get(name) {
+            if let Some(value) = scope.borrow().get(name) {
                 return Some(value.clone());
             }
         }
         None
+    }
+
+    fn local_scope(&self, name: &str) -> Option<Scope> {
+        for scope in self.scopes.iter().rev() {
+            if scope.borrow().contains_key(name) {
+                return Some(Rc::clone(scope));
+            }
+        }
+        None
+    }
+
+    fn make_closure(&mut self, params: Vec<String>, body: Rc<Vec<Stmt>>) -> u64 {
+        let id = self.next_closure_id.get();
+        self.next_closure_id.set(id + 1);
+        let closure = Rc::new(Closure {
+            params,
+            body,
+            env: self.scopes.clone(),
+        });
+        self.closures.borrow_mut().insert(id, closure);
+        id
+    }
+
+    fn call_closure(&mut self, id: u64, args: Vec<QmlValue>) -> Result<QmlValue, JsError> {
+        let closure = match self.closures.borrow().get(&id) {
+            Some(closure) => Rc::clone(closure),
+            None => return Err(JsError::new("unknown closure")),
+        };
+        if self.depth >= MAX_CALL_DEPTH {
+            return Err(JsError::new("maximum call depth exceeded"));
+        }
+        self.depth += 1;
+        let saved_scopes = std::mem::replace(&mut self.scopes, closure.env.clone());
+        let mut params_scope = FastMap::default();
+        for (index, param) in closure.params.iter().enumerate() {
+            params_scope.insert(
+                param.clone(),
+                args.get(index).cloned().unwrap_or(QmlValue::Undefined),
+            );
+        }
+        self.scopes.push(Rc::new(RefCell::new(params_scope)));
+        let result = self.exec_stmts(&closure.body);
+        self.scopes = saved_scopes;
+        self.depth -= 1;
+        let flow = result?;
+        match flow {
+            JsFlow::Return(value) | JsFlow::Normal(value) => Ok(value),
+            JsFlow::Break => Err(JsError::new("'break' outside a loop")),
+            JsFlow::Continue => Err(JsError::new("'continue' outside a loop")),
+        }
     }
 
     fn lookup_host_identifier(&mut self, name: &str) -> Option<QmlValue> {
@@ -1896,22 +2059,13 @@ impl<'a> Interp<'a> {
     }
 
     fn set_local(&mut self, name: &str, value: QmlValue) -> bool {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(slot) = scope.get_mut(name) {
+        for scope in self.scopes.iter().rev() {
+            if let Some(slot) = scope.borrow_mut().get_mut(name) {
                 *slot = value;
                 return true;
             }
         }
         false
-    }
-
-    fn local_slot_mut(&mut self, name: &str) -> Option<&mut QmlValue> {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(slot) = scope.get_mut(name) {
-                return Some(slot);
-            }
-        }
-        None
     }
 
     fn eval_expr(&mut self, expr: &Expr) -> Result<QmlValue, JsError> {
@@ -1945,15 +2099,9 @@ impl<'a> Interp<'a> {
                         | "Number"
                         | "String"
                         | "Boolean"
+                        | "Qt"
                 ) {
                     return Ok(QmlValue::Undefined);
-                }
-                for scope in self.functions.iter().rev() {
-                    if scope.contains_key(name) {
-                        return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
-                            "localfn:{name}"
-                        ))));
-                    }
                 }
                 if let Some(value) = self.lookup_host_identifier(name) {
                     return Ok(value);
@@ -1983,13 +2131,7 @@ impl<'a> Interp<'a> {
                     let value = self.eval_expr(expr)?.to_number_js() as i64;
                     Ok(QmlValue::Number((!value) as f64))
                 }
-                UnOp::Delete => {
-                    // Evaluate the target for side effects when possible and
-                    // report success; map copies cannot be mutated across the
-                    // QML boundary, which is harmless in headless mode.
-                    let _ = self.eval_expr(expr);
-                    Ok(QmlValue::Bool(true))
-                }
+                UnOp::Delete => Ok(QmlValue::Bool(self.eval_delete(expr)?)),
                 UnOp::Typeof => {
                     if matches!(expr.as_ref(), Expr::Ident(_)) {
                         match self.eval_expr(expr) {
@@ -2100,9 +2242,11 @@ impl<'a> Interp<'a> {
             }
             Expr::Call { callee, args } => self.eval_call(callee, args),
             Expr::Regex(pattern, flags) => Ok(regex_to_qml(pattern, flags)),
-            Expr::FunctionExpr { .. } => {
-                Ok(QmlValue::Function(FunctionRef::Builtin("function".into())))
+            Expr::FunctionExpr { params, body, .. } => {
+                let id = self.make_closure(params.clone(), Rc::clone(body));
+                Ok(QmlValue::Function(FunctionRef::Local(id)))
             }
+            Expr::OptionalChain { base, steps } => self.eval_optional_chain(base, steps),
             Expr::New { callee, args } => {
                 let values = self.eval_args(args)?;
                 let name = match callee.as_ref() {
@@ -2156,6 +2300,17 @@ impl<'a> Interp<'a> {
                         .nth(index)
                         .map(|ch| QmlValue::String(ch.to_string()))
                         .unwrap_or(QmlValue::Undefined));
+                }
+                if matches!(property, "r" | "g" | "b" | "a") {
+                    if let Some((r, g, b, a)) = parse_qml_color(value) {
+                        let channel = match property {
+                            "r" => r,
+                            "g" => g,
+                            "b" => b,
+                            _ => a,
+                        };
+                        return Ok(QmlValue::Number(channel));
+                    }
                 }
                 Ok(QmlValue::Undefined)
             }
@@ -2219,13 +2374,6 @@ impl<'a> Interp<'a> {
                 if let Some(value) = self.lookup_local(name) {
                     return Ok(value);
                 }
-                for scope in self.functions.iter().rev() {
-                    if scope.contains_key(name) {
-                        return Ok(QmlValue::Function(FunctionRef::Builtin(format!(
-                            "localfn:{name}"
-                        ))));
-                    }
-                }
                 if let Some(value) = self.lookup_host_identifier(name) {
                     return Ok(value);
                 }
@@ -2253,27 +2401,30 @@ impl<'a> Interp<'a> {
             }
             AssignTarget::Member { object, property } => {
                 if let Expr::Ident(name) = object.as_ref() {
-                    if let Some(slot) = self.local_slot_mut(name) {
-                        match slot {
-                            QmlValue::Map(map) => {
-                                map.insert(property.clone(), value);
-                                return Ok(());
-                            }
-                            QmlValue::Array(values) => {
-                                if property == "length" {
-                                    let len = value.to_number_js().max(0.0) as usize;
-                                    values.resize(len, QmlValue::Undefined);
+                    if let Some(scope) = self.local_scope(name) {
+                        let mut borrowed = scope.borrow_mut();
+                        if let Some(slot) = borrowed.get_mut(name) {
+                            match slot {
+                                QmlValue::Map(map) => {
+                                    map.insert(property.clone(), value);
                                     return Ok(());
                                 }
-                                if let Some(index) = parse_index(property) {
-                                    if values.len() <= index {
-                                        values.resize(index + 1, QmlValue::Undefined);
+                                QmlValue::Array(values) => {
+                                    if property == "length" {
+                                        let len = value.to_number_js().max(0.0) as usize;
+                                        values.resize(len, QmlValue::Undefined);
+                                        return Ok(());
                                     }
-                                    values[index] = value;
-                                    return Ok(());
+                                    if let Some(index) = parse_index(property) {
+                                        if values.len() <= index {
+                                            values.resize(index + 1, QmlValue::Undefined);
+                                        }
+                                        values[index] = value;
+                                        return Ok(());
+                                    }
                                 }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -2311,22 +2462,25 @@ impl<'a> Interp<'a> {
             AssignTarget::Index { object, index } => {
                 let index_value = self.eval_expr(index)?;
                 if let Expr::Ident(name) = object.as_ref() {
-                    if let Some(slot) = self.local_slot_mut(name) {
-                        match slot {
-                            QmlValue::Array(values) => {
-                                if let Some(i) = index_to_usize(&index_value) {
-                                    if values.len() <= i {
-                                        values.resize(i + 1, QmlValue::Undefined);
+                    if let Some(scope) = self.local_scope(name) {
+                        let mut borrowed = scope.borrow_mut();
+                        if let Some(slot) = borrowed.get_mut(name) {
+                            match slot {
+                                QmlValue::Array(values) => {
+                                    if let Some(i) = index_to_usize(&index_value) {
+                                        if values.len() <= i {
+                                            values.resize(i + 1, QmlValue::Undefined);
+                                        }
+                                        values[i] = value;
+                                        return Ok(());
                                     }
-                                    values[i] = value;
+                                }
+                                QmlValue::Map(map) => {
+                                    map.insert(index_value.to_js_string(), value);
                                     return Ok(());
                                 }
+                                _ => {}
                             }
-                            QmlValue::Map(map) => {
-                                map.insert(index_value.to_js_string(), value);
-                                return Ok(());
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -2396,6 +2550,15 @@ impl<'a> Interp<'a> {
             AssignOp::Mul => QmlValue::Number(current.to_number_js() * right.to_number_js()),
             AssignOp::Div => QmlValue::Number(current.to_number_js() / right.to_number_js()),
             AssignOp::Mod => QmlValue::Number(current.to_number_js() % right.to_number_js()),
+            AssignOp::BitXor => QmlValue::Number(
+                ((current.to_number_js() as i64) ^ (right.to_number_js() as i64)) as f64,
+            ),
+            AssignOp::BitAnd => QmlValue::Number(
+                ((current.to_number_js() as i64) & (right.to_number_js() as i64)) as f64,
+            ),
+            AssignOp::BitOr => QmlValue::Number(
+                ((current.to_number_js() as i64) | (right.to_number_js() as i64)) as f64,
+            ),
             _ => unreachable!(),
         };
         self.write_target(target, next.clone())?;
@@ -2423,6 +2586,25 @@ impl<'a> Interp<'a> {
                     }
                     "Date" if property == "now" => {
                         return Ok(QmlValue::Number(self.host.now_ms()));
+                    }
+                    "Date" if property == "UTC" => {
+                        let args = self.eval_args(args_expr)?;
+                        return Ok(QmlValue::Number(date_utc_from_args(&args)));
+                    }
+                    "Date" if property == "parse" => {
+                        let args = self.eval_args(args_expr)?;
+                        let text = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+                        return Ok(QmlValue::Number(parse_iso_date_ms(&text).unwrap_or(f64::NAN)));
+                    }
+                    "Qt" if property == "callLater" && self.lookup_local("Qt").is_none() => {
+                        let args = self.eval_args(args_expr)?;
+                        if let Some(callback) = args.first().cloned() {
+                            self.deferred.borrow_mut().push_back(DeferredCall {
+                                callback,
+                                args: args[1..].to_vec(),
+                            });
+                        }
+                        return Ok(QmlValue::Undefined);
                     }
                     "Array" if property == "isArray" => {
                         let args = self.eval_args(args_expr)?;
@@ -2487,6 +2669,13 @@ impl<'a> Interp<'a> {
                                     .map(json_stringify)
                                     .unwrap_or_else(|| "undefined".to_string()),
                             )),
+                            "parse" => {
+                                let text = args
+                                    .first()
+                                    .map(QmlValue::to_js_string)
+                                    .unwrap_or_default();
+                                Ok(json_parse(&text)?)
+                            }
                             _ => Err(JsError::new(format!(
                                 "JSON.{property} is not supported by MiniJs"
                             ))),
@@ -2499,7 +2688,8 @@ impl<'a> Interp<'a> {
 
         if let Expr::FunctionExpr { params, body, .. } = callee {
             let args = self.eval_args(args_expr)?;
-            return self.call_local_function(params.as_slice(), body, args);
+            let id = self.make_closure(params.clone(), Rc::clone(body));
+            return self.call_closure(id, args);
         }
 
         if let Expr::Ident(name) = callee {
@@ -2519,13 +2709,6 @@ impl<'a> Interp<'a> {
             }
             if let Some(result) = self.host.call_scope_method(name, &args) {
                 return result;
-            }
-            for scope in self.functions.iter().rev() {
-                if let Some((params, body)) = scope.get(name) {
-                    let params = params.clone();
-                    let body = body.clone();
-                    return self.call_local_function(&params, &body, args);
-                }
             }
             if let Some(info) = self.host.lookup_function(name) {
                 return self.call_qml_function(&info, args);
@@ -2553,7 +2736,7 @@ impl<'a> Interp<'a> {
                     return Ok(result);
                 }
             }
-            if is_callback_method(property) && args_expr.iter().any(is_function_expr) {
+            if is_callback_method(property) && !args_expr.is_empty() {
                 if let Some(result) = self.try_array_callback_method(object, property, args_expr)? {
                     return Ok(result);
                 }
@@ -2561,83 +2744,29 @@ impl<'a> Interp<'a> {
             if matches!(
                 property.as_str(),
                 "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "sort"
-            ) && !args_expr.iter().any(is_function_expr)
-            {
+            ) {
                 if let Some(result) = self.try_mutate_array_method(object, property, args_expr)? {
                     return Ok(result);
                 }
             }
             let receiver = self.eval_expr(object)?;
             let args = self.eval_args(args_expr)?;
-            match &receiver {
-                QmlValue::Object(id) => {
-                    if let Some(result) = self.host.call_method(*id, property, &args) {
-                        return result;
-                    }
-                    if let Some(info) = self.host.function_info(*id, property) {
-                        return self.call_qml_function(&info, args);
-                    }
-                    if let Some(QmlValue::Function(FunctionRef::Qml { owner, name })) =
-                        self.host.read_property(*id, property)
-                    {
-                        if let Some(info) = self.host.function_info(owner, &name) {
-                            return self.call_qml_function(&info, args);
+            if let QmlValue::Map(map) = &receiver {
+                if map.contains_key("__date_ms") {
+                    if let Some(new_ms) = date_set_ms(map, property, &args)? {
+                        if let Expr::Ident(name) = object.as_ref() {
+                            if let Some(scope) = self.local_scope(name) {
+                                let mut borrowed = scope.borrow_mut();
+                                if let Some(QmlValue::Map(slot)) = borrowed.get_mut(name) {
+                                    slot.insert("__date_ms".into(), QmlValue::Number(new_ms));
+                                }
+                            }
                         }
-                    }
-                    Err(JsError::new(format!(
-                        "'{property}' is not a function on object {id}"
-                    )))
-                }
-                QmlValue::Function(FunctionRef::Qml { owner, name }) => {
-                    let owner = *owner;
-                    let name = name.clone();
-                    if let Some(info) = self.host.function_info(owner, &name) {
-                        self.call_qml_function(&info, args)
-                    } else {
-                        Err(JsError::new(format!("unknown function '{name}'")))
+                        return Ok(QmlValue::Number(new_ms));
                     }
                 }
-                QmlValue::String(value) => call_string_method(value, property, &args, &self.regex_cache),
-                QmlValue::Array(values) => call_array_method(values, property, &args),
-                QmlValue::Number(value) => call_number_method(*value, property, &args),
-                QmlValue::Bool(value) => call_bool_method(*value, property, &args),
-                QmlValue::Map(map) => {
-                    if map.contains_key("__regex") {
-                        return call_regex_method(map, property, &args, &self.regex_cache);
-                    }
-                    if map.contains_key("__date_ms") {
-                        return call_date_method(map, property, &args);
-                    }
-                    if property == "toString" {
-                        return Ok(QmlValue::String("[object Object]".into()));
-                    }
-                    if property == "hasOwnProperty" {
-                        let key = args.first().map(QmlValue::to_js_string).unwrap_or_default();
-                        return Ok(QmlValue::Bool(map.contains_key(&key)));
-                    }
-                    if let Some(QmlValue::Function(FunctionRef::Qml { owner, name })) =
-                        map.get(property)
-                    {
-                        if let Some(info) = self.host.function_info(*owner, name) {
-                            return self.call_qml_function(&info, args);
-                        }
-                    } else if let Some(QmlValue::Function(FunctionRef::Builtin(kind))) =
-                        map.get(property)
-                    {
-                        return call_builtin_value(kind, &args);
-                    }
-                    Err(JsError::new(format!(
-                        "'{property}' is not a function on object"
-                    )))
-                }
-                QmlValue::Null => Err(JsError::new(format!(
-                    "cannot call method '{property}' of null"
-                ))),
-                QmlValue::Undefined => Err(JsError::new(format!(
-                    "cannot call method '{property}' of undefined"
-                ))),
-                QmlValue::Function(_) => Err(JsError::new("not a function")),
             }
+            self.call_method_on_value(&receiver, property, args)
         } else {
             let callee_value = self.eval_expr(callee)?;
             let args = self.eval_args(args_expr)?;
@@ -2654,20 +2783,120 @@ impl<'a> Interp<'a> {
                     Err(JsError::new(format!("unknown function '{name}'")))
                 }
             }
+            QmlValue::Function(FunctionRef::Local(id)) => self.call_closure(id, args),
             QmlValue::Function(FunctionRef::Builtin(kind)) => {
-                if let Some(name) = kind.strip_prefix("localfn:") {
-                    for scope in self.functions.iter().rev() {
-                        if let Some((params, body)) = scope.get(name) {
-                            let params = params.clone();
-                            let body = body.clone();
-                            return self.call_local_function(&params, &body, args);
-                        }
-                    }
-                    return Err(JsError::new(format!("unknown function '{name}'")));
-                }
                 call_builtin_value(&kind, &args)
             }
             _ => Err(JsError::new("value is not callable")),
+        }
+    }
+
+    fn call_method_on_value(
+        &mut self,
+        receiver: &QmlValue,
+        property: &str,
+        args: Vec<QmlValue>,
+    ) -> Result<QmlValue, JsError> {
+        match receiver {
+            QmlValue::Object(id) => {
+                if let Some(result) = self.host.call_method(*id, property, &args) {
+                    return result;
+                }
+                if let Some(info) = self.host.function_info(*id, property) {
+                    return self.call_qml_function(&info, args);
+                }
+                if let Some(value) = self.host.read_property(*id, property) {
+                    if matches!(value, QmlValue::Function(_)) {
+                        return self.invoke_value(value, args);
+                    }
+                }
+                Err(JsError::new(format!(
+                    "'{property}' is not a function on object {id}"
+                )))
+            }
+            QmlValue::Function(FunctionRef::Qml { owner, name }) => {
+                let owner = *owner;
+                let name = name.clone();
+                if let Some(info) = self.host.function_info(owner, &name) {
+                    self.call_qml_function(&info, args)
+                } else {
+                    Err(JsError::new(format!("unknown function '{name}'")))
+                }
+            }
+            QmlValue::Function(FunctionRef::Local(_)) | QmlValue::Function(FunctionRef::Builtin(_)) => {
+                match property {
+                    "call" => {
+                        let mut rest = args;
+                        if !rest.is_empty() {
+                            rest.remove(0);
+                        }
+                        self.invoke_value(receiver.clone(), rest)
+                    }
+                    "apply" => {
+                        let mut rest = args;
+                        if rest.len() >= 2 {
+                            rest.remove(0);
+                            let applied = match rest.remove(1) {
+                                QmlValue::Array(values) => values,
+                                _ => Vec::new(),
+                            };
+                            self.invoke_value(receiver.clone(), applied)
+                        } else {
+                            self.invoke_value(receiver.clone(), Vec::new())
+                        }
+                    }
+                    _ => Err(JsError::new(format!(
+                        "'{property}' is not a function on function"
+                    ))),
+                }
+            }
+            QmlValue::String(value) => {
+                self.call_string_method_value(value.clone(), property, args)
+            }
+            QmlValue::Array(values) => {
+                if is_callback_method(property) {
+                    if let Some(callback) = args.first().cloned() {
+                        if matches!(callback, QmlValue::Function(_)) {
+                            return self.call_array_callback_values(values, property, &args);
+                        }
+                    }
+                }
+                call_array_method(values, property, &args)
+            }
+            QmlValue::Number(value) => call_number_method(*value, property, &args),
+            QmlValue::Bool(value) => call_bool_method(*value, property, &args),
+            QmlValue::Map(map) => {
+                if map.contains_key("__regex") {
+                    return call_regex_method(map, property, &args, &self.regex_cache);
+                }
+                if map.contains_key("__date_ms") {
+                    if let Some(new_ms) = date_set_ms(map, property, &args)? {
+                        return Ok(QmlValue::Number(new_ms));
+                    }
+                    return call_date_method(map, property, &args);
+                }
+                if property == "toString" {
+                    return Ok(QmlValue::String("[object Object]".into()));
+                }
+                if property == "hasOwnProperty" {
+                    let key = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+                    return Ok(QmlValue::Bool(map.contains_key(&key)));
+                }
+                if let Some(value) = map.get(property).cloned() {
+                    if matches!(value, QmlValue::Function(_)) {
+                        return self.invoke_value(value, args);
+                    }
+                }
+                Err(JsError::new(format!(
+                    "'{property}' is not a function on object"
+                )))
+            }
+            QmlValue::Null => Err(JsError::new(format!(
+                "cannot call method '{property}' of null"
+            ))),
+            QmlValue::Undefined => Err(JsError::new(format!(
+                "cannot call method '{property}' of undefined"
+            ))),
         }
     }
 
@@ -2679,48 +2908,416 @@ impl<'a> Interp<'a> {
         Ok(args)
     }
 
-    fn call_local_function(
+    fn call_string_method_value(
         &mut self,
-        params: &[String],
-        body: &Rc<Vec<Stmt>>,
+        value: String,
+        method: &str,
         args: Vec<QmlValue>,
     ) -> Result<QmlValue, JsError> {
-        if self.depth >= MAX_CALL_DEPTH {
-            return Err(JsError::new("maximum call depth exceeded"));
+        if matches!(method, "replace" | "replaceAll") {
+            if matches!(args.get(1), Some(QmlValue::Function(_))) {
+                return self.replace_with_function(&value, method, &args);
+            }
         }
-        self.depth += 1;
-        let mut params_scope = FastMap::default();
-        for (index, param) in params.iter().enumerate() {
-            params_scope.insert(
-                param.clone(),
-                args.get(index).cloned().unwrap_or(QmlValue::Undefined),
-            );
+        call_string_method(&value, method, &args, &self.regex_cache)
+    }
+
+    fn replace_with_function(
+        &mut self,
+        value: &str,
+        method: &str,
+        args: &[QmlValue],
+    ) -> Result<QmlValue, JsError> {
+        let Some(callback) = args.get(1).cloned() else {
+            return Err(JsError::new("String.replace requires a replacer"));
+        };
+        let all = method == "replaceAll";
+        if let Some(QmlValue::Map(map)) = args.first() {
+            if map.contains_key("__regex") {
+                let Some(regex) = regex_from_qml(map, &self.regex_cache) else {
+                    return Ok(QmlValue::String(value.to_string()));
+                };
+                let global = all
+                    || map
+                        .get("__flags")
+                        .map(|flags| flags.to_js_string().contains('g'))
+                        .unwrap_or(false);
+                let mut matches: Vec<(usize, usize, Vec<Option<String>>)> = Vec::new();
+                if global {
+                    for caps in regex.captures_iter(value) {
+                        let Some(m) = caps.get(0) else { continue };
+                        let groups = (1..caps.len())
+                            .map(|index| caps.get(index).map(|cap| cap.as_str().to_string()))
+                            .collect::<Vec<_>>();
+                        matches.push((m.start(), m.end(), groups));
+                    }
+                } else if let Some(caps) = regex.captures(value) {
+                    let Some(m) = caps.get(0) else {
+                        return Ok(QmlValue::String(value.to_string()));
+                    };
+                    let groups = (1..caps.len())
+                        .map(|index| caps.get(index).map(|cap| cap.as_str().to_string()))
+                        .collect::<Vec<_>>();
+                    matches.push((m.start(), m.end(), groups));
+                }
+                let mut out = String::new();
+                let mut last = 0usize;
+                for (start, end, groups) in matches {
+                    if start < last {
+                        continue;
+                    }
+                    out.push_str(&value[last..start]);
+                    let offset = value[..start].chars().count() as f64;
+                    let mut call_args = Vec::with_capacity(groups.len() + 3);
+                    call_args.push(QmlValue::String(value[start..end].to_string()));
+                    for group in groups {
+                        call_args.push(match group {
+                            Some(text) => QmlValue::String(text),
+                            None => QmlValue::Undefined,
+                        });
+                    }
+                    call_args.push(QmlValue::Number(offset));
+                    call_args.push(QmlValue::String(value.to_string()));
+                    let replacement = self
+                        .invoke_value(callback.clone(), call_args)?
+                        .to_js_string();
+                    out.push_str(&replacement);
+                    last = end;
+                }
+                out.push_str(&value[last..]);
+                return Ok(QmlValue::String(out));
+            }
         }
-        self.scopes.push(params_scope);
-        self.functions.push(FastMap::default());
-        let result = self.exec_stmts(body);
-        self.scopes.pop();
-        self.functions.pop();
-        self.depth -= 1;
-        let flow = result?;
-        match flow {
-            JsFlow::Return(value) | JsFlow::Normal(value) => Ok(value),
-            JsFlow::Break => Err(JsError::new("'break' outside a loop")),
-            JsFlow::Continue => Err(JsError::new("'continue' outside a loop")),
+        let search = args
+            .first()
+            .map(QmlValue::to_js_string)
+            .unwrap_or_else(|| "undefined".to_string());
+        let mut positions: Vec<(usize, usize)> = Vec::new();
+        if search.is_empty() {
+            if all {
+                positions.push((0, 0));
+                for (index, ch) in value.char_indices() {
+                    positions.push((index + ch.len_utf8(), index + ch.len_utf8()));
+                }
+            } else {
+                positions.push((0, 0));
+            }
+        } else if all {
+            let mut cursor = 0usize;
+            while cursor <= value.len() {
+                let Some(relative) = value[cursor..].find(&search) else {
+                    break;
+                };
+                let start = cursor + relative;
+                let end = start + search.len();
+                positions.push((start, end));
+                cursor = end;
+            }
+        } else if let Some(start) = value.find(&search) {
+            positions.push((start, start + search.len()));
+        }
+        let mut out = String::new();
+        let mut last = 0usize;
+        for (start, end) in positions {
+            out.push_str(&value[last..start]);
+            let offset = value[..start].chars().count() as f64;
+            let replacement = self
+                .invoke_value(
+                    callback.clone(),
+                    vec![
+                        QmlValue::String(value[start..end].to_string()),
+                        QmlValue::Number(offset),
+                        QmlValue::String(value.to_string()),
+                    ],
+                )?
+                .to_js_string();
+            out.push_str(&replacement);
+            last = end;
+        }
+        out.push_str(&value[last..]);
+        Ok(QmlValue::String(out))
+    }
+
+    fn call_array_callback_values(
+        &mut self,
+        values: &[QmlValue],
+        method: &str,
+        args: &[QmlValue],
+    ) -> Result<QmlValue, JsError> {
+        let Some(callback) = args.first().cloned() else {
+            return Err(JsError::new("callback is not a function"));
+        };
+        let result = match method {
+            "map" | "flatMap" => {
+                let mut out = Vec::with_capacity(values.len());
+                for (index, value) in values.iter().enumerate() {
+                    let mapped = self.invoke_value(
+                        callback.clone(),
+                        vec![
+                            value.clone(),
+                            QmlValue::Number(index as f64),
+                            QmlValue::Array(values.to_vec()),
+                        ],
+                    )?;
+                    if method == "flatMap" {
+                        match mapped {
+                            QmlValue::Array(inner) => out.extend(inner),
+                            other => out.push(other),
+                        }
+                    } else {
+                        out.push(mapped);
+                    }
+                }
+                QmlValue::Array(out)
+            }
+            "filter" => {
+                let mut out = Vec::new();
+                for (index, value) in values.iter().enumerate() {
+                    let keep = self.invoke_value(
+                        callback.clone(),
+                        vec![
+                            value.clone(),
+                            QmlValue::Number(index as f64),
+                            QmlValue::Array(values.to_vec()),
+                        ],
+                    )?;
+                    if keep.is_truthy() {
+                        out.push(value.clone());
+                    }
+                }
+                QmlValue::Array(out)
+            }
+            "forEach" => {
+                for (index, value) in values.iter().enumerate() {
+                    self.invoke_value(
+                        callback.clone(),
+                        vec![
+                            value.clone(),
+                            QmlValue::Number(index as f64),
+                            QmlValue::Array(values.to_vec()),
+                        ],
+                    )?;
+                }
+                QmlValue::Undefined
+            }
+            "some" | "every" | "find" | "findIndex" => {
+                let mut outcome = if method == "every" {
+                    QmlValue::Bool(true)
+                } else if method == "find" {
+                    QmlValue::Undefined
+                } else if method == "findIndex" {
+                    QmlValue::Number(-1.0)
+                } else {
+                    QmlValue::Bool(false)
+                };
+                for (index, value) in values.iter().enumerate() {
+                    let keep = self.invoke_value(
+                        callback.clone(),
+                        vec![
+                            value.clone(),
+                            QmlValue::Number(index as f64),
+                            QmlValue::Array(values.to_vec()),
+                        ],
+                    )?;
+                    let truthy = keep.is_truthy();
+                    match method {
+                        "some" => {
+                            outcome = QmlValue::Bool(truthy);
+                            if truthy {
+                                break;
+                            }
+                        }
+                        "every" => {
+                            if !truthy {
+                                outcome = QmlValue::Bool(false);
+                                break;
+                            }
+                        }
+                        "find" => {
+                            if truthy {
+                                outcome = value.clone();
+                                break;
+                            }
+                        }
+                        "findIndex" => {
+                            if truthy {
+                                outcome = QmlValue::Number(index as f64);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                outcome
+            }
+            "reduce" => {
+                let (mut acc, start) = if args.len() >= 2 {
+                    (args[1].clone(), 0usize)
+                } else if let Some(first) = values.first() {
+                    (first.clone(), 1usize)
+                } else {
+                    return Err(JsError::new("reduce of empty array with no initial value"));
+                };
+                for index in start..values.len() {
+                    let value = &values[index];
+                    acc = self.invoke_value(
+                        callback.clone(),
+                        vec![
+                            acc,
+                            value.clone(),
+                            QmlValue::Number(index as f64),
+                            QmlValue::Array(values.to_vec()),
+                        ],
+                    )?;
+                }
+                acc
+            }
+            "sort" => {
+                let mut sorted = values.to_vec();
+                let mut swapped = true;
+                while swapped {
+                    swapped = false;
+                    for index in 0..sorted.len().saturating_sub(1) {
+                        let cmp = self.invoke_value(
+                            callback.clone(),
+                            vec![sorted[index].clone(), sorted[index + 1].clone()],
+                        )?;
+                        if cmp.to_number_js() > 0.0 {
+                            sorted.swap(index, index + 1);
+                            swapped = true;
+                        }
+                    }
+                }
+                QmlValue::Array(sorted)
+            }
+            _ => return Err(JsError::new(format!("Array.{method} is not supported by MiniJs"))),
+        };
+        Ok(result)
+    }
+
+    fn eval_delete(&mut self, expr: &Expr) -> Result<bool, JsError> {
+        match expr {
+            Expr::Member { object, property } => {
+                if let Expr::Ident(name) = object.as_ref() {
+                    if let Some(scope) = self.local_scope(name) {
+                        let mut borrowed = scope.borrow_mut();
+                        if let Some(slot) = borrowed.get_mut(name) {
+                            if let QmlValue::Map(map) = slot {
+                                map.remove(property);
+                                return Ok(true);
+                            }
+                            if matches!(slot, QmlValue::Array(_)) {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                let value = self.eval_expr(object)?;
+                Ok(!matches!(value, QmlValue::Object(_) | QmlValue::Function(_)))
+            }
+            Expr::Index { object, index } => {
+                if let Expr::Ident(name) = object.as_ref() {
+                    let key = self.eval_expr(index)?.to_js_string();
+                    if let Some(scope) = self.local_scope(name) {
+                        let mut borrowed = scope.borrow_mut();
+                        if let Some(slot) = borrowed.get_mut(name) {
+                            match slot {
+                                QmlValue::Map(map) => {
+                                    map.remove(&key);
+                                    return Ok(true);
+                                }
+                                QmlValue::Array(values) => {
+                                    if let Some(i) = parse_index(&key) {
+                                        if i < values.len() {
+                                            values[i] = QmlValue::Undefined;
+                                        }
+                                        return Ok(true);
+                                    }
+                                    return Ok(false);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let _ = self.eval_expr(object)?;
+                    return Ok(true);
+                }
+                let value = self.eval_expr(object)?;
+                let _ = self.eval_expr(index)?;
+                Ok(!matches!(value, QmlValue::Object(_) | QmlValue::Function(_)))
+            }
+            Expr::Ident(_) => Ok(false),
+            other => {
+                let _ = self.eval_expr(other)?;
+                Ok(true)
+            }
         }
     }
 
-    fn call_expr_function(
+    fn eval_optional_chain(
         &mut self,
-        expr: &Expr,
-        args: Vec<QmlValue>,
+        base: &Expr,
+        steps: &[ChainStep],
     ) -> Result<QmlValue, JsError> {
-        match expr {
-            Expr::FunctionExpr { params, body, .. } => {
-                self.call_local_function(params, body, args)
+        let mut current = self.eval_expr(base)?;
+        let mut index = 0usize;
+        while index < steps.len() {
+            match &steps[index] {
+                ChainStep::Member {
+                    property,
+                    optional,
+                } => {
+                    if *optional && current.is_nullish() {
+                        return Ok(QmlValue::Undefined);
+                    }
+                    if let Some(ChainStep::Call {
+                        args,
+                        optional: call_optional,
+                    }) = steps.get(index + 1)
+                    {
+                        if !*call_optional {
+                            let evaluated = self.eval_args(args)?;
+                            current = self.call_method_on_value(&current, property, evaluated)?;
+                            index += 2;
+                            continue;
+                        }
+                    }
+                    current = self.read_member(&current, property)?;
+                }
+                ChainStep::Index { index: expr_index, optional } => {
+                    if *optional && current.is_nullish() {
+                        return Ok(QmlValue::Undefined);
+                    }
+                    let key = self.eval_expr(expr_index)?;
+                    if let Some(ChainStep::Call {
+                        args,
+                        optional: call_optional,
+                    }) = steps.get(index + 1)
+                    {
+                        if !*call_optional {
+                            let evaluated = self.eval_args(args)?;
+                            current = self.call_method_on_value(
+                                &current,
+                                &key.to_js_string(),
+                                evaluated,
+                            )?;
+                            index += 2;
+                            continue;
+                        }
+                    }
+                    current = self.read_index(&current, &key)?;
+                }
+                ChainStep::Call { args, optional } => {
+                    if *optional && current.is_nullish() {
+                        return Ok(QmlValue::Undefined);
+                    }
+                    let evaluated = self.eval_args(args)?;
+                    current = self.invoke_value(current, evaluated)?;
+                }
             }
-            _ => Err(JsError::new("callback is not a function")),
+            index += 1;
         }
+        Ok(current)
     }
 
     fn try_prototype_call(
@@ -2769,7 +3366,9 @@ impl<'a> Interp<'a> {
                 QmlValue::Array(values) => call_array_method(values, method, rest)?,
                 _ => QmlValue::Undefined,
             },
-            "String" => call_string_method(&receiver.to_js_string(), method, rest, &self.regex_cache)?,
+            "String" => {
+                self.call_string_method_value(receiver.to_js_string(), method, rest.to_vec())?
+            }
             "Number" => call_number_method(receiver.to_number_js(), method, rest)?,
             "Boolean" => call_bool_method(receiver.is_truthy(), method, rest)?,
             _ => QmlValue::Undefined,
@@ -2787,162 +3386,27 @@ impl<'a> Interp<'a> {
         let QmlValue::Array(values) = receiver else {
             return Ok(None);
         };
-        let callback = args_expr.iter().find(|expr| is_function_expr(expr));
-        let Some(callback) = callback else {
+        let Some(callback_expr) = args_expr.first() else {
             return Ok(None);
         };
-        let result: Option<QmlValue>;
-        let mut sorted: Option<Vec<QmlValue>> = None;
-        match method {
-            "map" => {
-                let mut out = Vec::with_capacity(values.len());
-                for (index, value) in values.iter().enumerate() {
-                    out.push(self.call_expr_function(
-                        callback,
-                        vec![
-                            value.clone(),
-                            QmlValue::Number(index as f64),
-                            QmlValue::Array(values.clone()),
-                        ],
-                    )?);
-                }
-                result = Some(QmlValue::Array(out));
-            }
-            "filter" => {
-                let mut out = Vec::new();
-                for (index, value) in values.iter().enumerate() {
-                    let keep = self.call_expr_function(
-                        callback,
-                        vec![
-                            value.clone(),
-                            QmlValue::Number(index as f64),
-                            QmlValue::Array(values.clone()),
-                        ],
-                    )?;
-                    if keep.is_truthy() {
-                        out.push(value.clone());
-                    }
-                }
-                result = Some(QmlValue::Array(out));
-            }
-            "forEach" => {
-                for (index, value) in values.iter().enumerate() {
-                    self.call_expr_function(
-                        callback,
-                        vec![
-                            value.clone(),
-                            QmlValue::Number(index as f64),
-                            QmlValue::Array(values.clone()),
-                        ],
-                    )?;
-                }
-                result = Some(QmlValue::Undefined);
-            }
-            "some" | "every" | "find" | "findIndex" => {
-                let mut outcome = if method == "every" {
-                    QmlValue::Bool(true)
-                } else if method == "find" || method == "findIndex" {
-                    if method == "find" {
-                        QmlValue::Undefined
-                    } else {
-                        QmlValue::Number(-1.0)
-                    }
-                } else {
-                    QmlValue::Bool(false)
-                };
-                for (index, value) in values.iter().enumerate() {
-                    let keep = self.call_expr_function(
-                        callback,
-                        vec![
-                            value.clone(),
-                            QmlValue::Number(index as f64),
-                            QmlValue::Array(values.clone()),
-                        ],
-                    )?;
-                    let truthy = keep.is_truthy();
-                    match method {
-                        "some" => {
-                            outcome = QmlValue::Bool(truthy);
-                            if truthy {
-                                break;
-                            }
-                        }
-                        "every" => {
-                            if !truthy {
-                                outcome = QmlValue::Bool(false);
-                                break;
-                            }
-                        }
-                        "find" => {
-                            if truthy {
-                                outcome = value.clone();
-                                break;
-                            }
-                        }
-                        "findIndex" => {
-                            if truthy {
-                                outcome = QmlValue::Number(index as f64);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                result = Some(outcome);
-            }
-            "reduce" => {
-                let initial_expr = args_expr.iter().find(|expr| !is_function_expr(expr));
-                let (mut acc, start) = if let Some(initial_expr) = initial_expr {
-                    (self.eval_expr(initial_expr)?, 0usize)
-                } else if let Some(first) = values.first() {
-                    (first.clone(), 1usize)
-                } else {
-                    return Err(JsError::new("reduce of empty array with no initial value"));
-                };
-                for index in start..values.len() {
-                    let value = &values[index];
-                    acc = self.call_expr_function(
-                        callback,
-                        vec![
-                            acc,
-                            value.clone(),
-                            QmlValue::Number(index as f64),
-                            QmlValue::Array(values.clone()),
-                        ],
-                    )?;
-                }
-                result = Some(acc);
-            }
-            "sort" => {
-                let mut sorted_values = values.clone();
-                let mut swapped = true;
-                while swapped {
-                    swapped = false;
-                    for index in 0..sorted_values.len().saturating_sub(1) {
-                        let cmp = self.call_expr_function(
-                            callback,
-                            vec![
-                                sorted_values[index].clone(),
-                                sorted_values[index + 1].clone(),
-                            ],
-                        )?;
-                        if cmp.to_number_js() > 0.0 {
-                            sorted_values.swap(index, index + 1);
-                            swapped = true;
-                        }
-                    }
-                }
-                sorted = Some(sorted_values.clone());
-                result = Some(QmlValue::Array(sorted_values));
-            }
-            _ => return Ok(None),
+        let callback = self.eval_expr(callback_expr)?;
+        if !matches!(callback, QmlValue::Function(_)) {
+            return Ok(None);
         }
-        if let Some(sorted_values) = sorted {
-            if let Ok(target) = expr_to_target(object.clone()) {
-                let _ = self.write_target(&target, QmlValue::Array(sorted_values));
+        let mut args = Vec::with_capacity(args_expr.len());
+        args.push(callback);
+        for expr in args_expr.iter().skip(1) {
+            args.push(self.eval_expr(expr)?);
+        }
+        let result = self.call_array_callback_values(&values, method, &args)?;
+        if method == "sort" {
+            if let QmlValue::Array(sorted) = &result {
+                if let Ok(target) = expr_to_target(object.clone()) {
+                    let _ = self.write_target(&target, QmlValue::Array(sorted.clone()));
+                }
             }
         }
-        Ok(result)
+        Ok(Some(result))
     }
 
     fn try_mutate_array_method(
@@ -2962,8 +3426,9 @@ impl<'a> Interp<'a> {
             let is_local_array = matches!(self.lookup_local(name), Some(QmlValue::Array(_)));
             if is_local_array {
                 let args = self.eval_args(args_expr)?;
-                if let Some(slot) = self.local_slot_mut(name) {
-                    if let QmlValue::Array(values) = slot {
+                if let Some(scope) = self.local_scope(name) {
+                    let mut borrowed = scope.borrow_mut();
+                    if let Some(QmlValue::Array(values)) = borrowed.get_mut(name) {
                         let result = mutate_array_in_place(values, method, &args)?;
                         return Ok(Some(result));
                     }
@@ -3006,11 +3471,9 @@ impl<'a> Interp<'a> {
                 args.get(index).cloned().unwrap_or(QmlValue::Undefined),
             );
         }
-        self.scopes.push(params_scope);
-        self.functions.push(FastMap::default());
+        self.scopes.push(Rc::new(RefCell::new(params_scope)));
         let result = self.exec_stmts(&program);
         self.scopes.pop();
-        self.functions.pop();
         self.host.pop_scope();
         self.host_cache.clear();
         self.depth -= 1;
@@ -3031,20 +3494,28 @@ fn eval_binary(op: BinOp, left: &QmlValue, right: &QmlValue) -> QmlValue {
         BinOp::Div => QmlValue::Number(left.to_number_js() / right.to_number_js()),
         BinOp::Mod => QmlValue::Number(left.to_number_js() % right.to_number_js()),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            let ordering = match (left, right) {
-                (QmlValue::String(a), QmlValue::String(b)) => {
-                    if op == BinOp::Lt {
-                        return QmlValue::Bool(a < b);
+            let left_date = date_ms_of(left);
+            let right_date = date_ms_of(right);
+            let ordering = if left_date.is_some() || right_date.is_some() {
+                let l = left_date.unwrap_or_else(|| left.to_number_js());
+                let r = right_date.unwrap_or_else(|| right.to_number_js());
+                l.partial_cmp(&r)
+            } else {
+                match (left, right) {
+                    (QmlValue::String(a), QmlValue::String(b)) => {
+                        if op == BinOp::Lt {
+                            return QmlValue::Bool(a < b);
+                        }
+                        if op == BinOp::Le {
+                            return QmlValue::Bool(a <= b);
+                        }
+                        if op == BinOp::Gt {
+                            return QmlValue::Bool(a > b);
+                        }
+                        return QmlValue::Bool(a >= b);
                     }
-                    if op == BinOp::Le {
-                        return QmlValue::Bool(a <= b);
-                    }
-                    if op == BinOp::Gt {
-                        return QmlValue::Bool(a > b);
-                    }
-                    return QmlValue::Bool(a >= b);
+                    _ => left.to_number_js().partial_cmp(&right.to_number_js()),
                 }
-                _ => left.to_number_js().partial_cmp(&right.to_number_js()),
             };
             let result = match (op, ordering) {
                 (BinOp::Lt, Some(std::cmp::Ordering::Less)) => true,
@@ -3055,8 +3526,8 @@ fn eval_binary(op: BinOp, left: &QmlValue, right: &QmlValue) -> QmlValue {
             };
             QmlValue::Bool(result)
         }
-        BinOp::Eq => QmlValue::Bool(left.loose_eq(right)),
-        BinOp::Ne => QmlValue::Bool(!left.loose_eq(right)),
+        BinOp::Eq => QmlValue::Bool(date_loose_eq(left, right).unwrap_or_else(|| left.loose_eq(right))),
+        BinOp::Ne => QmlValue::Bool(!date_loose_eq(left, right).unwrap_or_else(|| left.loose_eq(right))),
         BinOp::StrictEq => QmlValue::Bool(left.strict_eq(right)),
         BinOp::StrictNe => QmlValue::Bool(!left.strict_eq(right)),
         BinOp::BitAnd => {
@@ -3292,6 +3763,34 @@ fn eval_math(property: &str, args: &[QmlValue]) -> Result<QmlValue, JsError> {
         "pow" => number(0).powf(number(1)),
         "sqrt" => number(0).sqrt(),
         "cbrt" => number(0).cbrt(),
+        "imul" => {
+            let a = js_to_int32(number(0));
+            let b = js_to_int32(number(1));
+            a.wrapping_mul(b) as f64
+        }
+        "hypot" => {
+            let mut sum = 0.0f64;
+            let mut has_inf = false;
+            let mut has_nan = false;
+            for arg in args {
+                let value = arg.to_number_js();
+                if value.is_nan() {
+                    has_nan = true;
+                } else if value.is_infinite() {
+                    has_inf = true;
+                } else {
+                    let magnitude = value.abs();
+                    sum += magnitude * magnitude;
+                }
+            }
+            if has_inf {
+                f64::INFINITY
+            } else if has_nan {
+                f64::NAN
+            } else {
+                sum.sqrt()
+            }
+        }
         "sin" => number(0).sin(),
         "cos" => number(0).cos(),
         "tan" => number(0).tan(),
@@ -3299,20 +3798,26 @@ fn eval_math(property: &str, args: &[QmlValue]) -> Result<QmlValue, JsError> {
         "acos" => number(0).acos(),
         "atan" => number(0).atan(),
         "atan2" => number(0).atan2(number(1)),
+        "sinh" => number(0).sinh(),
+        "cosh" => number(0).cosh(),
+        "tanh" => number(0).tanh(),
+        "asinh" => number(0).asinh(),
+        "acosh" => number(0).acosh(),
+        "atanh" => number(0).atanh(),
         "log" => number(0).ln(),
         "log2" => number(0).log2(),
         "log10" => number(0).log10(),
+        "log1p" => number(0).ln_1p(),
         "exp" => number(0).exp(),
+        "expm1" => number(0).exp_m1(),
+        "clz32" => (js_to_int32(number(0)) as u32).leading_zeros() as f64,
+        "fround" => (number(0) as f32) as f64,
         "random" => next_pseudo_random(),
         other => {
             return Err(JsError::new(format!("Math.{other} is not supported by MiniJs")));
         }
     };
     Ok(QmlValue::Number(value))
-}
-
-fn is_function_expr(expr: &Expr) -> bool {
-    matches!(expr, Expr::FunctionExpr { .. })
 }
 
 fn is_callback_method(method: &str) -> bool {
@@ -3450,37 +3955,178 @@ fn call_regex_method(
     }
 }
 
+fn date_ms_of(value: &QmlValue) -> Option<f64> {
+    match value {
+        QmlValue::Map(map) => map.get("__date_ms").and_then(QmlValue::as_f64),
+        _ => None,
+    }
+}
+
+fn date_loose_eq(left: &QmlValue, right: &QmlValue) -> Option<bool> {
+    let left_date = date_ms_of(left);
+    let right_date = date_ms_of(right);
+    if left_date.is_none() && right_date.is_none() {
+        return None;
+    }
+    let compare = |date: f64, other: &QmlValue| -> Option<bool> {
+        match other {
+            QmlValue::Number(number) => Some(date == *number),
+            QmlValue::String(text) => text.trim().parse::<f64>().ok().map(|number| date == number),
+            QmlValue::Bool(flag) => Some(date == if *flag { 1.0 } else { 0.0 }),
+            QmlValue::Map(map) if map.contains_key("__date_ms") => {
+                Some(date == map.get("__date_ms").and_then(QmlValue::as_f64).unwrap_or(f64::NAN))
+            }
+            _ => Some(false),
+        }
+    };
+    if let Some(date) = left_date {
+        compare(date, right)
+    } else {
+        right_date.and_then(|date| compare(date, left))
+    }
+}
+
+fn parse_iso_date_ms(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i64 = text[0..4].parse().ok()?;
+    let month: i64 = text[5..7].parse().ok()?;
+    let day: i64 = text[8..10].parse().ok()?;
+    let mut hours = 0.0f64;
+    let mut minutes = 0.0f64;
+    let mut seconds = 0.0f64;
+    let mut millis = 0.0f64;
+    if bytes.len() > 10 && (bytes[10] == b'T' || bytes[10] == b't' || bytes[10] == b' ') {
+        let time_part = &text[11..];
+        let time_part = time_part.trim_end_matches('Z').trim_end_matches('z');
+        let mut pieces = time_part.split(':');
+        if let Some(hour) = pieces.next() {
+            hours = hour.parse().ok()?;
+        }
+        if let Some(minute) = pieces.next() {
+            minutes = minute.parse().ok()?;
+        }
+        if let Some(second) = pieces.next() {
+            if let Some((whole, frac)) = second.split_once('.') {
+                seconds = whole.parse().ok()?;
+                let digits: String = frac.chars().take(3).collect();
+                let padded = format!("{digits:0<3}");
+                millis = padded.parse().ok()?;
+            } else {
+                seconds = second.parse().ok()?;
+            }
+        }
+    }
+    Some(date_parts_to_ms(year, month - 1, day as f64, hours, minutes, seconds, millis))
+}
+
+fn date_utc_from_args(args: &[QmlValue]) -> f64 {
+    if args.is_empty() {
+        return f64::NAN;
+    }
+    let number = |index: usize, default: f64| -> f64 {
+        match args.get(index) {
+            Some(value) => value.to_number_js(),
+            None => default,
+        }
+    };
+    let mut year = number(0, f64::NAN);
+    if !year.is_finite() {
+        return f64::NAN;
+    }
+    let year_int = year.trunc();
+    if (0.0..=99.0).contains(&year_int) {
+        year = 1900.0 + year_int;
+    }
+    let month = number(1, 0.0);
+    let day = number(2, 1.0);
+    let hours = number(3, 0.0);
+    let minutes = number(4, 0.0);
+    let seconds = number(5, 0.0);
+    let millis = number(6, 0.0);
+    if [year, month, day, hours, minutes, seconds, millis]
+        .iter()
+        .any(|value| !value.is_finite())
+    {
+        return f64::NAN;
+    }
+    date_parts_to_ms(
+        year as i64,
+        month as i64,
+        day,
+        hours,
+        minutes,
+        seconds,
+        millis,
+    )
+}
+
+fn date_parts_to_ms(
+    year: i64,
+    month_index: i64,
+    day: f64,
+    hours: f64,
+    minutes: f64,
+    seconds: f64,
+    millis: f64,
+) -> f64 {
+    let total_months = year * 12 + month_index;
+    let normalized_year = total_months.div_euclid(12);
+    let normalized_month = total_months.rem_euclid(12) + 1;
+    let days = days_from_civil(normalized_year, normalized_month, 1) as f64 + (day - 1.0);
+    days * 86_400_000.0
+        + hours * 3_600_000.0
+        + minutes * 60_000.0
+        + seconds * 1000.0
+        + millis
+}
+
 fn make_date(args: &[QmlValue], now_ms: f64) -> QmlValue {
     let ms = if args.is_empty() {
         now_ms
     } else if args.len() == 1 {
         match &args[0] {
             QmlValue::Number(value) => *value,
-            QmlValue::String(text) => {
-                // Accept ISO-like `YYYY-MM-DD...`; otherwise fall back to now.
-                let bytes = text.as_bytes();
-                if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
-                    let year: i64 = text[0..4].parse().unwrap_or(1970);
-                    let month: i64 = text[5..7].parse().unwrap_or(1);
-                    let day: i64 = text[8..10].parse().unwrap_or(1);
-                    days_from_civil(year, month, day) as f64 * 86_400_000.0
-                } else {
-                    now_ms
-                }
-            }
+            QmlValue::String(text) => parse_iso_date_ms(text).unwrap_or(f64::NAN),
             other => other.to_number_js(),
         }
     } else {
-        let num = |i: usize| args.get(i).and_then(QmlValue::as_f64).unwrap_or(0.0);
-        let year = num(0) as i64;
-        let month = num(1) as i64 + 1;
-        let day = if args.len() > 2 { num(2) as i64 } else { 1 };
-        let days = days_from_civil(year, month, day) as f64;
-        days * 86_400_000.0
-            + num(3) * 3_600_000.0
-            + num(4) * 60_000.0
-            + num(5) * 1000.0
-            + if args.len() > 6 { num(6) } else { 0.0 }
+        let number = |index: usize, default: f64| -> f64 {
+            match args.get(index) {
+                Some(value) => value.to_number_js(),
+                None => default,
+            }
+        };
+        let mut year = number(0, 0.0);
+        let year_int = year.trunc();
+        if (0.0..=99.0).contains(&year_int) {
+            year = 1900.0 + year_int;
+        }
+        let month = number(1, 0.0);
+        let day = number(2, 1.0);
+        let hours = number(3, 0.0);
+        let minutes = number(4, 0.0);
+        let seconds = number(5, 0.0);
+        let millis = number(6, 0.0);
+        if [year, month, day, hours, minutes, seconds, millis]
+            .iter()
+            .any(|value| !value.is_finite())
+        {
+            f64::NAN
+        } else {
+            date_parts_to_ms(
+                year as i64,
+                month as i64,
+                day,
+                hours,
+                minutes,
+                seconds,
+                millis,
+            )
+        }
     };
     let mut result = BTreeMap::new();
     result.insert("__date_ms".into(), QmlValue::Number(ms));
@@ -3510,6 +4156,147 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+fn date_decompose(ms: f64) -> (i64, i64, i64, i64, i64, i64, i64) {
+    let total_days = (ms / 86_400_000.0).floor() as i64;
+    let day_ms = ms - total_days as f64 * 86_400_000.0;
+    let (year, month, day) = civil_from_days(total_days);
+    let hours = (day_ms / 3_600_000.0).floor() as i64;
+    let minutes = ((day_ms - hours as f64 * 3_600_000.0) / 60_000.0).floor() as i64;
+    let seconds = ((day_ms
+        - hours as f64 * 3_600_000.0
+        - minutes as f64 * 60_000.0)
+        / 1000.0)
+        .floor() as i64;
+    let millis = (ms - total_days as f64 * 86_400_000.0
+        - hours as f64 * 3_600_000.0
+        - minutes as f64 * 60_000.0
+        - seconds as f64 * 1000.0)
+        .floor() as i64;
+    (year, month, day, hours, minutes, seconds, millis)
+}
+
+fn date_set_ms(
+    map: &BTreeMap<String, QmlValue>,
+    property: &str,
+    args: &[QmlValue],
+) -> Result<Option<f64>, JsError> {
+    let ms = map
+        .get("__date_ms")
+        .and_then(QmlValue::as_f64)
+        .unwrap_or(f64::NAN);
+    if property == "setTime" {
+        return Ok(Some(
+            args.first().map(QmlValue::to_number_js).unwrap_or(f64::NAN),
+        ));
+    }
+    if !matches!(
+        property,
+        "setDate"
+            | "setUTCDate"
+            | "setHours"
+            | "setUTCHours"
+            | "setMinutes"
+            | "setUTCMinutes"
+            | "setSeconds"
+            | "setUTCSeconds"
+            | "setMilliseconds"
+            | "setUTCMilliseconds"
+            | "setMonth"
+            | "setUTCMonth"
+            | "setFullYear"
+            | "setUTCFullYear"
+    ) {
+        return Ok(None);
+    }
+    if !ms.is_finite() {
+        return Ok(Some(f64::NAN));
+    }
+    let (year, month, day, hours, minutes, seconds, millis) = date_decompose(ms);
+    let arg_num = |index: usize, default: f64| -> f64 {
+        match args.get(index) {
+            Some(value) => value.to_number_js(),
+            None => default,
+        }
+    };
+    let mut new_year = year;
+    let mut new_month = month - 1;
+    let mut new_day = day as f64;
+    let mut new_hours = hours as f64;
+    let mut new_minutes = minutes as f64;
+    let mut new_seconds = seconds as f64;
+    let mut new_millis = millis as f64;
+    match property {
+        "setDate" | "setUTCDate" => {
+            new_day = arg_num(0, f64::NAN);
+        }
+        "setHours" | "setUTCHours" => {
+            new_hours = arg_num(0, f64::NAN);
+            if args.len() > 1 {
+                new_minutes = arg_num(1, f64::NAN);
+            }
+            if args.len() > 2 {
+                new_seconds = arg_num(2, f64::NAN);
+            }
+            if args.len() > 3 {
+                new_millis = arg_num(3, f64::NAN);
+            }
+        }
+        "setMinutes" | "setUTCMinutes" => {
+            new_minutes = arg_num(0, f64::NAN);
+            if args.len() > 1 {
+                new_seconds = arg_num(1, f64::NAN);
+            }
+            if args.len() > 2 {
+                new_millis = arg_num(2, f64::NAN);
+            }
+        }
+        "setSeconds" | "setUTCSeconds" => {
+            new_seconds = arg_num(0, f64::NAN);
+            if args.len() > 1 {
+                new_millis = arg_num(1, f64::NAN);
+            }
+        }
+        "setMilliseconds" | "setUTCMilliseconds" => {
+            new_millis = arg_num(0, f64::NAN);
+        }
+        "setMonth" | "setUTCMonth" => {
+            new_month = arg_num(0, f64::NAN).trunc() as i64;
+            if args.len() > 1 {
+                new_day = arg_num(1, f64::NAN);
+            }
+        }
+        "setFullYear" | "setUTCFullYear" => {
+            new_year = arg_num(0, f64::NAN).trunc() as i64;
+            if args.len() > 1 {
+                new_month = arg_num(1, f64::NAN).trunc() as i64;
+            }
+            if args.len() > 2 {
+                new_day = arg_num(2, f64::NAN);
+            }
+        }
+        _ => {}
+    }
+    let values = [
+        new_day,
+        new_hours,
+        new_minutes,
+        new_seconds,
+        new_millis,
+    ];
+    if values.iter().any(|value| !value.is_finite()) || args.first().is_some_and(|v| !v.to_number_js().is_finite()) {
+        return Ok(Some(f64::NAN));
+    }
+    Ok(Some(date_parts_to_ms(
+        new_year,
+        new_month,
+        new_day,
+        new_hours,
+        new_minutes,
+        new_seconds,
+        new_millis,
+    )))
+}
+
 fn call_date_method(
     map: &BTreeMap<String, QmlValue>,
     property: &str,
@@ -3518,32 +4305,23 @@ fn call_date_method(
     let ms = map
         .get("__date_ms")
         .and_then(QmlValue::as_f64)
-        .unwrap_or(0.0);
+        .unwrap_or(f64::NAN);
+    let (year, month, day, hours, minutes, seconds, millis) = date_decompose(ms);
     let total_days = (ms / 86_400_000.0).floor() as i64;
-    let day_ms = ms - total_days as f64 * 86_400_000.0;
-    let (year, month, day) = civil_from_days(total_days);
     let weekday = ((total_days + 4).rem_euclid(7)) as f64;
-    let hours = (day_ms / 3_600_000.0).floor();
-    let minutes = ((day_ms - hours * 3_600_000.0) / 60_000.0).floor();
-    let seconds = ((day_ms - hours * 3_600_000.0 - minutes * 60_000.0) / 1000.0).floor();
-    let millis = (ms - total_days as f64 * 86_400_000.0
-        - hours * 3_600_000.0
-        - minutes * 60_000.0
-        - seconds * 1000.0)
-        .floor();
     let value = match property {
         "getTime" | "valueOf" => QmlValue::Number(ms),
-        "getFullYear" => QmlValue::Number(year as f64),
-        "getMonth" => QmlValue::Number((month - 1) as f64),
-        "getDate" => QmlValue::Number(day as f64),
-        "getDay" => QmlValue::Number(weekday),
-        "getHours" => QmlValue::Number(hours),
-        "getMinutes" => QmlValue::Number(minutes),
-        "getSeconds" => QmlValue::Number(seconds),
-        "getMilliseconds" => QmlValue::Number(millis),
+        "getFullYear" | "getUTCFullYear" => QmlValue::Number(year as f64),
+        "getMonth" | "getUTCMonth" => QmlValue::Number((month - 1) as f64),
+        "getDate" | "getUTCDate" => QmlValue::Number(day as f64),
+        "getDay" | "getUTCDay" => QmlValue::Number(weekday),
+        "getHours" | "getUTCHours" => QmlValue::Number(hours as f64),
+        "getMinutes" | "getUTCMinutes" => QmlValue::Number(minutes as f64),
+        "getSeconds" | "getUTCSeconds" => QmlValue::Number(seconds as f64),
+        "getMilliseconds" | "getUTCMilliseconds" => QmlValue::Number(millis as f64),
         "getTimezoneOffset" => QmlValue::Number(0.0),
-        "toString" | "toISOString" => QmlValue::String(format!(
-            "{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}"
+        "toString" | "toISOString" | "toJSON" => QmlValue::String(format!(
+            "{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z"
         )),
         other => {
             return Err(JsError::new(format!(
@@ -3552,6 +4330,18 @@ fn call_date_method(
         }
     };
     Ok(value)
+}
+
+fn js_to_int32(value: f64) -> i32 {
+    if !value.is_finite() || value == 0.0 {
+        return 0;
+    }
+    let wrapped = value.trunc().rem_euclid(4_294_967_296.0);
+    if wrapped >= 2_147_483_648.0 {
+        (wrapped - 4_294_967_296.0) as i32
+    } else {
+        wrapped as i32
+    }
 }
 
 fn call_object_static(
@@ -4356,6 +5146,399 @@ fn call_bool_method(value: bool, method: &str, _args: &[QmlValue]) -> Result<Qml
             "Boolean.{other} is not supported by MiniJs"
         ))),
     }
+}
+
+fn hex_nibble(ch: char) -> Option<u8> {
+    ch.to_digit(16).map(|value| value as u8)
+}
+
+fn parse_qml_color(input: &str) -> Option<(f64, f64, f64, f64)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(hex) = lower.strip_prefix('#') {
+        let digits = hex.as_bytes();
+        let byte = |index: usize| -> Option<u8> {
+            let high = hex_nibble(digits[index] as char)?;
+            let low = hex_nibble(digits[index + 1] as char)?;
+            Some(high * 16 + low)
+        };
+        let nibble = |index: usize| -> Option<f64> {
+            hex_nibble(digits[index] as char).map(|value| (value * 17) as f64 / 255.0)
+        };
+        return match digits.len() {
+            3 => Some((nibble(0)?, nibble(1)?, nibble(2)?, 1.0)),
+            4 => Some((nibble(1)?, nibble(2)?, nibble(3)?, nibble(0)?)),
+            6 => Some((
+                byte(0)? as f64 / 255.0,
+                byte(2)? as f64 / 255.0,
+                byte(4)? as f64 / 255.0,
+                1.0,
+            )),
+            8 => Some((
+                byte(2)? as f64 / 255.0,
+                byte(4)? as f64 / 255.0,
+                byte(6)? as f64 / 255.0,
+                byte(0)? as f64 / 255.0,
+            )),
+            _ => None,
+        };
+    }
+    if lower.starts_with("rgb(") || lower.starts_with("rgba(") {
+        let open = lower.find('(')?;
+        let close = lower.rfind(')')?;
+        if close != lower.len() - 1 || close <= open {
+            return None;
+        }
+        let inner = &lower[open + 1..close];
+        let tokens: Vec<&str> = inner
+            .split(|ch: char| ch == ',' || ch == '/' || ch.is_whitespace())
+            .filter(|token| !token.is_empty())
+            .collect();
+        if tokens.len() != 3 && tokens.len() != 4 {
+            return None;
+        }
+        let channel = |token: &str| -> Option<f64> {
+            if let Some(percent) = token.strip_suffix('%') {
+                Some((percent.parse::<f64>().ok()? / 100.0).clamp(0.0, 1.0))
+            } else {
+                Some((token.parse::<f64>().ok()? / 255.0).clamp(0.0, 1.0))
+            }
+        };
+        let alpha = |token: &str| -> Option<f64> {
+            if let Some(percent) = token.strip_suffix('%') {
+                Some((percent.parse::<f64>().ok()? / 100.0).clamp(0.0, 1.0))
+            } else {
+                let value = token.parse::<f64>().ok()?;
+                if value > 1.0 {
+                    Some((value / 255.0).clamp(0.0, 1.0))
+                } else {
+                    Some(value.clamp(0.0, 1.0))
+                }
+            }
+        };
+        let r = channel(tokens[0])?;
+        let g = channel(tokens[1])?;
+        let b = channel(tokens[2])?;
+        let a = if tokens.len() == 4 {
+            alpha(tokens[3])?
+        } else {
+            1.0
+        };
+        return Some((r, g, b, a));
+    }
+    let named: (u32, u32, u32, u32) = match lower.as_str() {
+        "transparent" => (0, 0, 0, 0),
+        "black" => (0, 0, 0, 255),
+        "white" => (255, 255, 255, 255),
+        "red" => (255, 0, 0, 255),
+        "green" => (0, 128, 0, 255),
+        "lime" => (0, 255, 0, 255),
+        "blue" => (0, 0, 255, 255),
+        "yellow" => (255, 255, 0, 255),
+        "cyan" | "aqua" => (0, 255, 255, 255),
+        "magenta" | "fuchsia" => (255, 0, 255, 255),
+        "gray" | "grey" => (128, 128, 128, 255),
+        "silver" => (192, 192, 192, 255),
+        "maroon" => (128, 0, 0, 255),
+        "olive" => (128, 128, 0, 255),
+        "navy" => (0, 0, 128, 255),
+        "purple" => (128, 0, 128, 255),
+        "teal" => (0, 128, 128, 255),
+        "orange" => (255, 165, 0, 255),
+        "pink" => (255, 192, 203, 255),
+        "brown" => (165, 42, 42, 255),
+        "gold" => (255, 215, 0, 255),
+        "darkgray" | "darkgrey" => (169, 169, 169, 255),
+        "lightgray" | "lightgrey" => (211, 211, 211, 255),
+        "darkred" => (139, 0, 0, 255),
+        "darkgreen" => (0, 100, 0, 255),
+        "darkblue" => (0, 0, 139, 255),
+        "darkcyan" => (0, 139, 139, 255),
+        "darkmagenta" => (139, 0, 139, 255),
+        "darkyellow" => (128, 128, 0, 255),
+        "lightblue" => (173, 216, 230, 255),
+        "lightgreen" => (144, 238, 144, 255),
+        _ => return None,
+    };
+    Some((
+        named.0 as f64 / 255.0,
+        named.1 as f64 / 255.0,
+        named.2 as f64 / 255.0,
+        named.3 as f64 / 255.0,
+    ))
+}
+
+struct JsonReader {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl JsonReader {
+    fn new(text: &str) -> Self {
+        Self {
+            chars: text.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn error<T>(&self, message: impl Into<String>) -> Result<T, JsError> {
+        Err(JsError::new(format!(
+            "JSON.parse: {} at position {}",
+            message.into(),
+            self.pos
+        )))
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.chars.get(self.pos).copied() {
+            if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<QmlValue, JsError> {
+        self.skip_ws();
+        match self.peek() {
+            Some('{') => self.parse_object(),
+            Some('[') => self.parse_array(),
+            Some('"') => Ok(QmlValue::String(self.parse_string()?)),
+            Some('t') => {
+                self.expect_literal("true")?;
+                Ok(QmlValue::Bool(true))
+            }
+            Some('f') => {
+                self.expect_literal("false")?;
+                Ok(QmlValue::Bool(false))
+            }
+            Some('n') => {
+                self.expect_literal("null")?;
+                Ok(QmlValue::Null)
+            }
+            Some(ch) if ch == '-' || ch.is_ascii_digit() => self.parse_number(),
+            Some(ch) => self.error(format!("unexpected character '{ch}'")),
+            None => self.error("unexpected end of input"),
+        }
+    }
+
+    fn expect_literal(&mut self, literal: &str) -> Result<(), JsError> {
+        for expected in literal.chars() {
+            if self.peek() != Some(expected) {
+                return self.error(format!("expected '{literal}'"));
+            }
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    fn parse_object(&mut self) -> Result<QmlValue, JsError> {
+        self.pos += 1;
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some('}') {
+            self.pos += 1;
+            return Ok(QmlValue::Map(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some('"') {
+                return self.error("expected string key");
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(':') {
+                return self.error("expected ':' after object key");
+            }
+            self.pos += 1;
+            let value = self.parse_value()?;
+            map.insert(key, value);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.pos += 1;
+                }
+                Some('}') => {
+                    self.pos += 1;
+                    return Ok(QmlValue::Map(map));
+                }
+                Some(ch) => return self.error(format!("unexpected character '{ch}' in object")),
+                None => return self.error("unterminated object"),
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<QmlValue, JsError> {
+        self.pos += 1;
+        let mut values = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.pos += 1;
+            return Ok(QmlValue::Array(values));
+        }
+        loop {
+            values.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.pos += 1;
+                }
+                Some(']') => {
+                    self.pos += 1;
+                    return Ok(QmlValue::Array(values));
+                }
+                Some(ch) => return self.error(format!("unexpected character '{ch}' in array")),
+                None => return self.error("unterminated array"),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, JsError> {
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let Some(ch) = self.peek() else {
+                return self.error("unterminated string");
+            };
+            self.pos += 1;
+            match ch {
+                '"' => return Ok(out),
+                '\\' => {
+                    let Some(esc) = self.peek() else {
+                        return self.error("unterminated escape sequence");
+                    };
+                    self.pos += 1;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.peek() != Some('\\') {
+                                    return self.error("unpaired high surrogate");
+                                }
+                                self.pos += 1;
+                                if self.peek() != Some('u') {
+                                    return self.error("unpaired high surrogate");
+                                }
+                                self.pos += 1;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return self.error("invalid low surrogate");
+                                }
+                                let combined =
+                                    0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                let Some(decoded) = char::from_u32(combined) else {
+                                    return self.error("invalid unicode escape");
+                                };
+                                out.push(decoded);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return self.error("unpaired low surrogate");
+                            } else {
+                                let Some(decoded) = char::from_u32(code) else {
+                                    return self.error("invalid unicode escape");
+                                };
+                                out.push(decoded);
+                            }
+                        }
+                        other => {
+                            return self.error(format!("invalid escape sequence '\\{other}'"));
+                        }
+                    }
+                }
+                ch if (ch as u32) < 0x20 => {
+                    return self.error("unescaped control character in string");
+                }
+                other => out.push(other),
+            }
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, JsError> {
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let Some(ch) = self.peek() else {
+                return self.error("incomplete unicode escape");
+            };
+            let Some(digit) = hex_nibble(ch) else {
+                return self.error("invalid unicode escape");
+            };
+            self.pos += 1;
+            value = (value << 4) | digit as u32;
+        }
+        Ok(value)
+    }
+
+    fn parse_number(&mut self) -> Result<QmlValue, JsError> {
+        let start = self.pos;
+        if self.peek() == Some('-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some('0') => {
+                self.pos += 1;
+                if self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                    return self.error("leading zeros are not allowed");
+                }
+            }
+            Some(ch) if ch.is_ascii_digit() => {
+                while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return self.error("invalid number"),
+        }
+        if self.peek() == Some('.') {
+            self.pos += 1;
+            if !self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                return self.error("expected digit after decimal point");
+            }
+            while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some('e') | Some('E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some('+') | Some('-')) {
+                self.pos += 1;
+            }
+            if !self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                return self.error("expected exponent digits");
+            }
+            while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        let text: String = self.chars[start..self.pos].iter().collect();
+        let value = text
+            .parse::<f64>()
+            .map_err(|_| JsError::new(format!("JSON.parse: invalid number '{text}'")))?;
+        Ok(QmlValue::Number(value))
+    }
+}
+
+fn json_parse(text: &str) -> Result<QmlValue, JsError> {
+    let mut reader = JsonReader::new(text);
+    let value = reader.parse_value()?;
+    reader.skip_ws();
+    if reader.pos != reader.chars.len() {
+        return reader.error("unexpected trailing characters");
+    }
+    Ok(value)
 }
 
 fn json_stringify(value: &QmlValue) -> String {
