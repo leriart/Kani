@@ -67,13 +67,7 @@ pub fn install_qt_singleton(engine: &mut Engine) -> ObjectId {
     engine.register_native_method(qt, "rgba", |_engine, _object, args| {
         let channel = |i: usize| args.get(i).and_then(QmlValue::as_f64).unwrap_or(0.0);
         let (r, g, b, a) = (channel(0), channel(1), channel(2), channel(3));
-        Ok(QmlValue::String(format!(
-            "rgba({}, {}, {}, {})",
-            (r.clamp(0.0, 1.0) * 255.0).round() as u32,
-            (g.clamp(0.0, 1.0) * 255.0).round() as u32,
-            (b.clamp(0.0, 1.0) * 255.0).round() as u32,
-            a.clamp(0.0, 1.0)
-        )))
+        Ok(QmlValue::String(format_rgba(r, g, b, a)))
     });
     engine.register_native_method(qt, "hsla", |_engine, _object, args| {
         let h = args.first().and_then(QmlValue::as_f64).unwrap_or(0.0);
@@ -81,13 +75,7 @@ pub fn install_qt_singleton(engine: &mut Engine) -> ObjectId {
         let l = args.get(2).and_then(QmlValue::as_f64).unwrap_or(0.0);
         let a = args.get(3).and_then(QmlValue::as_f64).unwrap_or(1.0);
         let (r, g, b) = hsl_to_rgb(h, s, l);
-        Ok(QmlValue::String(format!(
-            "rgba({}, {}, {}, {})",
-            (r * 255.0).round() as u32,
-            (g * 255.0).round() as u32,
-            (b * 255.0).round() as u32,
-            a.clamp(0.0, 1.0)
-        )))
+        Ok(QmlValue::String(format_rgba(r, g, b, a)))
     });
     for method in ["rect", "point", "size", "vector2d", "vector4d", "matrix4x4"] {
         engine.register_native_method(qt, method, move |_engine, _object, args| {
@@ -238,41 +226,154 @@ fn qt_constants() -> Vec<(String, QmlValue)> {
     map.into_iter().map(|(k, v)| (k, v)).collect()
 }
 
-fn parse_hex_color(color: &str) -> (f64, f64, f64, f64) {
+fn format_rgba(r: f64, g: f64, b: f64, a: f64) -> String {
+    format!(
+        "rgba({}, {}, {}, {})",
+        (r.clamp(0.0, 1.0) * 255.0).round() as u32,
+        (g.clamp(0.0, 1.0) * 255.0).round() as u32,
+        (b.clamp(0.0, 1.0) * 255.0).round() as u32,
+        a.clamp(0.0, 1.0)
+    )
+}
+
+/// Local color parser for `Qt.alpha`/`darker`/`lighter`, matching the
+/// subset of color strings accepted by `kani-render::Color::parse`.
+fn parse_color(color: &str) -> (f64, f64, f64, f64) {
     let value = color.trim().to_ascii_lowercase();
+    if let Some(hsl) = parse_functional_color(&value) {
+        return hsl;
+    }
     let hex = value.strip_prefix('#').unwrap_or("");
     let pair = |s: &str| u8::from_str_radix(s, 16).ok().map(f64::from);
-    match hex.len() {
-        3 => (
+    let from_hex = match hex.len() {
+        3 => Some((
             pair(&hex[0..1]).unwrap_or(0.0) * 17.0,
             pair(&hex[1..2]).unwrap_or(0.0) * 17.0,
             pair(&hex[2..3]).unwrap_or(0.0) * 17.0,
             1.0,
-        ),
-        4 => (
+        )),
+        4 => Some((
             pair(&hex[1..2]).unwrap_or(0.0) * 17.0,
             pair(&hex[2..3]).unwrap_or(0.0) * 17.0,
             pair(&hex[3..4]).unwrap_or(0.0) * 17.0,
             pair(&hex[0..1]).unwrap_or(255.0) / 255.0,
-        ),
-        6 => (
+        )),
+        6 => Some((
             pair(&hex[0..2]).unwrap_or(0.0),
             pair(&hex[2..4]).unwrap_or(0.0),
             pair(&hex[4..6]).unwrap_or(0.0),
             1.0,
-        ),
-        8 => (
+        )),
+        8 => Some((
             pair(&hex[2..4]).unwrap_or(0.0),
             pair(&hex[4..6]).unwrap_or(0.0),
             pair(&hex[6..8]).unwrap_or(0.0),
             pair(&hex[0..2]).unwrap_or(255.0) / 255.0,
-        ),
+        )),
+        _ => None,
+    };
+    if let Some(value) = from_hex {
+        return value;
+    }
+    match value.as_str() {
+        "transparent" => (0.0, 0.0, 0.0, 0.0),
+        "black" => (0.0, 0.0, 0.0, 1.0),
+        "white" => (255.0, 255.0, 255.0, 1.0),
+        "red" => (255.0, 0.0, 0.0, 1.0),
+        "green" => (0.0, 128.0, 0.0, 1.0),
+        "blue" => (0.0, 0.0, 255.0, 1.0),
+        "yellow" => (255.0, 255.0, 0.0, 1.0),
+        "cyan" | "aqua" => (0.0, 255.0, 255.0, 1.0),
+        "magenta" | "fuchsia" => (255.0, 0.0, 255.0, 1.0),
+        "gray" | "grey" => (128.0, 128.0, 128.0, 1.0),
         _ => (0.0, 0.0, 0.0, 1.0),
     }
 }
 
+fn parse_functional_color(value: &str) -> Option<(f64, f64, f64, f64)> {
+    let open = value.find('(')?;
+    if !value.ends_with(')') {
+        return None;
+    }
+    let name = value[..open].trim();
+    let inner = &value[open + 1..value.len() - 1];
+    let tokens: Vec<&str> = inner
+        .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let parse_f = |token: &str| token.trim().parse::<f64>().ok();
+    match name {
+        "rgb" | "rgba" if tokens.len() == 3 || tokens.len() == 4 => {
+            let channel = |token: &str| {
+                let token = token.trim();
+                let value = if let Some(percent) = token.strip_suffix('%') {
+                    parse_f(percent)? / 100.0 * 255.0
+                } else {
+                    parse_f(token)?
+                };
+                Some(value.clamp(0.0, 255.0))
+            };
+            let r = channel(tokens[0])?;
+            let g = channel(tokens[1])?;
+            let b = channel(tokens[2])?;
+            let a = if tokens.len() == 4 {
+                let token = tokens[3].trim();
+                let value = if let Some(percent) = token.strip_suffix('%') {
+                    parse_f(percent)? / 100.0
+                } else {
+                    let value = parse_f(token)?;
+                    if value > 1.0 { value / 255.0 } else { value }
+                };
+                value.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            Some((r, g, b, a))
+        }
+        "hsl" | "hsla" if tokens.len() == 3 || tokens.len() == 4 => {
+            let hue_token = tokens[0].trim();
+            let degrees = if let Some(v) = hue_token.strip_suffix("deg") {
+                parse_f(v)?
+            } else if let Some(v) = hue_token.strip_suffix("turn") {
+                parse_f(v)? * 360.0
+            } else if let Some(v) = hue_token.strip_suffix("rad") {
+                parse_f(v)? * 180.0 / std::f64::consts::PI
+            } else {
+                parse_f(hue_token)?
+            };
+            let unit = |token: &str| {
+                let token = token.trim();
+                let value = if let Some(percent) = token.strip_suffix('%') {
+                    parse_f(percent)? / 100.0
+                } else {
+                    let value = parse_f(token)?;
+                    if value > 1.0 { value / 100.0 } else { value }
+                };
+                Some(value.clamp(0.0, 1.0))
+            };
+            let s = unit(tokens[1])?;
+            let l = unit(tokens[2])?;
+            let a = if tokens.len() == 4 {
+                let token = tokens[3].trim();
+                let value = if let Some(percent) = token.strip_suffix('%') {
+                    parse_f(percent)? / 100.0
+                } else {
+                    let value = parse_f(token)?;
+                    if value > 1.0 { value / 255.0 } else { value }
+                };
+                value.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let (r, g, b) = hsl_to_rgb_degrees(degrees, s, l);
+            Some((r * 255.0, g * 255.0, b * 255.0, a))
+        }
+        _ => None,
+    }
+}
+
 fn with_alpha(color: &str, alpha: f64) -> String {
-    let (r, g, b, _) = parse_hex_color(color);
+    let (r, g, b, _) = parse_color(color);
     format!(
         "#{:02x}{:02x}{:02x}{:02x}",
         (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -283,7 +384,7 @@ fn with_alpha(color: &str, alpha: f64) -> String {
 }
 
 fn scale_color(color: &str, factor: f64) -> String {
-    let (r, g, b, a) = parse_hex_color(color);
+    let (r, g, b, a) = parse_color(color);
     let channel = |value: f64| (value * factor).clamp(0.0, 255.0).round() as u8;
     format!(
         "#{:02x}{:02x}{:02x}{:02x}",
@@ -294,12 +395,24 @@ fn scale_color(color: &str, factor: f64) -> String {
     )
 }
 
+/// Qt's `Qt.hsla()` takes hue, saturation and lightness in `0.0..=1.0`.
 fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
-    let h = ((h % 360.0) + 360.0) % 360.0 / 360.0;
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    let h = if h.is_finite() { h - h.floor() } else { 0.0 };
+    hsl_to_rgb_unit(h, s, l)
+}
+
+fn hsl_to_rgb_degrees(degrees: f64, s: f64, l: f64) -> (f64, f64, f64) {
+    let h = ((degrees % 360.0) + 360.0) % 360.0 / 360.0;
+    hsl_to_rgb_unit(h, s, l)
+}
+
+fn hsl_to_rgb_unit(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let x = c * (1.0 - ((h * 6.0) % 2.0 - 1.0).abs());
     let m = l - c / 2.0;
-    let (r, g, b) = match (h * 6.0) as u32 {
+    let (r, g, b) = match ((h * 6.0) as i64).rem_euclid(6) {
         0 => (c, x, 0.0),
         1 => (x, c, 0.0),
         2 => (0.0, c, x),

@@ -163,11 +163,7 @@ impl FileSystem for RuntimeFs {
             .any(|root| target.starts_with(root));
         if allowed {
             drop(state);
-            return std::fs::write(path, data).map_err(|err| match err.kind() {
-                std::io::ErrorKind::PermissionDenied => FileError::PermissionDenied,
-                std::io::ErrorKind::NotFound => FileError::FileNotFound,
-                _ => FileError::Unknown,
-            });
+            return atomic_write(Path::new(path), data);
         }
         Err(FileError::PermissionDenied)
     }
@@ -199,6 +195,70 @@ impl FileSystem for RuntimeFs {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0))
     }
+}
+
+fn map_fs_error(err: &std::io::Error) -> FileError {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => FileError::PermissionDenied,
+        std::io::ErrorKind::NotFound => FileError::FileNotFound,
+        _ => FileError::Unknown,
+    }
+}
+
+/// Writes through a unique temporary file in the target directory and renames
+/// it into place, so readers never observe a partially written file and no
+/// temporary files remain on success or failure.
+fn atomic_write(path: &Path, data: &[u8]) -> Result<(), FileError> {
+    use std::io::Write;
+
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().ok_or(FileError::Unknown)?;
+    let file_name = file_name.to_string_lossy();
+    let mut temp_path = None;
+    let mut file = None;
+    for _ in 0..16 {
+        let id = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{}.kani-tmp-{}-{}",
+            file_name,
+            std::process::id(),
+            id
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(opened) => {
+                temp_path = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(map_fs_error(&err)),
+        }
+    }
+    let (Some(temp_path), Some(mut file)) = (temp_path, file) else {
+        return Err(FileError::Unknown);
+    };
+    let write_result = file
+        .write_all(data)
+        .and_then(|_| file.flush())
+        .map_err(|err| map_fs_error(&err));
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(map_fs_error(&err));
+    }
+    Ok(())
 }
 
 struct FileNative {
@@ -289,19 +349,28 @@ fn serialize_json_adapter(engine: &Engine, object: ObjectId) -> Option<String> {
     serde_json::to_string(&serde_json::Value::Object(map)).ok()
 }
 
-fn sync_file_props(engine: &mut Engine, object: ObjectId, native: &FileNative) {
-    let _ = engine.set_property(
-        object,
-        "text",
-        QmlValue::String(native.model.text().to_string()),
-    );
-    let _ = engine.set_property(
-        object,
-        "data",
-        QmlValue::String(String::from_utf8_lossy(native.model.data()).into_owned()),
-    );
-    let _ = engine.set_property(object, "loaded", QmlValue::Bool(native.model.loaded()));
-    if let Some(code) = native.model.last_error() {
+#[derive(Clone)]
+struct FileSnapshot {
+    text: String,
+    data: String,
+    loaded: bool,
+    error: Option<FileError>,
+}
+
+fn file_snapshot(native: &FileNative) -> FileSnapshot {
+    FileSnapshot {
+        text: native.model.text().to_string(),
+        data: String::from_utf8_lossy(native.model.data()).into_owned(),
+        loaded: native.model.loaded(),
+        error: native.model.last_error(),
+    }
+}
+
+fn apply_file_snapshot(engine: &mut Engine, object: ObjectId, snapshot: &FileSnapshot) {
+    let _ = engine.set_property(object, "text", QmlValue::String(snapshot.text.clone()));
+    let _ = engine.set_property(object, "data", QmlValue::String(snapshot.data.clone()));
+    let _ = engine.set_property(object, "loaded", QmlValue::Bool(snapshot.loaded));
+    if let Some(code) = snapshot.error {
         let _ = engine.set_property(
             object,
             "error",
@@ -310,20 +379,32 @@ fn sync_file_props(engine: &mut Engine, object: ObjectId, native: &FileNative) {
     }
 }
 
-fn drain_file_events(
+#[derive(Default)]
+struct FileEventSummary {
+    saved: bool,
+    save_failed: bool,
+}
+
+fn emit_file_events(
     engine: &mut Engine,
     object: ObjectId,
-    model: &mut kani_shell::io::FileView,
-    _native: &FileNative,
-) {
-    let events = model.drain_events();
+    events: Vec<kani_shell::io::FileEvent>,
+    text: &str,
+) -> FileEventSummary {
+    let mut summary = FileEventSummary::default();
     for event in events {
         match event {
             kani_shell::io::FileEvent::Loaded => {
-                sync_json_adapter(engine, object, model.text());
+                sync_json_adapter(engine, object, text);
                 let _ = engine.emit_signal(object, "loaded", vec![]);
             }
             kani_shell::io::FileEvent::LoadFailed(err) => {
+                let _ = engine.set_property(object, "loaded", QmlValue::Bool(false));
+                let _ = engine.set_property(
+                    object,
+                    "error",
+                    QmlValue::Number(err.as_usize() as f64),
+                );
                 let _ = engine.emit_signal(
                     object,
                     "loadFailed",
@@ -331,9 +412,16 @@ fn drain_file_events(
                 );
             }
             kani_shell::io::FileEvent::Saved => {
+                summary.saved = true;
                 let _ = engine.emit_signal(object, "saved", vec![]);
             }
             kani_shell::io::FileEvent::SaveFailed(err) => {
+                summary.save_failed = true;
+                let _ = engine.set_property(
+                    object,
+                    "error",
+                    QmlValue::Number(err.as_usize() as f64),
+                );
                 let _ = engine.emit_signal(
                     object,
                     "saveFailed",
@@ -341,15 +429,22 @@ fn drain_file_events(
                 );
             }
             kani_shell::io::FileEvent::FileChanged => {
+                sync_json_adapter(engine, object, text);
                 let _ = engine.emit_signal(object, "fileChanged", vec![]);
             }
         }
     }
+    summary
 }
 
 fn sync_file_model_from_props(engine: &Engine, object: ObjectId, native: &mut FileNative) {
     if let Ok(QmlValue::String(path)) = engine.get_property(object, "path") {
+        // Avoid an implicit reload inside FileView::set_path while syncing;
+        // the explicit preload listener below performs it once with events.
+        let preload = native.model.preload();
+        native.model.set_preload(false);
         native.model.set_path(path);
+        native.model.set_preload(preload);
     }
     if let Ok(value) = engine.get_property(object, "preload") {
         native.model.set_preload(value.is_truthy());
@@ -392,24 +487,96 @@ fn file_reload(
         return false;
     }
     let now = engine.clock_ms() as u64;
-    let result = {
+    let (result, events, snapshot) = {
         let mut state = native.borrow_mut();
         let result = state.model.reload(now);
-        if result.is_ok() {
-            sync_file_props(engine, object, &state);
-        }
-        let mut model = std::mem::replace(&mut state.model, kani_shell::io::FileView::new());
-        drain_file_events(engine, object, &mut model, &state);
-        state.model = model;
-        result
+        let events = state.model.drain_events();
+        let snapshot = file_snapshot(&state);
+        (result, events, snapshot)
     };
-    if result.is_err() {
+    if result.is_ok() {
+        apply_file_snapshot(engine, object, &snapshot);
+    } else {
         let _ = engine.set_property(object, "loaded", QmlValue::Bool(false));
     }
+    emit_file_events(engine, object, events, &snapshot.text);
     result.is_ok()
 }
 
-fn register_fileview_factory(engine: &mut Engine, shared: SharedState) {
+fn file_poll(engine: &mut Engine, object: ObjectId, native: &Rc<RefCell<FileNative>>) -> bool {
+    if engine.object(object).is_none() {
+        return false;
+    }
+    let now = engine.clock_ms() as u64;
+    let (changed, events, snapshot) = {
+        let Ok(mut state) = native.try_borrow_mut() else {
+            return false;
+        };
+        sync_file_model_from_props(engine, object, &mut state);
+        state.block_all_reads = engine
+            .get_property(object, "blockAllReads")
+            .map(|v| v.is_truthy())
+            .unwrap_or(false);
+        if state.block_all_reads
+            || !state.model.watch_changes()
+            || !state.model.loaded()
+            || state.model.path().is_empty()
+        {
+            return false;
+        }
+        let changed = state.model.poll(now);
+        let events = state.model.drain_events();
+        let snapshot = file_snapshot(&state);
+        (changed, events, snapshot)
+    };
+    if !changed && events.is_empty() {
+        return false;
+    }
+    apply_file_snapshot(engine, object, &snapshot);
+    emit_file_events(engine, object, events, &snapshot.text);
+    changed
+}
+
+fn run_file_write(
+    engine: &mut Engine,
+    object: ObjectId,
+    native: &Rc<RefCell<FileNative>>,
+    write: impl FnOnce(&mut kani_shell::io::FileView, u64) -> Result<(), FileError>,
+) {
+    let now = engine.clock_ms() as u64;
+    let (result, events, snapshot) = {
+        let mut state = native.borrow_mut();
+        sync_file_model_from_props(engine, object, &mut state);
+        let result = write(&mut state.model, now);
+        let events = state.model.drain_events();
+        let snapshot = file_snapshot(&state);
+        (result, events, snapshot)
+    };
+    apply_file_snapshot(engine, object, &snapshot);
+    let summary = emit_file_events(engine, object, events, &snapshot.text);
+    if let Err(err) = result {
+        if !summary.save_failed {
+            let _ = engine.set_property(
+                object,
+                "error",
+                QmlValue::Number(err.as_usize() as f64),
+            );
+            let _ = engine.emit_signal(
+                object,
+                "saveFailed",
+                vec![QmlValue::Number(err.as_usize() as f64)],
+            );
+        }
+    }
+}
+
+type FileViewRegistry = Rc<RefCell<Vec<(ObjectId, std::rc::Weak<RefCell<FileNative>>)>>>;
+
+fn register_fileview_factory(
+    engine: &mut Engine,
+    shared: SharedState,
+    registry: FileViewRegistry,
+) {
     engine.register_native_factory("FileView", move |engine, object| {
         let model = kani_shell::io::FileView::new()
             .with_fs(Box::new(RuntimeFs { shared: shared.clone() }));
@@ -417,6 +584,7 @@ fn register_fileview_factory(engine: &mut Engine, shared: SharedState) {
             model,
             block_all_reads: false,
         }));
+        registry.borrow_mut().push((object, Rc::downgrade(&native)));
         {
             let native = native.clone();
             engine.register_native_method(object, "reload", move |engine, object, _args| {
@@ -458,20 +626,9 @@ fn register_fileview_factory(engine: &mut Engine, shared: SharedState) {
             let native = native.clone();
             engine.register_native_method(object, "setText", move |engine, object, args| {
                 let text = args.first().map(QmlValue::to_js_string).unwrap_or_default();
-                let now = engine.clock_ms() as u64;
-                let result = {
-                    let mut state = native.borrow_mut();
-                    sync_file_model_from_props(engine, object, &mut state);
-                    let result = state.model.set_text(&text, now);
-                    if result.is_ok() {
-                        sync_file_props(engine, object, &state);
-                    }
-                    let mut model = std::mem::replace(&mut state.model, kani_shell::io::FileView::new());
-                    drain_file_events(engine, object, &mut model, &state);
-                    state.model = model;
-                    result
-                };
-                let _ = result;
+                run_file_write(engine, object, &native, |model, now| {
+                    model.set_text(&text, now)
+                });
                 Ok(QmlValue::Undefined)
             });
         }
@@ -479,37 +636,19 @@ fn register_fileview_factory(engine: &mut Engine, shared: SharedState) {
             let native = native.clone();
             engine.register_native_method(object, "setData", move |engine, object, args| {
                 let bytes = args.first().map(QmlValue::to_js_string).unwrap_or_default();
-                let now = engine.clock_ms() as u64;
-                let result = {
-                    let mut state = native.borrow_mut();
-                    sync_file_model_from_props(engine, object, &mut state);
-                    let result = state.model.set_data(bytes.as_bytes(), now);
-                    if result.is_ok() {
-                        sync_file_props(engine, object, &state);
-                    }
-                    let mut model = std::mem::replace(&mut state.model, kani_shell::io::FileView::new());
-                    drain_file_events(engine, object, &mut model, &state);
-                    state.model = model;
-                    result
-                };
-                let _ = result;
+                run_file_write(engine, object, &native, |model, now| {
+                    model.set_data(bytes.as_bytes(), now)
+                });
                 Ok(QmlValue::Undefined)
             });
         }
         {
             let native = native.clone();
             engine.register_native_method(object, "writeAdapter", move |engine, object, _args| {
-                let text = serialize_json_adapter(engine, object);
-                if let Some(text) = text {
-                    let now = engine.clock_ms() as u64;
-                    let mut state = native.borrow_mut();
-                    sync_file_model_from_props(engine, object, &mut state);
-                    if state.model.set_text(&text, now).is_ok() {
-                        sync_file_props(engine, object, &state);
-                    }
-                    let mut model = std::mem::replace(&mut state.model, kani_shell::io::FileView::new());
-                    drain_file_events(engine, object, &mut model, &state);
-                    state.model = model;
+                if let Some(text) = serialize_json_adapter(engine, object) {
+                    run_file_write(engine, object, &native, |model, now| {
+                        model.set_text(&text, now)
+                    });
                 }
                 Ok(QmlValue::Undefined)
             });
@@ -539,6 +678,12 @@ fn register_fileview_factory(engine: &mut Engine, shared: SharedState) {
                         let _ = file_reload(engine, object, &native, false);
                     }
                 }
+            });
+        }
+        {
+            let registry = registry.clone();
+            engine.register_native_destroy_hook(object, move |_engine, object| {
+                registry.borrow_mut().retain(|(id, _)| *id != object);
             });
         }
     });
@@ -661,6 +806,47 @@ fn build_process_config(
         .unwrap_or(false);
     config.environment = read_environment(engine, object);
     config
+}
+
+fn spawn_detached_config(config: &kani_shell::io::ProcessConfig) -> Result<(), std::io::Error> {
+    let Some(program) = config.command.first() else {
+        return Ok(());
+    };
+    let mut command = std::process::Command::new(program);
+    command.args(&config.command[1..]);
+    if let Some(dir) = &config.working_directory {
+        command.current_dir(dir);
+    }
+    if config.clear_environment {
+        command.env_clear();
+    }
+    for (key, value) in &config.environment {
+        command.env(key, value);
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    // Reap the child in the background without blocking the caller, so
+    // long-running detached helpers never accumulate zombies.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+pub(crate) fn spawn_detached_command(command: &[String]) -> Result<(), std::io::Error> {
+    let config = kani_shell::io::ProcessConfig {
+        command: command.to_vec(),
+        ..kani_shell::io::ProcessConfig::default()
+    };
+    spawn_detached_config(&config)
 }
 
 fn process_allowed(shared: &SharedState, command: &[String]) -> bool {
@@ -1144,7 +1330,14 @@ fn register_process_factory(
             let shared = shared.clone();
             engine.register_native_method(object, "startDetached", move |engine, object, _args| {
                 let command = read_command(engine, object);
-                shared.borrow_mut().process_log.push(command);
+                if command.is_empty() {
+                    return Ok(QmlValue::Undefined);
+                }
+                shared.borrow_mut().process_log.push(command.clone());
+                if process_allowed(&shared, &command) {
+                    let config = build_process_config(engine, object, command);
+                    let _ = spawn_detached_config(&config);
+                }
                 Ok(QmlValue::Undefined)
             });
         }
@@ -1242,10 +1435,22 @@ fn register_raw_level_factory(engine: &mut Engine, shared: SharedState) {
 }
 
 pub(crate) fn register_io_hooks(engine: &mut Engine, shared: SharedState) {
-    register_fileview_factory(engine, shared.clone());
+    let files: FileViewRegistry = Rc::new(RefCell::new(Vec::new()));
+    register_fileview_factory(engine, shared.clone(), files.clone());
     let processes: ProcessRegistry = Rc::new(RefCell::new(Vec::new()));
     register_process_factory(engine, shared.clone(), processes.clone());
     engine.register_native_flush_hook(move |engine| {
+        let file_entries: Vec<(ObjectId, Rc<RefCell<FileNative>>)> = {
+            let mut registry = files.borrow_mut();
+            registry.retain(|(_, weak)| weak.upgrade().is_some());
+            registry
+                .iter()
+                .filter_map(|(object, weak)| weak.upgrade().map(|native| (*object, native)))
+                .collect()
+        };
+        for (object, native) in file_entries {
+            file_poll(engine, object, &native);
+        }
         let entries: Vec<(ObjectId, Rc<RefCell<ProcessNative>>)> = {
             let mut registry = processes.borrow_mut();
             registry.retain(|(_, weak)| weak.upgrade().is_some());

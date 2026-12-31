@@ -1,7 +1,9 @@
 //! Core Quickshell shell types, the global `Quickshell` singleton and the
 //! Kabuto window-spec manifest helper.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use kani_shell::window::{
     Anchors, KeyboardInteractivity, Layer, Margins, WindowSpec,
@@ -347,6 +349,98 @@ pub fn install_quickshell_types(engine: &mut Engine) {
     );
 }
 
+fn xdg_dir(env: &dyn Fn(&str) -> Option<String>, variable: &str, home_suffix: &str) -> String {
+    if let Some(value) = env(variable) {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed.trim_end_matches('/').to_string();
+        }
+    }
+    if let Some(home) = env("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return format!("{}/{}", trimmed.trim_end_matches('/'), home_suffix);
+        }
+    }
+    String::new()
+}
+
+fn join_quickshell_path(base: &str, path: &str) -> String {
+    if base.is_empty() {
+        return path.to_string();
+    }
+    if path.is_empty() {
+        return base.to_string();
+    }
+    if path.starts_with('/') {
+        return path.to_string();
+    }
+    format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
+}
+
+fn resolve_icon_path(
+    icons: &BTreeMap<String, String>,
+    name: &str,
+    check: bool,
+) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(path) = icons.get(name) {
+        return Some(path.clone());
+    }
+    if let Some(rest) = name.strip_prefix("file://") {
+        let path = if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            format!("/{rest}")
+        };
+        if !check || std::path::Path::new(&path).is_file() {
+            return Some(name.to_string());
+        }
+        if let Some(guessed) = guess_icon_extension(&path) {
+            return Some(guessed);
+        }
+        return None;
+    }
+    if name.starts_with('/') {
+        if !check {
+            return Some(name.to_string());
+        }
+        if std::path::Path::new(name).is_file() {
+            return Some(name.to_string());
+        }
+        return guess_icon_extension(name);
+    }
+    None
+}
+
+fn guess_icon_extension(path: &str) -> Option<String> {
+    let candidate = std::path::Path::new(path);
+    if candidate.is_file() {
+        return Some(path.to_string());
+    }
+    let has_known_ext = candidate
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "svg" | "xpm" | "jpg" | "jpeg" | "webp"
+            )
+        });
+    if has_known_ext {
+        return None;
+    }
+    for suffix in [".png", ".svg", ".xpm", ".jpg", ".jpeg", ".webp"] {
+        let with_ext = format!("{path}{suffix}");
+        if std::path::Path::new(&with_ext).is_file() {
+            return Some(with_ext);
+        }
+    }
+    None
+}
+
 pub(crate) fn install_quickshell_singleton(
     engine: &mut Engine,
     shared: SharedState,
@@ -358,6 +452,33 @@ pub(crate) fn install_quickshell_singleton(
     let _ = engine.set_property(quickshell, "screens", screens);
     let _ = engine.set_property(quickshell, "clipboardText", QmlValue::String(clipboard));
     let _ = engine.set_property(quickshell, "Hyprland", QmlValue::Object(hyprland));
+    {
+        let state = shared.borrow();
+        if state.config.read_process_env {
+            let env = |name: &str| state.env(name);
+            let config_dir = xdg_dir(&env, "XDG_CONFIG_HOME", ".config");
+            let data_dir = xdg_dir(&env, "XDG_DATA_HOME", ".local/share");
+            let state_dir = xdg_dir(&env, "XDG_STATE_HOME", ".local/state");
+            let cache_dir = xdg_dir(&env, "XDG_CACHE_HOME", ".cache");
+            let working_dir = std::env::current_dir()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let _ = engine.set_property(quickshell, "configDir", QmlValue::String(config_dir));
+            let _ = engine.set_property(quickshell, "dataDir", QmlValue::String(data_dir));
+            let _ = engine.set_property(quickshell, "stateDir", QmlValue::String(state_dir));
+            let _ = engine.set_property(quickshell, "cacheDir", QmlValue::String(cache_dir));
+            let _ = engine.set_property(
+                quickshell,
+                "workingDirectory",
+                QmlValue::String(working_dir),
+            );
+            let _ = engine.set_property(
+                quickshell,
+                "processId",
+                QmlValue::Number(std::process::id() as f64),
+            );
+        }
+    }
     engine.install_singleton("Quickshell", quickshell);
     engine.install_singleton("Hyprland", hyprland);
 
@@ -410,7 +531,11 @@ pub(crate) fn install_quickshell_singleton(
                 _ => Vec::new(),
             };
             if !command.is_empty() {
-                shared.borrow_mut().exec_log.push(command);
+                let real = shared.borrow().config.allow_real_processes;
+                shared.borrow_mut().exec_log.push(command.clone());
+                if real {
+                    let _ = crate::io::spawn_detached_command(&command);
+                }
             }
             Ok(QmlValue::Undefined)
         });
@@ -418,15 +543,37 @@ pub(crate) fn install_quickshell_singleton(
     {
         let shared = shared.clone();
         engine.register_native_method(quickshell, "iconPath", move |_engine, _object, args| {
-            let name = args.first().map(QmlValue::to_js_string).unwrap_or_default();
-            if let Some(path) = shared.borrow().config.icons.get(&name) {
-                return Ok(QmlValue::String(path.clone()));
+            let raw = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+            let name = raw.trim().to_string();
+            let second = args.get(1);
+            let check = matches!(second, Some(QmlValue::Bool(true)));
+            let file_fallback = match second {
+                Some(QmlValue::String(fallback)) => Some(fallback.clone()),
+                _ => None,
+            };
+            let resolved = {
+                let state = shared.borrow();
+                resolve_icon_path(&state.config.icons, &name, check)
+            };
+            if let Some(path) = resolved {
+                return Ok(QmlValue::String(path));
             }
-            if name.starts_with('/') {
-                return Ok(QmlValue::String(name));
+            if let Some(fallback) = file_fallback {
+                if fallback.is_empty() {
+                    return Ok(QmlValue::String(String::new()));
+                }
+                let fallback_resolved = {
+                    let state = shared.borrow();
+                    resolve_icon_path(&state.config.icons, fallback.trim(), false)
+                };
+                return Ok(QmlValue::String(
+                    fallback_resolved.unwrap_or(fallback),
+                ));
             }
-            let fallback = args.get(1).cloned().unwrap_or(QmlValue::String(String::new()));
-            Ok(fallback)
+            // Both the `(icon, check)` and plain `(icon)` overloads return an
+            // empty string when the icon cannot be resolved; never leak the
+            // boolean argument as "true"/"false".
+            Ok(QmlValue::String(String::new()))
         });
     }
     {
@@ -452,14 +599,50 @@ pub(crate) fn install_quickshell_singleton(
         let minor = args.get(1).and_then(QmlValue::as_f64).unwrap_or(0.0) as u32;
         Ok(QmlValue::Bool((6, 12) >= (major, minor)))
     });
-    for method in ["shellPath", "configPath", "dataPath", "statePath", "cachePath"] {
-        engine.register_native_method(quickshell, method, |_engine, _object, args| {
+    for (method, dir_prop) in [
+        ("shellPath", "shellDir"),
+        ("configPath", "configDir"),
+        ("dataPath", "dataDir"),
+        ("statePath", "stateDir"),
+        ("cachePath", "cacheDir"),
+    ] {
+        engine.register_native_method(quickshell, method, move |engine, object, args| {
             let path = args.first().map(QmlValue::to_js_string).unwrap_or_default();
-            Ok(QmlValue::String(path))
+            let base = match engine.get_property(object, dir_prop) {
+                Ok(QmlValue::String(base)) => base,
+                _ => String::new(),
+            };
+            Ok(QmlValue::String(join_quickshell_path(&base, &path)))
         });
     }
-    for prop in ["shellDir", "configDir", "shellRoot"] {
-        let _ = engine.set_property(quickshell, prop, QmlValue::String(String::new()));
+    {
+        let initial_root = engine
+            .shell_root()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let _ = engine.set_property(
+            quickshell,
+            "shellDir",
+            QmlValue::String(initial_root.clone()),
+        );
+        let _ = engine.set_property(
+            quickshell,
+            "shellRoot",
+            QmlValue::String(initial_root.clone()),
+        );
+        let last_root = Rc::new(RefCell::new(Some(initial_root)));
+        engine.register_native_flush_hook(move |engine| {
+            let root = engine
+                .shell_root()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if *last_root.borrow() == Some(root.clone()) {
+                return;
+            }
+            *last_root.borrow_mut() = Some(root.clone());
+            let _ = engine.set_property(quickshell, "shellDir", QmlValue::String(root.clone()));
+            let _ = engine.set_property(quickshell, "shellRoot", QmlValue::String(root));
+        });
     }
     engine.register_native_property_listener(
         quickshell,

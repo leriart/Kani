@@ -83,7 +83,8 @@ impl Color {
     }
 
     /// Parses a color string using the Qt-like hex convention documented on
-    /// this module plus basic named colors. Names are matched
+    /// this module, functional `rgb()`/`rgba()`/`hsl()`/`hsla()` forms and
+    /// basic named colors. Names and function names are matched
     /// case-insensitively and surrounding whitespace is ignored.
     pub fn parse(input: &str) -> Result<Color, ColorParseError> {
         let s = input.trim();
@@ -92,6 +93,12 @@ impl Color {
         }
         if let Some(hex) = s.strip_prefix('#') {
             return parse_hex(hex, HexOrdering::QtAarrggbb, input);
+        }
+        if let Some(open) = s.find('(') {
+            if s.ends_with(')') {
+                return parse_functional(s, open, input);
+            }
+            return Err(ColorParseError::new(input, "unterminated color function"));
         }
         if let Some(c) = named_color(s) {
             return Ok(c);
@@ -222,6 +229,149 @@ fn parse_hex(hex: &str, ordering: HexOrdering, original: &str) -> Result<Color, 
             "expected 3, 4, 6 or 8 hex digits",
         )),
     }
+}
+
+fn parse_functional(s: &str, open: usize, original: &str) -> Result<Color, ColorParseError> {
+    let name = s[..open].trim().to_ascii_lowercase();
+    let inner = &s[open + 1..s.len().saturating_sub(1)];
+    let tokens: Vec<&str> = inner
+        .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+        .filter(|token| !token.is_empty())
+        .collect();
+    match name.as_str() {
+        "rgb" | "rgba" => {
+            if tokens.len() != 3 && tokens.len() != 4 {
+                return Err(ColorParseError::new(
+                    original,
+                    "rgb() expects 3 or 4 components",
+                ));
+            }
+            let r = parse_rgb_channel(tokens[0], original)?;
+            let g = parse_rgb_channel(tokens[1], original)?;
+            let b = parse_rgb_channel(tokens[2], original)?;
+            let a = if tokens.len() == 4 {
+                parse_alpha_channel(tokens[3], original)?
+            } else {
+                1.0
+            };
+            Ok(Color::new(r, g, b, a))
+        }
+        "hsl" | "hsla" => {
+            if tokens.len() != 3 && tokens.len() != 4 {
+                return Err(ColorParseError::new(
+                    original,
+                    "hsl() expects 3 or 4 components",
+                ));
+            }
+            let h = parse_hue(tokens[0], original)?;
+            let sat = parse_unit_interval(tokens[1], original)?;
+            let light = parse_unit_interval(tokens[2], original)?;
+            let a = if tokens.len() == 4 {
+                parse_alpha_channel(tokens[3], original)?
+            } else {
+                1.0
+            };
+            let (r, g, b) = hsl_to_rgb(h, sat, light);
+            Ok(Color::new(r, g, b, a))
+        }
+        _ => Err(ColorParseError::new(original, "unknown color function")),
+    }
+}
+
+fn parse_rgb_channel(token: &str, original: &str) -> Result<f32, ColorParseError> {
+    let token = token.trim();
+    let value = if let Some(percent) = token.strip_suffix('%') {
+        percent
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| ColorParseError::new(original, "invalid rgb component"))?
+            / 100.0
+    } else {
+        token
+            .parse::<f32>()
+            .map_err(|_| ColorParseError::new(original, "invalid rgb component"))?
+            / 255.0
+    };
+    Ok(clamp01(value))
+}
+
+fn parse_alpha_channel(token: &str, original: &str) -> Result<f32, ColorParseError> {
+    let token = token.trim();
+    let value = if let Some(percent) = token.strip_suffix('%') {
+        percent
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| ColorParseError::new(original, "invalid alpha component"))?
+            / 100.0
+    } else {
+        let value = token
+            .parse::<f32>()
+            .map_err(|_| ColorParseError::new(original, "invalid alpha component"))?;
+        if value > 1.0 {
+            value / 255.0
+        } else {
+            value
+        }
+    };
+    Ok(clamp01(value))
+}
+
+fn parse_unit_interval(token: &str, original: &str) -> Result<f32, ColorParseError> {
+    let token = token.trim();
+    let value = if let Some(percent) = token.strip_suffix('%') {
+        percent
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| ColorParseError::new(original, "invalid hsl component"))?
+            / 100.0
+    } else {
+        let value = token
+            .parse::<f32>()
+            .map_err(|_| ColorParseError::new(original, "invalid hsl component"))?;
+        if value > 1.0 {
+            value / 100.0
+        } else {
+            value
+        }
+    };
+    Ok(clamp01(value))
+}
+
+fn parse_hue(token: &str, original: &str) -> Result<f32, ColorParseError> {
+    let lower = token.trim().to_ascii_lowercase();
+    let (number, scale) = if let Some(value) = lower.strip_suffix("deg") {
+        (value, 1.0f32)
+    } else if let Some(value) = lower.strip_suffix("grad") {
+        (value, 0.9f32)
+    } else if let Some(value) = lower.strip_suffix("rad") {
+        (value, 180.0 / std::f32::consts::PI)
+    } else if let Some(value) = lower.strip_suffix("turn") {
+        (value, 360.0f32)
+    } else {
+        (lower.as_str(), 1.0f32)
+    };
+    let degrees = number
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| ColorParseError::new(original, "invalid hue component"))?
+        * scale;
+    Ok(((degrees % 360.0) + 360.0) % 360.0)
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
+    let h = (((h % 360.0) + 360.0) % 360.0) / 360.0;
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h * 6.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h * 6.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (r + m, g + m, b + m)
 }
 
 fn named_color(name: &str) -> Option<Color> {

@@ -32,6 +32,21 @@ pub struct ConfigInspection {
     pub windows: Vec<String>,
 }
 
+fn xdg_user_dir(variable: &str, home_suffix: &str) -> Option<PathBuf> {
+    if let Ok(value) = std::env::var(variable) {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    let home = home.trim();
+    if home.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(home_suffix))
+}
+
 fn runtime_config(isolated: bool) -> RuntimeConfig {
     if isolated {
         RuntimeConfig::isolated()
@@ -41,7 +56,22 @@ fn runtime_config(isolated: bool) -> RuntimeConfig {
         let cache = QmlCacheConfig { enabled: true, ..QmlCacheConfig::default() }
             .resolve()
             .unwrap_or_default();
-        RuntimeConfig::default().with_qml_cache(cache)
+        let mut config = RuntimeConfig::default().with_qml_cache(cache);
+        // Real sessions persist shell configuration and state through the
+        // XDG user directories. Isolated/test configurations remain restricted
+        // because they never pass through this branch.
+        for root in [
+            xdg_user_dir("XDG_CONFIG_HOME", ".config"),
+            xdg_user_dir("XDG_DATA_HOME", ".local/share"),
+            xdg_user_dir("XDG_STATE_HOME", ".local/state"),
+            xdg_user_dir("XDG_CACHE_HOME", ".cache"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            config = config.with_write_root(root);
+        }
+        config
     }
 }
 
