@@ -1478,7 +1478,6 @@ impl Parser {
             let after_paren = self.pos;
             if self.is_ident("let") || self.is_ident("const") || self.is_ident("var") {
                 self.pos += 1;
-                let after_kw = self.pos;
                 if let Ok(pattern) = self.parse_pattern() {
                     let of = if self.eat_ident("in") {
                         Some(false)
@@ -1499,7 +1498,9 @@ impl Parser {
                         });
                     }
                 }
-                self.pos = after_kw;
+                // Not a for-in/of loop: rewind before the declaration keyword
+                // so the classic for-init parser can consume it as a VarDecl.
+                self.pos = after_paren;
             } else {
                 self.pos = after_paren;
             }
