@@ -105,11 +105,11 @@ fn api_parity_coverage_does_not_regress() {
     eprintln!(
         "Quickshell 0.3.2 API coverage: types {present_types}/{total_types}, members {present_members}/{total_members}"
     );
-    // Baseline measured on the Phase 0 fixture; raise these as phases land.
+    // Baseline after Phase 1; raise these as later phases land.
     assert!(total_types == 145);
-    assert!(present_types >= 65, "type coverage regressed: {present_types}/{total_types}");
+    assert!(present_types >= 75, "type coverage regressed: {present_types}/{total_types}");
     assert!(
-        present_members >= 381,
+        present_members >= 454,
         "member coverage regressed: {present_members}/{total_members}"
     );
 }
