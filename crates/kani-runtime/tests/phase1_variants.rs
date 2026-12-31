@@ -195,15 +195,15 @@ fn script_model_updates_values_signals_and_reuses_delegates() {
                     Item {
                         required property var modelData
                         property string text: modelData
-                        property int state: 0
+                        property int localState: 0
                     }
                 }
                 function setValues(values) { scriptModel.values = values; }
                 function setObjectProp(name) { scriptModel.objectProp = name; }
                 function repItem(i) { return rep.itemAt(i); }
                 function textAt(i) { return rep.itemAt(i).text }
-                function stateAt(i) { return rep.itemAt(i).state }
-                function setStateAt(i, value) { rep.itemAt(i).state = value }
+                function stateAt(i) { return rep.itemAt(i).localState }
+                function setStateAt(i, value) { rep.itemAt(i).localState = value }
                 function rowCount() { return scriptModel.rowCount() }
             }
             "#,
@@ -309,7 +309,7 @@ fn variants_reuse_instances_track_instances_and_selection() {
                             required property var modelData
                             property string optionKey: modelData.key
                             property int kind: 1
-                            property int state: 0
+                            property int localState: 0
                         }
                     }
                 }
@@ -329,8 +329,8 @@ fn variants_reuse_instances_track_instances_and_selection() {
                 function setItems(items) { root.items = items; }
                 function setWidth(width) { variants.availableWidth = width; }
                 function useAlternate() { variants.delegate = alternate; }
-                function setVariantState(i, value) { variants.instances[i].state = value }
-                function variantState(i) { return variants.instances[i].state }
+                function setVariantState(i, value) { variants.instances[i].localState = value }
+                function variantState(i) { return variants.instances[i].localState }
                 function instanceCount() { return variants.instances.length }
                 function keyAt(i) { return variants.itemAt(i).optionKey }
                 function variantItem(i) { return variants.itemAt(i) }

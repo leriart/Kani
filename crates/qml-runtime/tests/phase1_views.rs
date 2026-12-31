@@ -52,7 +52,7 @@ fn listmodel_roles_bare_and_model_access_update_delegates() {
                         property string directExtra: extra
                         property string dataName: modelData.name
                         property int idx: index
-                        property int state: 0
+                        property int localState: 0
                     }
                 }
                 function appendRow() { lm.append({ name: "three", value: 3 }); }
@@ -213,7 +213,7 @@ fn repeater_and_instantiator_handle_dynamic_models_and_cleanup() {
                     Item {
                         property string text: modelData
                         property int idx: index
-                        property int state: 0
+                        property int localState: 0
                     }
                 }
                 Repeater {
@@ -255,7 +255,7 @@ fn repeater_and_instantiator_handle_dynamic_models_and_cleanup() {
         .unwrap()
         .as_object()
         .unwrap();
-    engine.set_property(first, "state", QmlValue::Number(7.0)).unwrap();
+    engine.set_property(first, "localState", QmlValue::Number(7.0)).unwrap();
     engine.invoke(root, "setValues", vec![QmlValue::Array(vec![
         QmlValue::String("a".into()),
         QmlValue::String("b".into()),
@@ -269,7 +269,7 @@ fn repeater_and_instantiator_handle_dynamic_models_and_cleanup() {
         .as_object()
         .unwrap();
     assert_eq!(first, first_after);
-    assert_eq!(num(engine.get_property(first, "state").unwrap()), 7.0);
+    assert_eq!(num(engine.get_property(first, "localState").unwrap()), 7.0);
     let third = engine
         .invoke(root, "itemAt", vec![QmlValue::Object(rep), QmlValue::Number(2.0)])
         .unwrap()
@@ -349,7 +349,7 @@ fn listview_instantiates_positions_selects_and_reuses_delegates() {
                         property int idx: index
                         property var data: modelData
                         property bool current: ListView.isCurrentItem
-                        property int state: 0
+                        property int localState: 0
                     }
                 }
                 function itemAtIndex(i) { return view.itemAtIndex(i); }
@@ -397,15 +397,15 @@ fn listview_instantiates_positions_selects_and_reuses_delegates() {
     engine.flush();
     assert_eq!(num(engine.get_property(view, "contentY").unwrap()), 0.0);
 
-    // Increasing the model count reuses all existing delegates, preserving state.
-    engine.set_property(item0, "state", QmlValue::Number(99.0)).unwrap();
+    // Increasing the model count reuses all existing delegates, preserving per-delegate state.
+    engine.set_property(item0, "localState", QmlValue::Number(99.0)).unwrap();
     engine.invoke(root, "setModel", vec![QmlValue::Number(7.0)]).unwrap();
     engine.flush();
     assert_eq!(num(engine.get_property(view, "count").unwrap()), 7.0);
     let item0_after = engine.invoke(root, "itemAtIndex", vec![QmlValue::Number(0.0)]).unwrap().as_object().unwrap();
     let item5 = engine.invoke(root, "itemAtIndex", vec![QmlValue::Number(5.0)]).unwrap().as_object().unwrap();
     assert_eq!(item0, item0_after);
-    assert_eq!(num(engine.get_property(item0, "state").unwrap()), 99.0);
+    assert_eq!(num(engine.get_property(item0, "localState").unwrap()), 99.0);
     assert_eq!(num(engine.get_property(item5, "idx").unwrap()), 5.0);
     // Shrinking destroys only the extra delegates.
     engine.invoke(root, "setModel", vec![QmlValue::Number(2.0)]).unwrap();
