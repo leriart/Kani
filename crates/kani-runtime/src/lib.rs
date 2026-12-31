@@ -14,6 +14,7 @@
 //! limited to injected virtual files or explicitly configured write roots.
 //! See `README.md` for the list of stubs and known limitations.
 
+pub mod advanced;
 pub mod io;
 pub mod ipc;
 pub mod qt;
@@ -92,6 +93,7 @@ impl Runtime {
         io::install_io_types(&mut engine);
         services::install_service_types(&mut engine);
         qt::install_qt_singleton(&mut engine);
+        advanced::install_advanced_types(&mut engine);
 
         quickshell::register_variants_hooks(&mut engine, shared.clone());
         io::register_io_hooks(&mut engine, shared.clone());
@@ -105,6 +107,7 @@ impl Runtime {
         let ipc = Arc::new(Mutex::new(IpcRegistry::new()));
         let ipc_pending = Rc::new(RefCell::new(HashSet::new()));
         ipc::install_ipc_hooks(&mut engine, ipc.clone(), ipc_pending.clone());
+        advanced::register_advanced_hooks(&mut engine, shared.clone());
 
         // Object destruction must clean every engine-keyed map so repeated
         // create/destroy/reload cycles return to their baseline size.
