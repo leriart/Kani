@@ -1,0 +1,219 @@
+{
+  "schema_version": 1,
+  "label": "sample-fixture",
+  "totals": {
+    "imports": 8,
+    "objects": 8,
+    "base_types": 8,
+    "declared_properties": 7,
+    "aliases": 1,
+    "signals": 2,
+    "functions": 3,
+    "handlers": 6,
+    "attached_handlers": 2,
+    "enums": 1,
+    "inline_components": 1,
+    "pragmas": 1
+  },
+  "parse_failures": [],
+  "modules": {
+    ".": {
+      "file_count": 1,
+      "counts": {
+        "imports": 6,
+        "objects": 7,
+        "base_types": 7,
+        "declared_properties": 5,
+        "aliases": 1,
+        "signals": 1,
+        "functions": 2,
+        "handlers": 5,
+        "attached_handlers": 2,
+        "enums": 1,
+        "inline_components": 1,
+        "pragmas": 1
+      }
+    },
+    "components": {
+      "file_count": 1,
+      "counts": {
+        "imports": 2,
+        "objects": 1,
+        "base_types": 1,
+        "declared_properties": 2,
+        "aliases": 0,
+        "signals": 1,
+        "functions": 1,
+        "handlers": 1,
+        "attached_handlers": 0,
+        "enums": 0,
+        "inline_components": 0,
+        "pragmas": 0
+      }
+    }
+  },
+  "files": {
+    "Main.qml": {
+      "module": ".",
+      "root_type": "Item",
+      "counts": {
+        "imports": 6,
+        "objects": 7,
+        "base_types": 7,
+        "declared_properties": 5,
+        "aliases": 1,
+        "signals": 1,
+        "functions": 2,
+        "handlers": 5,
+        "attached_handlers": 2,
+        "enums": 1,
+        "inline_components": 1,
+        "pragmas": 1
+      }
+    },
+    "components/Widget.qml": {
+      "module": "components",
+      "root_type": "Rectangle",
+      "counts": {
+        "imports": 2,
+        "objects": 1,
+        "base_types": 1,
+        "declared_properties": 2,
+        "aliases": 0,
+        "signals": 1,
+        "functions": 1,
+        "handlers": 1,
+        "attached_handlers": 0,
+        "enums": 0,
+        "inline_components": 0,
+        "pragmas": 0
+      }
+    }
+  },
+  "imports": {
+    "total": 8,
+    "by_kind": {
+      "module": 5,
+      "path": 1,
+      "root": 1,
+      "script": 1
+    },
+    "entries": [
+      {
+        "kind": "module",
+        "uri": "QtQuick",
+        "version": "2.15",
+        "qualifier": null,
+        "count": 2
+      },
+      {
+        "kind": "module",
+        "uri": "QtQuick.Controls",
+        "version": "2.15",
+        "qualifier": "Controls",
+        "count": 1
+      },
+      {
+        "kind": "module",
+        "uri": "Quickshell",
+        "version": null,
+        "qualifier": null,
+        "count": 1
+      },
+      {
+        "kind": "module",
+        "uri": "Quickshell.Io",
+        "version": null,
+        "qualifier": null,
+        "count": 1
+      },
+      {
+        "kind": "path",
+        "uri": "../components",
+        "version": null,
+        "qualifier": null,
+        "count": 1
+      },
+      {
+        "kind": "root",
+        "uri": "root:theme",
+        "version": null,
+        "qualifier": null,
+        "count": 1
+      },
+      {
+        "kind": "script",
+        "uri": "lib/util.js",
+        "version": null,
+        "qualifier": "Util",
+        "count": 1
+      }
+    ]
+  },
+  "base_types": {
+    "Connections": 1,
+    "Item": 2,
+    "Rectangle": 3,
+    "Text": 1,
+    "Timer": 1
+  },
+  "properties": {
+    "total": 7,
+    "aliases": 1,
+    "readonly": 1,
+    "required": 0,
+    "default_property": 0,
+    "names": {
+      "active": 1,
+      "count": 1,
+      "delegate": 1,
+      "label": 1,
+      "names": 1,
+      "tint": 1,
+      "title": 1
+    },
+    "types": {
+      "Component": 1,
+      "alias": 1,
+      "bool": 1,
+      "color": 1,
+      "int": 1,
+      "list<string>": 1,
+      "string": 1
+    },
+    "alias_names": {
+      "label": 1
+    }
+  },
+  "signals": {
+    "activated": 1,
+    "tapped": 1
+  },
+  "functions": {
+    "double": 1,
+    "onActivated": 1,
+    "reset": 1
+  },
+  "handlers": {
+    "total": 6,
+    "regular": {
+      "onColorChanged": 1,
+      "onTapped": 1,
+      "onTextChanged": 1,
+      "onTriggered": 1
+    },
+    "attached": {
+      "Component.onCompleted": 1,
+      "Keys.onPressed": 1
+    }
+  },
+  "enums": {
+    "Mode": 1
+  },
+  "inline_components": {
+    "Badge": 1
+  },
+  "pragmas": {
+    "Singleton": 1
+  }
+}

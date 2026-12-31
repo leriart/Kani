@@ -1,0 +1,11 @@
+[package]
+name = "kani-session"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Headless Wayland session planner and multi-window manager for the pure-Rust Kani engine"
+publish = false
+
+[dependencies]
+kani-wayland = { path = "../kani-wayland" }
+kani-shell = { path = "../kani-shell" }

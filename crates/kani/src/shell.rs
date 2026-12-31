@@ -1,0 +1,648 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Pure-Rust shell startup: pragma parsing, `check`, multi-window headless
+//! session smoke and the live Wayland multi-window host.
+//!
+//! Headless mode is the default whenever `KANI_HEADLESS=1` is set or no
+//! Wayland display is available. It loads the shell with `kani-runtime`
+//! (Quickshell API types), builds the window manifest plan, drives a real
+//! `kani_session::Session<EventLoop>` with deterministic ticks and never writes
+//! to user directories or connects to a compositor.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::cli::{Cli, Command};
+use crate::instance;
+use crate::launch;
+use crate::log;
+use crate::scan;
+use kani_engine::{
+    screens_from_env, ManifestSessionPlan, ObjectId, ShellRuntime,
+};
+use kani_host::{
+    fallback_window_config, screens_from_outputs, HeadlessReport, HeadlessShell, ShellHost,
+};
+use kani_runtime::{QmlCacheConfig, RuntimeConfig};
+use kani_session::{PopupRequest, ScreenInfo, SessionPlan, WindowId};
+use kani_wayland::{KeyState, PopupId, SurfacePhase};
+
+pub struct ConfigInspection {
+    pub report: HeadlessReport,
+    pub windows: Vec<String>,
+}
+
+fn runtime_config(isolated: bool) -> RuntimeConfig {
+    if isolated {
+        RuntimeConfig::isolated()
+    } else {
+        // The production CLI enables the persistent QML AST cache by default
+        // (XDG cache dir, overridable via KANI_QML_CACHE/KANI_QML_CACHE_DIR).
+        let cache = QmlCacheConfig { enabled: true, ..QmlCacheConfig::default() }
+            .resolve()
+            .unwrap_or_default();
+        RuntimeConfig::default().with_qml_cache(cache)
+    }
+}
+
+fn load_runtime(
+    root_file: &Path,
+    screens: &[ScreenInfo],
+    isolated: bool,
+) -> Result<ShellRuntime, String> {
+    let config = runtime_config(isolated).with_real_processes(!isolated);
+    let mut runtime = ShellRuntime::with_screens(config, screens);
+    runtime.load_file(root_file).map_err(|err| err.to_string())?;
+    Ok(runtime)
+}
+
+fn shell_id_for(config: &Path, pragmas: &launch::Pragmas) -> String {
+    pragmas.shell_id.clone().unwrap_or_else(|| instance::path_id(&config.to_string_lossy()))
+}
+
+/// `check`: parse every reachable QML file and load the root leniently with
+/// the Quickshell/Kabuto runtime types, reporting errors in
+/// `path:line:col: message` form and returning 1 when any error was found.
+fn check_shell(root_file: &Path) -> i32 {
+    let scan = match scan::Scan::new(root_file) {
+        Ok(scan) => scan,
+        Err(e) => {
+            eprintln!("Could not scan config at {:?}: {e}", root_file.display().to_string());
+            return 255;
+        }
+    };
+    let mut errors = Vec::new();
+    let mut files = 0usize;
+    let mut root_parsed = true;
+    for file in scan.files.iter().filter(|f| f.extension().is_some_and(|e| e == "qml")) {
+        let Ok(rel) = file.strip_prefix(&scan.root) else { continue };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        files += 1;
+        if let Err(error) = qml_syntax::parse_file(file) {
+            if file == root_file {
+                root_parsed = false;
+            }
+            match error {
+                qml_syntax::Error::Parse(parse) => {
+                    errors.push(format!("{rel}:{}:{}: {}", parse.line, parse.column, parse.message));
+                }
+                qml_syntax::Error::Io { message, .. } => {
+                    errors.push(format!("{rel}: {message}"));
+                }
+            }
+        }
+    }
+    let root_rel = root_file
+        .strip_prefix(&scan.root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| root_file.to_string_lossy().into_owned());
+    if root_parsed {
+        let screens = screens_from_env();
+        let mut runtime = ShellRuntime::with_screens(runtime_config(true), &screens);
+        match runtime.load_file(root_file) {
+            Ok(_) => {
+                for diagnostic in runtime.diagnostics() {
+                    if diagnostic.severity == qml_runtime::Severity::Error {
+                        errors.push(format!("{root_rel}: {diagnostic}"));
+                    }
+                }
+                let manifest = runtime.manifest();
+                let plan = runtime.session_plan(&screens);
+                if !plan.entries.is_empty() {
+                    let roles = plan
+                        .entries
+                        .iter()
+                        .map(|entry| entry.role)
+                        .fold(BTreeMap::new(), |mut counts, role| {
+                            *counts.entry(role).or_insert(0usize) += 1;
+                            counts
+                        });
+                    let summary = roles
+                        .iter()
+                        .map(|(role, count)| format!("{role:?}={count}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "Runtime plan: {} windows ({}), {} popups, {} screens",
+                        plan.entries.len(),
+                        summary,
+                        plan.popups.len(),
+                        screens.len()
+                    );
+                }
+                let _ = manifest;
+            }
+            Err(error) => {
+                errors.push(format!("{root_rel}: {error}"));
+            }
+        }
+    }
+    errors.sort();
+    errors.dedup();
+    for error in &errors {
+        println!("{error}");
+    }
+    println!("{files} files checked, {} errors", errors.len());
+    i32::from(!errors.is_empty())
+}
+
+fn headless_shell(
+    root_file: &Path,
+    screens: &[ScreenInfo],
+    ticks: u32,
+    verbose: bool,
+    started: Instant,
+) -> i32 {
+    let mut headless = HeadlessShell::new(runtime_config(false), screens.to_vec());
+    if let Err(error) = headless.load_file(root_file) {
+        eprintln!("kani: failed to load {:?}: {error}", root_file.display());
+        return 1;
+    }
+    if verbose {
+        for diagnostic in headless.runtime().diagnostics() {
+            log::emit(log::Level::Warn, "kani.qml", diagnostic.to_string());
+        }
+    }
+    headless.run_ticks(ticks);
+    let report = headless.report();
+    println!(
+        "Configuration loaded: {} ({} objects, {} diagnostics) [rs headless]",
+        report.root_type, report.objects, report.diagnostics
+    );
+    println!(
+        "Session: {} windows, {} popups ({} planned popups), {} screens, {} manifest windows, {} ticks, {} frames",
+        report.session_windows,
+        report.session_popups,
+        report.plan_popups,
+        report.screens,
+        report.manifest_windows,
+        ticks,
+        report.frames_presented
+    );
+    if report.manifest_windows > 0 {
+        match headless.render_offscreen(1, 256) {
+            Ok(summary) => println!("Offscreen render: {} window scene(s)", summary.rendered),
+            Err(_) => println!("Offscreen render: skipped (no wgpu adapter)"),
+        }
+    }
+    let _ = headless.shutdown();
+    if verbose {
+        log::emit(
+            log::Level::Info,
+            "kani",
+            format!("Configuration loaded in {} ms", started.elapsed().as_millis()),
+        );
+    }
+    0
+}
+
+fn report_engine_env() {
+    let requested = launch::kani_env("ENGINE").unwrap_or_default();
+    let requested = requested.trim();
+    if requested.eq_ignore_ascii_case("qt") {
+        eprintln!("kani: KANI_ENGINE=qt is not available in this pure-Rust build; falling back to rs");
+    } else if !requested.is_empty()
+        && !requested.eq_ignore_ascii_case("rs")
+        && !requested.eq_ignore_ascii_case("rust")
+    {
+        eprintln!("kani: unknown KANI_ENGINE={requested:?}; falling back to rs");
+    }
+}
+
+fn shell_files_mtimes(root_file: &Path) -> BTreeMap<PathBuf, u64> {
+    let mut out = BTreeMap::new();
+    let mut files = vec![root_file.to_path_buf()];
+    if let Ok(scan) = scan::Scan::new(root_file) {
+        files.extend(scan.files);
+    }
+    for file in files {
+        let stamp = std::fs::metadata(&file)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| {
+                time.duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|duration| duration.as_nanos() as u64)
+            })
+            .unwrap_or(0);
+        out.insert(file, stamp);
+    }
+    out
+}
+
+fn open_live_popups(
+    host: &mut ShellHost,
+    plan: &ManifestSessionPlan,
+    window_objects: &BTreeMap<WindowId, ObjectId>,
+) -> Vec<PopupId> {
+    let mut object_to_window = BTreeMap::new();
+    for (window, object) in window_objects {
+        object_to_window.insert(*object, *window);
+    }
+    let fallback_parent = window_objects
+        .iter()
+        .find(|(window, _)| {
+            host.adapter()
+                .session()
+                .window(**window)
+                .is_some_and(|record| record.config.role == kani_session::WindowRole::Bar)
+        })
+        .map(|(window, _)| *window)
+        .or_else(|| window_objects.keys().next().copied());
+    let mut opened = Vec::new();
+    for entry in &plan.popups {
+        if !entry.config.visible {
+            continue;
+        }
+        let (width, height) = entry.config.size.unwrap_or((0, 0));
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let anchor = entry.popup.clone().unwrap_or_default();
+        let parent = anchor
+            .parent_object
+            .and_then(|object| object_to_window.get(&object).copied())
+            .or(fallback_parent);
+        let Some(parent) = parent else { continue };
+        let mut request = PopupRequest::new(parent, width, height)
+            .anchor_rect(
+                anchor.anchor_x,
+                anchor.anchor_y,
+                anchor.anchor_width,
+                anchor.anchor_height,
+            )
+            .offset(anchor.offset_x, anchor.offset_y)
+            .gravity(anchor.anchor_gravity, anchor.popup_gravity)
+            .grab(anchor.grab)
+            .namespace(entry.config.namespace.clone());
+        request.focusable = entry.config.focusable;
+        request.visible = entry.config.visible;
+        if let Ok(id) = host.adapter_mut().session_mut().open_popup(request) {
+            opened.push(id);
+        }
+    }
+    opened
+}
+
+fn apply_live_plan(
+    host: &mut ShellHost,
+    runtime: &ShellRuntime,
+    plan: &ManifestSessionPlan,
+    screens: &[ScreenInfo],
+    window_objects: &mut BTreeMap<WindowId, ObjectId>,
+) -> Result<(), String> {
+    let previous_popups: Vec<PopupId> = host
+        .adapter()
+        .session()
+        .popups()
+        .map(|popup| popup.id)
+        .collect();
+    for popup in previous_popups {
+        let _ = host.adapter_mut().session_mut().close_popup(popup);
+    }
+    let fallback = plan.plan.is_empty() && plan.popups.is_empty();
+    let session_plan: SessionPlan = if fallback {
+        SessionPlan::from_windows(vec![fallback_window_config(
+            screens.first().map(|screen| screen.name.as_str()),
+        )])
+    } else {
+        plan.plan.clone()
+    };
+    let ids = host
+        .apply_plan(&session_plan)
+        .map_err(|err| err.to_string())?;
+    window_objects.clear();
+    if fallback {
+        let root = runtime
+            .engine()
+            .root()
+            .ok_or_else(|| "shell has no QML root".to_string())?;
+        for id in ids {
+            window_objects.insert(id, root);
+        }
+    } else {
+        for record in host.adapter().windows() {
+            if let Some(entry) = plan.entry_for_key(&record.key) {
+                window_objects.insert(record.id, entry.object);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn live_escape_or_closed(host: &ShellHost) -> bool {
+    let state = host.adapter().session().backend().state();
+    if let Some(key) = state.last_key() {
+        if key.key == 1 && key.state == KeyState::Pressed {
+            return true;
+        }
+    }
+    let surfaces: Vec<_> = host
+        .adapter()
+        .windows()
+        .filter_map(|record| record.surface)
+        .collect();
+    if surfaces.is_empty() {
+        return false;
+    }
+    surfaces.iter().all(|surface| {
+        matches!(
+            state.surface(*surface).map(|record| record.phase),
+            Some(SurfacePhase::Closed) | Some(SurfacePhase::Destroyed)
+        )
+    })
+}
+
+fn run_wayland(
+    root_file: &Path,
+    config: &Path,
+    shell_id: &str,
+    app_id: Option<&str>,
+    verbose: bool,
+) -> Result<i32, String> {
+    let mut host = ShellHost::connect_bare().map_err(|err| err.to_string())?;
+    let mut screens: Vec<ScreenInfo> =
+        screens_from_outputs(host.adapter().session().backend());
+    if screens.is_empty() {
+        screens = screens_from_env();
+    }
+    for screen in &screens {
+        host.add_screen(screen.clone());
+    }
+    let mut runtime = match load_runtime(root_file, &screens, false) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("kani: failed to load {:?}: {error}", root_file.display());
+            let _ = host.shutdown();
+            return Ok(1);
+        }
+    };
+    if verbose {
+        for diagnostic in runtime.diagnostics() {
+            log::emit(log::Level::Warn, "kani.qml", diagnostic.to_string());
+        }
+    }
+    let mut plan = runtime.session_plan(&screens);
+    let mut window_objects = BTreeMap::new();
+    apply_live_plan(&mut host, &runtime, &plan, &screens, &mut window_objects)?;
+    let mut popup_ids = open_live_popups(&mut host, &plan, &window_objects);
+
+    let info = instance::new_info(&config.to_string_lossy(), shell_id, app_id);
+    match instance::create(info) {
+        Ok(dir) => {
+            let log_path = dir.join("log.log");
+            log::init_file(log_path);
+            if let Err(e) = crate::ipc::start_server(dir.join("ipc.sock")) {
+                eprintln!("kani: could not start IPC server: {e}");
+            }
+        }
+        Err(e) => eprintln!("kani: could not create instance runtime dir: {e}"),
+    }
+    log::emit(
+        log::Level::Info,
+        "kani",
+        format!("Configuration Loaded: {}", root_file.display()),
+    );
+
+    // Present one frame with native process polling paused so bulk helper
+    // output (for example the first icon index build) cannot delay mapping.
+    runtime.set_flush_hooks(false);
+    for record in host.adapter().windows().cloned().collect::<Vec<_>>() {
+        if !record.visible || record.surface.is_none() {
+            continue;
+        }
+        let Some(object) = window_objects.get(&record.id).copied() else {
+            continue;
+        };
+        let (width, height) = host
+            .renderers()
+            .get(&record.id)
+            .map(|surface| (surface.width, surface.height))
+            .unwrap_or_else(|| {
+                let (width, height, _) = kani_host::window_render_size(&record, &screens);
+                (width, height)
+            });
+        runtime.set_window_size(object, width, height);
+    }
+    runtime.flush();
+    let initial_records: Vec<_> = host.adapter().windows().cloned().collect();
+    for record in initial_records {
+        if !record.visible || record.surface.is_none() {
+            continue;
+        }
+        let Some(object) = window_objects.get(&record.id).copied() else {
+            continue;
+        };
+        let (width, height) = host
+            .renderers()
+            .get(&record.id)
+            .map(|surface| (surface.width, surface.height))
+            .unwrap_or_else(|| {
+                let (width, height, _) = kani_host::window_render_size(&record, &screens);
+                (width, height)
+            });
+        let (scene, _) = runtime.window_scene(object, Some(width as f32), Some(height as f32));
+        if host.renderers().contains_key(&record.id) {
+            host.render_window(record.id, &scene)
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    host.adapter_mut()
+        .flush()
+        .map_err(|err| err.to_string())?;
+    runtime.take_frame_dirty();
+    runtime.set_flush_hooks(true);
+    let mut last = Instant::now();
+    let frame = Duration::from_millis(16);
+    let mut mtimes = shell_files_mtimes(root_file);
+    let mut last_reload_check = Instant::now();
+    loop {
+        let _ = host.poll().map_err(|err| err.to_string())?;
+        if live_escape_or_closed(&host) {
+            break;
+        }
+        for record in host.adapter().windows().cloned().collect::<Vec<_>>() {
+            if !record.visible || record.surface.is_none() {
+                continue;
+            }
+            let Some(object) = window_objects.get(&record.id).copied() else {
+                continue;
+            };
+            let (width, height) = host
+                .renderers()
+                .get(&record.id)
+                .map(|surface| (surface.width, surface.height))
+                .unwrap_or_else(|| {
+                    let (width, height, _) = kani_host::window_render_size(&record, &screens);
+                    (width, height)
+                });
+            runtime.set_window_size(object, width, height);
+        }
+        let elapsed = last.elapsed();
+        last = Instant::now();
+        runtime.tick(elapsed.as_secs_f64() * 1000.0);
+        runtime.flush();
+
+        if last_reload_check.elapsed() >= Duration::from_millis(250) {
+            last_reload_check = Instant::now();
+            let current = shell_files_mtimes(root_file);
+            if current != mtimes {
+                mtimes = current;
+                match load_runtime(root_file, &screens, false) {
+                    Ok(new_runtime) => {
+                        let new_plan = new_runtime.session_plan(&screens);
+                        match apply_live_plan(
+                            &mut host,
+                            &new_runtime,
+                            &new_plan,
+                            &screens,
+                            &mut window_objects,
+                        ) {
+                            Ok(()) => {
+                                runtime = new_runtime;
+                                plan = new_plan;
+                                popup_ids = open_live_popups(&mut host, &plan, &window_objects);
+                                log::emit(
+                                    log::Level::Info,
+                                    "kani",
+                                    format!("Configuration reloaded: {}", root_file.display()),
+                                );
+                            }
+                            Err(error) => {
+                                log::emit(
+                                    log::Level::Warn,
+                                    "kani",
+                                    format!("Configuration reload failed: {error}"),
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        log::emit(
+                            log::Level::Warn,
+                            "kani",
+                            format!("Configuration reload failed: {error}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        if runtime.take_frame_dirty() {
+            let records: Vec<_> = host.adapter().windows().cloned().collect();
+            for record in records {
+                if !record.visible || record.surface.is_none() {
+                    continue;
+                }
+                let Some(object) = window_objects.get(&record.id).copied() else {
+                    continue;
+                };
+                let (width, height) = host
+                    .renderers()
+                    .get(&record.id)
+                    .map(|surface| (surface.width, surface.height))
+                    .unwrap_or_else(|| {
+                        let (width, height, _) = kani_host::window_render_size(&record, &screens);
+                        (width, height)
+                    });
+                let (scene, _diagnostics) =
+                    runtime.window_scene(object, Some(width as f32), Some(height as f32));
+                if host.renderers().contains_key(&record.id) {
+                    host.render_window(record.id, &scene)
+                        .map_err(|err| err.to_string())?;
+                }
+            }
+        }
+        host.adapter_mut()
+            .flush()
+            .map_err(|err| err.to_string())?;
+        let spent = last.elapsed();
+        if spent < frame {
+            std::thread::sleep(frame - spent);
+        }
+    }
+    for popup in popup_ids {
+        let _ = host.adapter_mut().session_mut().close_popup(popup);
+    }
+    let _ = host.shutdown();
+    Ok(0)
+}
+
+/// Inspect a config in-process for `frames`/`ui`/`memory` status stubs: loads
+/// the shell headlessly, builds its manifest plan/session and returns real
+/// window/popup/screen counts. Returns `None` when no config can be located.
+pub fn inspect_config(cli: &Cli) -> Option<ConfigInspection> {
+    let config = crate::command::try_locate_config_file(cli)?;
+    let screens = screens_from_env();
+    let mut headless = HeadlessShell::new(runtime_config(true), screens);
+    headless.load_file(&config).ok()?;
+    headless.run_ticks(0);
+    let report = headless.report();
+    let windows = headless
+        .session()
+        .windows()
+        .map(|record| {
+            format!(
+                "{:?} {} {}",
+                record.config.role,
+                record.config.screen.as_deref().unwrap_or("-"),
+                record.config.instance
+            )
+        })
+        .collect();
+    Some(ConfigInspection { report, windows })
+}
+
+pub fn run_shell(cli: &Cli, config: PathBuf, started: Instant) -> i32 {
+    report_engine_env();
+    let root_file = match std::fs::canonicalize(&config) {
+        Ok(real) => real,
+        Err(e) => {
+            eprintln!("Could not open config file at {:?}: {e}", config.display().to_string());
+            return 255;
+        }
+    };
+    let text = match std::fs::read_to_string(&root_file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("Could not read {:?}: {e}", root_file.display().to_string());
+            return 255;
+        }
+    };
+    let mut pragmas = match launch::parse(&text) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    drop(text);
+    // Upstream launch.cpp: QS_APP_ID and QS_ICON_THEME are the defaults the pragmas override.
+    pragmas.app_id = pragmas.app_id.take().or_else(|| std::env::var("QS_APP_ID").ok().filter(|v| !v.is_empty()));
+    pragmas.icon_theme = pragmas.icon_theme.take().or_else(|| std::env::var("QS_ICON_THEME").ok().filter(|v| !v.is_empty()));
+    launch::apply_env(&pragmas);
+    if pragmas.enable_webengine {
+        eprintln!("kani: pragma EnableQtWebEngineQuick is ignored (no Qt WebEngine in the pure-Rust engine)");
+    }
+    let shell_id = shell_id_for(&config, &pragmas);
+
+    if cli.cmd == Command::Check {
+        return check_shell(&root_file);
+    }
+
+    let verbose = cli.verbosity > 0;
+    let forced_headless = launch::kani_env("HEADLESS").is_some_and(|v| v.trim() != "0");
+    let has_wayland = std::env::var("WAYLAND_DISPLAY").ok().is_some_and(|v| !v.is_empty());
+    if !forced_headless && has_wayland {
+        match run_wayland(&root_file, &config, &shell_id, pragmas.app_id.as_deref(), verbose) {
+            Ok(code) => return code,
+            Err(error) => {
+                eprintln!("kani: Wayland window unavailable ({error}); falling back to headless");
+            }
+        }
+    }
+
+    let ticks = launch::kani_env("TICKS").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(3);
+    let screens = screens_from_env();
+    headless_shell(&root_file, &screens, ticks, verbose, started)
+}

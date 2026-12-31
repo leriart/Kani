@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["legacy"]
+
+[workspace.package]
+version = "0.1.1"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+qml-syntax = { path = "crates/qml-syntax" }
+zbus = "5.19.1"
+wayland-client = "0.31.15"
+wayland-backend = { version = "0.3.17", features = ["client_system"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+# panic = "abort" NO se activa a proposito (see docs/ARCHITECTURE.md):
+# quickshell::pool::worker_loop ejecuta jobs de E/S sin catch_unwind, asi que un
+# panic en un worker hoy mata solo ese hilo (WorkerGuard decrementa el contador
+# y el pool sigue); con abort mataria toda la shell. Reevaluar solo si los
+# workers atrapan panics o se demuestra que el unwind no se usa en caliente.
+
+# Line tables keep backtraces readable at a fraction of full debuginfo (16 GB of target/debug).
+[profile.dev]
+debug = "line-tables-only"

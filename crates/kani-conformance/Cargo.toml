@@ -1,0 +1,21 @@
+[package]
+name = "kani-conformance"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Conformance tooling: QML API inventory, corpus checks, headless smoke tests and performance regression harness for Kani"
+publish = false
+
+[dependencies]
+qml-syntax.workspace = true
+qml-runtime = { path = "../qml-runtime" }
+kani-runtime = { path = "../kani-runtime" }
+kani-session = { path = "../kani-session" }
+kani-wayland = { path = "../kani-wayland" }
+kani-shell = { path = "../kani-shell" }
+kani-wm = { path = "../kani-wm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+kani-render = { path = "../kani-render" }

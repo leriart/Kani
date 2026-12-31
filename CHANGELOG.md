@@ -1,0 +1,78 @@
+# Changelog
+
+## v0.1.1 — Pure-Rust engine rewrite
+
+Kani is now a pure-Rust desktop runtime for QML shells implementing the
+Quickshell 0.3.2 API, CLI and IPC contract without Qt, cxx-qt, QRhi or a Qt
+bundle.
+
+### Runtime and QML
+
+- `qml-syntax`: pure-Rust QML parser, versioned binary AST codec.
+- `qml-runtime`: object arena, reactive bindings, MiniJs plus optional QuickJS
+  (`rquickjs`), imports/`qmldir`/scripts/singletons, containers, layouts,
+  animations, persistent AST disk cache (`KQMC`, content-hash keyed, atomic,
+  bounded, corrupt-entry recovery), time-sliced async `Loader`/`LazyLoader`,
+  leak-safe lifecycle and native hooks.
+- `kani-runtime`: native `Quickshell` singleton, `Variants`, `PanelWindow`/
+  `FloatingWindow`/`PopupWindow`, `Region`, `Quickshell.Io` and service QML
+  types, typed leak-safe `IpcRegistry`.
+- `FileView` preloads by default, exposes its child `JsonAdapter` before
+  emitting `loaded`, and honors explicit `text()`/`data()`/`reload()` reads even
+  with `blockAllReads`; live `Process` spawning is available through
+  `RuntimeConfig::with_real_processes` while tests stay deterministic dry-run.
+- `kani-quick`: item tree, anchors, layouts, text measurement, input handlers,
+  animations, states/transitions and view calculators.
+
+### Rendering and media
+
+- `kani-render`: wgpu 27 scene renderer with text, images, shapes/gradients,
+  `MultiEffect` blur/shadow, WGSL shaders, RGBA video, bounded LRU caches,
+  glyph atlas budgets/reclaim, shader hot reload and shared multi-window GPU
+  state (`GpuShared`) for device, pipelines and fonts.
+- `kani-canvas`: Canvas 2D recording and tiny-skia rasterizer.
+- `kani-media`: FFmpeg CLI + pure-Rust image/GIF/APNG backends and media hub.
+- `kani-engine`: QML scene bridge, enum preprocessing, per-window scenes and
+  live window geometry sync; qml-runtime adds full anchor lines, positioners,
+  text implicit sizing, synchronous JS property handlers during handlers,
+  regex/parse caches and dirty-frame tracking.
+
+### Platform and services
+
+- `kani-wayland`: pure Wayland client and state machine (layer-shell,
+  xdg-shell/popups, DPR/fractional scale, outputs, masks, popups, pool),
+  explicit xdg utility role for floating windows and GPU-renderer surface
+  mode without app-side shm fallback commits.
+- `kani-session` and `kani-host`: multi-window session planner, Kabuto profile
+  and headless/live host with safe GPU renderer teardown and fractional-scale
+  viewport validation.
+- `kani-shell`, `kani-dbus-services`, `kani-dbus-extra`: models and real zbus
+  adapters for MPRIS, UPower/PowerProfiles, notifications, tray/DBusMenu,
+  NetworkManager and BlueZ; pure Quickshell.Io primitives.
+- `kani-wm`: unified `Quickshell.WindowManager` providers for Hyprland,
+  Sway/i3, Niri and ext-workspace.
+- `kani-system-services`: safe subprocess PAM protocol, polkit agent flow,
+  sysfs/DDC brightness and clipboard bridge.
+
+### CLI, SDK and tooling
+
+- `kani`: pure-Rust Quickshell-compatible `Kani` binary with headless and live multi-window
+  launch, multi-screen session reporting, persistent QML cache and no Qt
+  linkage.
+- `kani-sdk`: library-mode `KaniApp` lifecycle, reload generations, native
+  hooks, IPC, assets and shader hot reload.
+- `kani-conformance`: corpus/inventory, headless smoke, soak/leak checks,
+  audit and `/proc` comparison.
+- `kani-bench`: reproducible headless benchmark harness, exact float JSON
+  round-trips and `docs/BENCHMARKS.md` including the isolated live Kabuto Shell
+  comparison against original Quickshell.
+- `scripts/install.sh`: curl-friendly installer/uninstaller with checksum
+  verification and CLI management (`Kani doctor`, `Kani paths`, `Kani self`,
+  `Kani uninstall`) besides existing shell/IPC/log commands.
+- Documentation rewritten: English primary, Spanish secondary; single
+  AGPL-3.0-only license with third-party notices in `NOTICE`.
+
+## v0.1.29 — Previous Qt-based Kani line
+
+Historical release of the Qt 6 / QRhi Kani runtime, superseded by the
+pure-Rust engine in v0.1.1.

@@ -1,0 +1,890 @@
+//! Core Quickshell shell types, the global `Quickshell` singleton and the
+//! Kabuto window-spec manifest helper.
+
+use std::collections::BTreeMap;
+
+use kani_shell::window::{
+    Anchors, KeyboardInteractivity, Layer, Margins, WindowSpec,
+};
+use qml_runtime::{BuiltinKind, Engine, ObjectId, QmlValue};
+use qml_syntax::PropertyKind;
+
+use crate::state::SharedState;
+use crate::types::{add_prop, install_enum, mutate_type, new_type};
+
+pub fn install_quickshell_types(engine: &mut Engine) {
+    mutate_type(engine, "Quickshell", |meta| {
+        for (name, kind, default) in [
+            ("screens", PropertyKind::Var, QmlValue::Array(Vec::new())),
+            ("clipboardText", PropertyKind::String, QmlValue::String(String::new())),
+            ("Hyprland", PropertyKind::Var, QmlValue::Undefined),
+            ("shellDir", PropertyKind::String, QmlValue::String(String::new())),
+            ("configDir", PropertyKind::String, QmlValue::String(String::new())),
+            ("shellRoot", PropertyKind::String, QmlValue::String(String::new())),
+            ("dataDir", PropertyKind::String, QmlValue::String(String::new())),
+            ("stateDir", PropertyKind::String, QmlValue::String(String::new())),
+            ("cacheDir", PropertyKind::String, QmlValue::String(String::new())),
+            ("shellId", PropertyKind::String, QmlValue::String("kani".into())),
+            ("processId", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("workingDirectory", PropertyKind::String, QmlValue::String(String::new())),
+            ("watchFiles", PropertyKind::Bool, QmlValue::Bool(false)),
+        ] {
+            add_prop(meta, name, kind, default, false);
+        }
+        for method in [
+            "env",
+            "hasVersion",
+            "hasQtVersion",
+            "execDetached",
+            "iconPath",
+            "hasThemeIcon",
+            "shellPath",
+            "configPath",
+            "dataPath",
+            "statePath",
+            "cachePath",
+            "heldModifiers",
+            "reload",
+            "inhibitReloadPopup",
+            "_retire",
+            "GC",
+        ] {
+            if !meta.methods.iter().any(|m| m.name == method) {
+                meta.methods.push(qml_runtime::MethodMeta {
+                    name: method.into(),
+                    params: vec![],
+                    description: String::new(),
+                });
+            }
+        }
+    });
+
+    new_type(engine, "Hyprland", |meta| {
+        for (name, kind, default) in [
+            ("focusedWorkspace", PropertyKind::Var, QmlValue::Undefined),
+            ("focusedMonitor", PropertyKind::Var, QmlValue::Undefined),
+            ("activeWindow", PropertyKind::Var, QmlValue::Undefined),
+            ("workspaces", PropertyKind::Var, QmlValue::Map(BTreeMap::new())),
+            ("monitors", PropertyKind::Var, QmlValue::Map(BTreeMap::new())),
+            ("clients", PropertyKind::Var, QmlValue::Map(BTreeMap::new())),
+            ("toplevels", PropertyKind::Var, QmlValue::Map(BTreeMap::new())),
+            ("usingLua", PropertyKind::Bool, QmlValue::Bool(false)),
+        ] {
+            add_prop(meta, name, kind, default, false);
+        }
+        for method in ["dispatch", "refresh"] {
+            meta.methods.push(qml_runtime::MethodMeta {
+                name: method.into(),
+                params: vec![],
+                description: String::new(),
+            });
+        }
+    });
+
+    mutate_type(engine, "ShellRoot", |meta| {
+        add_prop(meta, "name", PropertyKind::String, QmlValue::String(String::new()), false);
+        add_prop(meta, "source", PropertyKind::String, QmlValue::String(String::new()), false);
+        add_prop(meta, "objectName", PropertyKind::String, QmlValue::String(String::new()), false);
+        if meta.default_property.is_none() {
+            meta.default_property = Some("data".into());
+        }
+    });
+
+    mutate_type(engine, "PanelWindow", |meta| {
+        for (name, kind, default) in [
+            ("screen", PropertyKind::Var, QmlValue::Undefined),
+            ("anchors", PropertyKind::Var, QmlValue::Undefined),
+            ("margins", PropertyKind::Var, QmlValue::Undefined),
+            ("exclusiveZone", PropertyKind::Int, QmlValue::Number(-1.0)),
+            ("exclusionMode", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("layer", PropertyKind::Int, QmlValue::Number(2.0)),
+            ("namespace", PropertyKind::String, QmlValue::String("panel".into())),
+            ("color", PropertyKind::Color, QmlValue::String("transparent".into())),
+            ("focusable", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("visible", PropertyKind::Bool, QmlValue::Bool(true)),
+            ("implicitWidth", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("implicitHeight", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("width", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("height", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("mask", PropertyKind::Var, QmlValue::Undefined),
+            ("aboveWindows", PropertyKind::Var, QmlValue::Bool(true)),
+            ("updatesEnabled", PropertyKind::Bool, QmlValue::Bool(true)),
+            ("contentItem", PropertyKind::Var, QmlValue::Undefined),
+            ("devicePixelRatio", PropertyKind::Real, QmlValue::Number(1.0)),
+            ("backingWindowVisible", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("surfaceFormat", PropertyKind::Var, QmlValue::Map(BTreeMap::new())),
+            ("objectName", PropertyKind::String, QmlValue::String(String::new())),
+        ] {
+            add_prop(meta, name, kind, default, false);
+        }
+        if meta.default_property.is_none() {
+            meta.default_property = Some("data".into());
+        }
+    });
+
+    mutate_type(engine, "FloatingWindow", |meta| {
+        for (name, kind, default) in [
+            ("screen", PropertyKind::Var, QmlValue::Undefined),
+            ("title", PropertyKind::String, QmlValue::String(String::new())),
+            ("minimumSize", PropertyKind::Var, QmlValue::Undefined),
+            ("maximumSize", PropertyKind::Var, QmlValue::Undefined),
+            ("x", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("y", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("width", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("height", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("visible", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("color", PropertyKind::Color, QmlValue::String("transparent".into())),
+            ("focusable", PropertyKind::Bool, QmlValue::Bool(true)),
+            ("mask", PropertyKind::Var, QmlValue::Undefined),
+            ("aboveWindows", PropertyKind::Var, QmlValue::Undefined),
+            ("objectName", PropertyKind::String, QmlValue::String(String::new())),
+        ] {
+            add_prop(meta, name, kind, default, false);
+        }
+        if meta.default_property.is_none() {
+            meta.default_property = Some("data".into());
+        }
+    });
+
+    mutate_type(engine, "PopupWindow", |meta| {
+        for (name, kind, default) in [
+            ("screen", PropertyKind::Var, QmlValue::Undefined),
+            ("anchorRect", PropertyKind::Var, QmlValue::Undefined),
+            ("anchorGravity", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("popupGravity", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("offset", PropertyKind::Var, QmlValue::Undefined),
+            ("color", PropertyKind::Color, QmlValue::String("transparent".into())),
+            ("visible", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("open", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("grabFocus", PropertyKind::Bool, QmlValue::Bool(true)),
+            ("parentWindow", PropertyKind::Var, QmlValue::Undefined),
+            ("relativeX", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("relativeY", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("implicitWidth", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("implicitHeight", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("width", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("height", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("mask", PropertyKind::Var, QmlValue::Undefined),
+            ("objectName", PropertyKind::String, QmlValue::String(String::new())),
+        ] {
+            add_prop(meta, name, kind, default, false);
+        }
+        if meta.default_property.is_none() {
+            meta.default_property = Some("data".into());
+        }
+    });
+
+    // Quickshell Variants behaves as a delegate container for one instance per
+    // model item (Kabuto uses it with `model: Quickshell.screens`).
+    mutate_type(engine, "Variants", |meta| {
+        meta.builtin = BuiltinKind::Repeater;
+        for (name, kind, default, readonly) in [
+            ("model", PropertyKind::Var, QmlValue::Array(Vec::new()), false),
+            ("delegate", PropertyKind::Var, QmlValue::Undefined, false),
+            ("currentIndex", PropertyKind::Int, QmlValue::Number(-1.0), false),
+            ("availableWidth", PropertyKind::Real, QmlValue::Number(0.0), false),
+            ("count", PropertyKind::Int, QmlValue::Number(0.0), true),
+        ] {
+            add_prop(meta, name, kind, default, readonly);
+        }
+        for signal in ["currentIndexChanged", "countChanged"] {
+            if !meta.signals.iter().any(|s| s.name == signal) {
+                meta.signals.push(qml_runtime::SignalMeta {
+                    name: signal.into(),
+                    params: vec![],
+                });
+            }
+        }
+        if !meta.methods.iter().any(|m| m.name == "itemAt") {
+            meta.methods.push(qml_runtime::MethodMeta {
+                name: "itemAt".into(),
+                params: vec!["index".into()],
+                description: "Return the instantiated delegate at index".into(),
+            });
+        }
+    });
+
+    new_type(engine, "Region", |meta| {
+        for (name, kind, default) in [
+            ("x", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("y", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("width", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("height", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("intersection", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("item", PropertyKind::Var, QmlValue::Undefined),
+            ("rects", PropertyKind::List, QmlValue::Array(Vec::new())),
+            ("objectName", PropertyKind::String, QmlValue::String(String::new())),
+        ] {
+            add_prop(meta, name, kind, default, false);
+        }
+    });
+
+    mutate_type(engine, "IpcHandler", |meta| {
+        add_prop(meta, "target", PropertyKind::String, QmlValue::String(String::new()), false);
+        add_prop(meta, "enabled", PropertyKind::Bool, QmlValue::Bool(true), false);
+        add_prop(meta, "objectName", PropertyKind::String, QmlValue::String(String::new()), false);
+        if !meta.methods.iter().any(|m| m.name == "describe") {
+            meta.methods.push(qml_runtime::MethodMeta {
+                name: "describe".into(),
+                params: vec![],
+                description: "Describe registered IPC functions".into(),
+            });
+        }
+    });
+
+    new_type(engine, "Singleton", |meta| {
+        add_prop(meta, "objectName", PropertyKind::String, QmlValue::String(String::new()), false);
+        add_prop(meta, "data", PropertyKind::List, QmlValue::Array(Vec::new()), false);
+        meta.default_property = Some("data".into());
+    });
+
+    new_type(engine, "Scope", |meta| {
+        add_prop(meta, "reloadableId", PropertyKind::String, QmlValue::String(String::new()), false);
+        add_prop(meta, "children", PropertyKind::List, QmlValue::Array(Vec::new()), false);
+        add_prop(meta, "data", PropertyKind::List, QmlValue::Array(Vec::new()), false);
+        meta.default_property = Some("data".into());
+    });
+    new_type(engine, "ShellScreen", |meta| {
+        for (name, kind, default) in [
+            ("name", PropertyKind::String, QmlValue::String(String::new())),
+            ("model", PropertyKind::String, QmlValue::String(String::new())),
+            ("serialNumber", PropertyKind::String, QmlValue::String(String::new())),
+            ("x", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("y", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("width", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("height", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("scale", PropertyKind::Real, QmlValue::Number(1.0)),
+            ("devicePixelRatio", PropertyKind::Real, QmlValue::Number(1.0)),
+            ("physicalPixelDensity", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("logicalPixelDensity", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("orientation", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("primaryOrientation", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("primary", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("virtualX", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("virtualY", PropertyKind::Int, QmlValue::Number(0.0)),
+        ] {
+            add_prop(meta, name, kind, default, false);
+        }
+    });
+    for name in ["PanelAnchors", "PanelMargins"] {
+        new_type(engine, name, |meta| {
+            for prop in ["left", "right", "top", "bottom"] {
+                add_prop(meta, prop, PropertyKind::Int, QmlValue::Number(0.0), false);
+            }
+        });
+    }
+    new_type(engine, "ProxyWindowBase", |meta| {
+        for (name, kind, default) in [
+            ("visible", PropertyKind::Bool, QmlValue::Bool(true)),
+            ("implicitWidth", PropertyKind::Int, QmlValue::Number(100.0)),
+            ("implicitHeight", PropertyKind::Int, QmlValue::Number(100.0)),
+            ("width", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("height", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("devicePixelRatio", PropertyKind::Real, QmlValue::Number(1.0)),
+            ("screen", PropertyKind::Var, QmlValue::Undefined),
+            ("color", PropertyKind::Color, QmlValue::String("white".into())),
+            ("mask", PropertyKind::Var, QmlValue::Null),
+            ("updatesEnabled", PropertyKind::Bool, QmlValue::Bool(true)),
+            ("contentItem", PropertyKind::Var, QmlValue::Undefined),
+        ] {
+            add_prop(meta, name, kind, default, false);
+        }
+    });
+    new_type(engine, "QsMenuHandle", |meta| {
+        add_prop(meta, "menu", PropertyKind::Var, QmlValue::Null, false);
+    });
+    new_type(engine, "QsMenuButtonType", |meta| {
+        meta.builtin = BuiltinKind::Generic;
+    });
+    new_type(engine, "ScreenCorner", |meta| {
+        for (name, kind, default) in [
+            ("corner", PropertyKind::String, QmlValue::String("topLeft".into())),
+            ("size", PropertyKind::Int, QmlValue::Number(20.0)),
+            ("color", PropertyKind::Color, QmlValue::String("black".into())),
+            ("radius", PropertyKind::Real, QmlValue::Number(0.0)),
+        ] {
+            add_prop(meta, name, kind, default, false);
+        }
+    });
+    new_type(engine, "Toplevel", |meta| {
+        for (name, kind, default) in [
+            ("title", PropertyKind::String, QmlValue::String(String::new())),
+            ("appId", PropertyKind::String, QmlValue::String(String::new())),
+            ("activated", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("maximized", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("fullscreen", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("minimized", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("visible", PropertyKind::Bool, QmlValue::Bool(true)),
+            ("width", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("height", PropertyKind::Int, QmlValue::Number(0.0)),
+        ] {
+            add_prop(meta, name, kind, default, false);
+        }
+    });
+    new_type(engine, "ToplevelManager", |meta| {
+        add_prop(meta, "toplevels", PropertyKind::Var, QmlValue::Map(BTreeMap::new()), true);
+        add_prop(meta, "activeToplevel", PropertyKind::Var, QmlValue::Undefined, true);
+    });
+    new_type(engine, "BackgroundEffect", |meta| {
+        add_prop(meta, "blurRegion", PropertyKind::Var, QmlValue::Undefined, false);
+        add_prop(meta, "enabled", PropertyKind::Bool, QmlValue::Bool(false), false);
+    });
+
+    install_enum(
+        engine,
+        "WlrLayer",
+        &[
+            ("Background", 0.0),
+            ("Bottom", 1.0),
+            ("Top", 2.0),
+            ("Overlay", 3.0),
+        ],
+    );
+    install_enum(
+        engine,
+        "WlrKeyboardFocus",
+        &[("None", 0.0), ("Exclusive", 1.0), ("OnDemand", 2.0)],
+    );
+}
+
+pub(crate) fn install_quickshell_singleton(
+    engine: &mut Engine,
+    shared: SharedState,
+) -> (ObjectId, ObjectId) {
+    let quickshell = engine.create_object("Quickshell", None);
+    let hyprland = engine.create_object("Hyprland", None);
+    let screens = shared.borrow().screens_qml();
+    let clipboard = shared.borrow().clipboard.clone();
+    let _ = engine.set_property(quickshell, "screens", screens);
+    let _ = engine.set_property(quickshell, "clipboardText", QmlValue::String(clipboard));
+    let _ = engine.set_property(quickshell, "Hyprland", QmlValue::Object(hyprland));
+    engine.install_singleton("Quickshell", quickshell);
+    engine.install_singleton("Hyprland", hyprland);
+
+    {
+        let shared = shared.clone();
+        engine.register_native_method(quickshell, "env", move |_engine, _object, args| {
+            let name = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+            Ok(match shared.borrow().env(&name) {
+                Some(value) => QmlValue::String(value),
+                None => QmlValue::String(String::new()),
+            })
+        });
+    }
+    {
+        let shared = shared.clone();
+        engine.register_native_method(
+            quickshell,
+            "hasVersion",
+            move |_engine, _object, args| {
+                let major = args.first().and_then(QmlValue::as_f64).unwrap_or(0.0) as u32;
+                let minor = args.get(1).and_then(QmlValue::as_f64).unwrap_or(0.0) as u32;
+                let features: Vec<String> = match args.get(2) {
+                    Some(QmlValue::Array(items)) => {
+                        items.iter().map(QmlValue::to_js_string).collect()
+                    }
+                    Some(QmlValue::String(text)) if !text.is_empty() => vec![text.clone()],
+                    _ => Vec::new(),
+                };
+                let state = shared.borrow();
+                let (vmaj, vmin, _) = state.config.version;
+                let version_ok = (vmaj, vmin) >= (major, minor);
+                let features_ok = features
+                    .iter()
+                    .all(|feature| state.config.features.iter().any(|f| f == feature));
+                Ok(QmlValue::Bool(version_ok && features_ok))
+            },
+        );
+    }
+    {
+        let shared = shared.clone();
+        engine.register_native_method(quickshell, "execDetached", move |_engine, _object, args| {
+            let command = match args.first() {
+                Some(QmlValue::Array(items)) => {
+                    items.iter().map(QmlValue::to_js_string).collect::<Vec<_>>()
+                }
+                Some(QmlValue::String(text)) => text
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            if !command.is_empty() {
+                shared.borrow_mut().exec_log.push(command);
+            }
+            Ok(QmlValue::Undefined)
+        });
+    }
+    {
+        let shared = shared.clone();
+        engine.register_native_method(quickshell, "iconPath", move |_engine, _object, args| {
+            let name = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+            if let Some(path) = shared.borrow().config.icons.get(&name) {
+                return Ok(QmlValue::String(path.clone()));
+            }
+            if name.starts_with('/') {
+                return Ok(QmlValue::String(name));
+            }
+            let fallback = args.get(1).cloned().unwrap_or(QmlValue::String(String::new()));
+            Ok(fallback)
+        });
+    }
+    {
+        let shared = shared.clone();
+        engine.register_native_method(quickshell, "hasThemeIcon", move |_engine, _object, args| {
+            let name = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+            Ok(QmlValue::Bool(shared.borrow().config.icons.contains_key(&name)))
+        });
+    }
+    for method in [
+        "_retire",
+        "GC",
+        "reload",
+        "inhibitReloadPopup",
+        "heldModifiers",
+    ] {
+        engine.register_native_method(quickshell, method, |_engine, _object, _args| {
+            Ok(QmlValue::Undefined)
+        });
+    }
+    engine.register_native_method(quickshell, "hasQtVersion", |_engine, _object, args| {
+        let major = args.first().and_then(QmlValue::as_f64).unwrap_or(0.0) as u32;
+        let minor = args.get(1).and_then(QmlValue::as_f64).unwrap_or(0.0) as u32;
+        Ok(QmlValue::Bool((6, 12) >= (major, minor)))
+    });
+    for method in ["shellPath", "configPath", "dataPath", "statePath", "cachePath"] {
+        engine.register_native_method(quickshell, method, |_engine, _object, args| {
+            let path = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+            Ok(QmlValue::String(path))
+        });
+    }
+    for prop in ["shellDir", "configDir", "shellRoot"] {
+        let _ = engine.set_property(quickshell, prop, QmlValue::String(String::new()));
+    }
+    engine.register_native_property_listener(
+        quickshell,
+        "clipboardText",
+        move |_engine, _object, _name, value| {
+            shared.borrow_mut().clipboard = value.to_js_string();
+        },
+    );
+    for method in ["dispatch", "refresh"] {
+        engine.register_native_method(hyprland, method, |_engine, _object, _args| {
+            Ok(QmlValue::Undefined)
+        });
+    }
+    engine.install_native_function("GC", |_engine, _args| Ok(QmlValue::Undefined));
+    engine.install_native_function("gc", |_engine, _args| Ok(QmlValue::Undefined));
+    (quickshell, hyprland)
+}
+
+// ---------------------------------------------------------------------------
+// Variants selection hook
+// ---------------------------------------------------------------------------
+
+fn variant_option_matches(item: &QmlValue, available_width: f64) -> bool {
+    let QmlValue::Map(map) = item else {
+        return true;
+    };
+    let available = map
+        .get("available")
+        .map(QmlValue::is_truthy)
+        .unwrap_or(true);
+    if !available {
+        return false;
+    }
+    let min = map
+        .get("minWidth")
+        .or_else(|| map.get("min_width"))
+        .and_then(QmlValue::as_f64);
+    let max = map
+        .get("maxWidth")
+        .or_else(|| map.get("max_width"))
+        .and_then(QmlValue::as_f64);
+    let width = if available_width <= 0.0 {
+        0.0
+    } else {
+        available_width
+    };
+    min.is_none_or(|min| width >= min) && max.is_none_or(|max| width <= max)
+}
+
+fn recompute_variant(engine: &mut Engine, object: ObjectId, shared: &SharedState) {
+    let model = engine
+        .get_property(object, "model")
+        .unwrap_or(QmlValue::Undefined);
+    let width = engine
+        .get_property(object, "availableWidth")
+        .ok()
+        .and_then(|value| value.as_f64())
+        .unwrap_or(0.0);
+    let count = match &model {
+        QmlValue::Array(items) => items.len(),
+        QmlValue::Number(value) if value.is_finite() => value.max(0.0) as usize,
+        _ => 0,
+    };
+    let mut selected = if count == 0 { -1i64 } else { 0i64 };
+    if let QmlValue::Array(items) = &model {
+        if !items.is_empty() {
+            if let Some(index) = items
+                .iter()
+                .rposition(|item| variant_option_matches(item, width))
+            {
+                selected = index as i64;
+            } else {
+                selected = 0;
+            }
+        }
+    }
+    let previous = engine
+        .get_property(object, "currentIndex")
+        .ok()
+        .and_then(|value| value.as_f64())
+        .map(|value| value as i64)
+        .unwrap_or(-1);
+    if previous != selected {
+        let _ = engine.set_property(
+            object,
+            "currentIndex",
+            QmlValue::Number(selected as f64),
+        );
+        let _ = engine.emit_signal(object, "currentIndexChanged", vec![]);
+    }
+    let mut state = shared.borrow_mut().variants.remove(&object).unwrap_or_default();
+    state.current_index = selected;
+    state.available_width = width;
+    shared.borrow_mut().variants.insert(object, state);
+}
+
+pub(crate) fn register_variants_hooks(engine: &mut Engine, shared: SharedState) {
+    engine.register_native_factory("Variants", move |engine, object| {
+        {
+            let shared = shared.clone();
+            engine.register_native_property_listener(
+                object,
+                "model",
+                move |engine, object, _name, _value| {
+                    recompute_variant(engine, object, &shared);
+                },
+            );
+        }
+        {
+            let shared = shared.clone();
+            engine.register_native_property_listener(
+                object,
+                "availableWidth",
+                move |engine, object, _name, _value| {
+                    recompute_variant(engine, object, &shared);
+                },
+            );
+        }
+        {
+            let shared = shared.clone();
+            engine.register_native_method(object, "select", move |engine, object, _args| {
+                recompute_variant(engine, object, &shared);
+                Ok(QmlValue::Undefined)
+            });
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Manifest
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowKind {
+    Panel,
+    Floating,
+    Popup,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestWindow {
+    pub object: ObjectId,
+    pub kind: WindowKind,
+    pub type_name: String,
+    pub role: String,
+    pub id_name: Option<String>,
+    pub spec: WindowSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RuntimeManifest {
+    pub windows: Vec<ManifestWindow>,
+    pub object_count: usize,
+    pub type_counts: BTreeMap<String, usize>,
+}
+
+impl RuntimeManifest {
+    /// Windows with the roles required by the minimal Kabuto layout
+    /// (`bar`, `dock`, `wallpaper`, `corners`, `notch`) in deterministic order.
+    pub fn kabuto_minimum(&self) -> Vec<ManifestWindow> {
+        self.windows
+            .iter()
+            .filter(|window| {
+                matches!(
+                    window.role.as_str(),
+                    "bar" | "dock" | "wallpaper" | "corners" | "notch"
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn windows_for_role<'a>(&'a self, role: &'a str) -> impl Iterator<Item = &'a ManifestWindow> {
+        self.windows.iter().filter(move |window| window.role == role)
+    }
+}
+
+fn value_f64(engine: &Engine, object: ObjectId, name: &str) -> Option<f64> {
+    engine
+        .get_property(object, name)
+        .ok()
+        .and_then(|value| value.as_f64())
+}
+
+fn value_bool(engine: &Engine, object: ObjectId, name: &str) -> Option<bool> {
+    engine
+        .get_property(object, name)
+        .ok()
+        .map(|value| value.is_truthy())
+}
+
+fn value_string(engine: &Engine, object: ObjectId, name: &str) -> String {
+    match engine.get_property(object, name) {
+        Ok(QmlValue::String(text)) => text,
+        Ok(value) => value.to_js_string(),
+        Err(_) => String::new(),
+    }
+}
+
+fn group_value(engine: &Engine, owner: ObjectId, group: &str, name: &str) -> Option<QmlValue> {
+    let group_id = engine.group_object(owner, group)?;
+    engine.get_property(group_id, name).ok()
+}
+
+fn read_anchors(engine: &Engine, object: ObjectId) -> Anchors {
+    let prop = |name: &str| {
+        group_value(engine, object, "anchors", name)
+            .map(|value| value.is_truthy())
+            .unwrap_or(false)
+    };
+    Anchors {
+        top: prop("top"),
+        bottom: prop("bottom"),
+        left: prop("left"),
+        right: prop("right"),
+    }
+}
+
+fn read_margins(engine: &Engine, object: ObjectId) -> Margins {
+    let from_group = |name: &str| {
+        group_value(engine, object, "margins", name).and_then(|value| value.as_f64())
+    };
+    let from_prop = |name: &str| {
+        engine
+            .get_property(object, "margins")
+            .ok()
+            .and_then(|value| match value {
+                QmlValue::Map(map) => map.get(name).and_then(QmlValue::as_f64),
+                QmlValue::Object(id) => engine.get_property(id, name).ok().and_then(|v| v.as_f64()),
+                _ => None,
+            })
+    };
+    let get = |name: &str| from_group(name).or_else(|| from_prop(name)).unwrap_or(0.0) as i32;
+    Margins {
+        top: get("top"),
+        bottom: get("bottom"),
+        left: get("left"),
+        right: get("right"),
+    }
+}
+
+fn read_screen_name(engine: &Engine, object: ObjectId) -> Option<String> {
+    match engine.get_property(object, "screen").ok()? {
+        QmlValue::Undefined | QmlValue::Null => None,
+        QmlValue::String(name) if name.is_empty() => None,
+        QmlValue::String(name) => Some(name),
+        QmlValue::Map(map) => map
+            .get("name")
+            .map(QmlValue::to_js_string)
+            .filter(|name| !name.is_empty()),
+        QmlValue::Object(id) => engine
+            .get_property(id, "name")
+            .ok()
+            .map(|value| value.to_js_string())
+            .filter(|name| !name.is_empty()),
+        other => Some(other.to_js_string()),
+    }
+}
+
+fn classify_role(engine: &Engine, object: ObjectId, namespace: &str) -> String {
+    if let Some(obj) = engine.object(object) {
+        if let Some(name) = &obj.component_name {
+            let role = match name.as_str() {
+                "WallpaperLayer" => Some("wallpaper"),
+                "DesktopVisualizer" => Some("visualizer"),
+                "Bar" | "BarDockPanel" => Some("bar"),
+                "Dock" | "IntegratedDock" => Some("dock"),
+                "ScreenCorners" | "CornerStrip" => Some("corners"),
+                "WindowNotch" => Some("notch"),
+                "OsdWindow" => Some("osd"),
+                "ReCoreCrt" => Some("crt"),
+                "AppMenu" => Some("appmenu"),
+                "SecondMenu" => Some("secondmenu"),
+                "PowerMenu" => Some("powermenu"),
+                "TrayMenu" => Some("traymenu"),
+                "BarPopup" => Some("barpopup"),
+                "DockMenu" => Some("dockmenu"),
+                "IconTooltip" => Some("tooltip"),
+                "WindowSwitcher" => Some("windowswitcher"),
+                "CornerTrigger" => Some("cornertrigger"),
+                _ => None,
+            };
+            if let Some(role) = role {
+                return role.to_string();
+            }
+        }
+    }
+    match namespace {
+        "wallpaper" => "wallpaper".into(),
+        "dock" | "panel" => "panel".into(),
+        "notification" => "notification".into(),
+        "utility" => "utility".into(),
+        other if !other.is_empty() => other.to_string(),
+        _ => "window".into(),
+    }
+}
+
+fn build_window_entry(
+    engine: &Engine,
+    object: ObjectId,
+    kind: WindowKind,
+) -> Option<ManifestWindow> {
+    let type_name = engine.type_name(object)?.to_string();
+    let namespace = group_value(engine, object, "WlrLayershell", "namespace")
+        .map(|value| value.to_js_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            let value = value_string(engine, object, "namespace");
+            if value.is_empty() {
+                match kind {
+                    WindowKind::Panel => "panel".to_string(),
+                    WindowKind::Floating => "floating".to_string(),
+                    WindowKind::Popup => "popup".to_string(),
+                }
+            } else {
+                value
+            }
+        });
+    let layer_value = group_value(engine, object, "WlrLayershell", "layer")
+        .and_then(|value| value.as_f64())
+        .or_else(|| value_f64(engine, object, "layer"));
+    let layer = match layer_value.map(|value| value as i32) {
+        Some(0) => Layer::Background,
+        Some(1) => Layer::Bottom,
+        Some(2) => Layer::Top,
+        Some(3) => Layer::Overlay,
+        _ => match kind {
+            WindowKind::Panel => Layer::Top,
+            WindowKind::Floating | WindowKind::Popup => Layer::Overlay,
+        },
+    };
+    let keyboard = match group_value(engine, object, "WlrLayershell", "keyboardFocus")
+        .and_then(|value| value.as_f64())
+        .map(|value| value as i32)
+    {
+        Some(1) => KeyboardInteractivity::Exclusive,
+        Some(2) => KeyboardInteractivity::OnDemand,
+        _ => KeyboardInteractivity::None,
+    };
+    let width = value_f64(engine, object, "implicitWidth")
+        .filter(|value| *value > 0.0)
+        .or_else(|| value_f64(engine, object, "width"))
+        .unwrap_or(0.0);
+    let height = value_f64(engine, object, "implicitHeight")
+        .filter(|value| *value > 0.0)
+        .or_else(|| value_f64(engine, object, "height"))
+        .unwrap_or(0.0);
+    let size = if width > 0.0 || height > 0.0 {
+        Some((width.max(0.0) as u32, height.max(0.0) as u32))
+    } else {
+        None
+    };
+    let exclusive_zone = value_f64(engine, object, "exclusiveZone")
+        .map(|value| value as i32)
+        .filter(|value| *value != -1);
+    let visible = value_bool(engine, object, "visible").unwrap_or(true);
+    let focusable = value_bool(engine, object, "focusable").unwrap_or(matches!(kind, WindowKind::Floating));
+    let background = value_string(engine, object, "color");
+    let output = read_screen_name(engine, object);
+    let anchors = read_anchors(engine, object);
+    let mut margins = read_margins(engine, object);
+    if kind == WindowKind::Floating {
+        margins = Margins {
+            top: value_f64(engine, object, "y").unwrap_or(0.0) as i32,
+            bottom: 0,
+            left: value_f64(engine, object, "x").unwrap_or(0.0) as i32,
+            right: 0,
+        };
+    }
+    let spec = WindowSpec {
+        layer,
+        namespace: namespace.clone(),
+        anchors,
+        size,
+        margins,
+        exclusive_zone,
+        keyboard_interactivity: keyboard,
+        output: output.clone(),
+        scale: 1.0,
+        xdg_role: matches!(kind, WindowKind::Floating),
+        background: background.clone(),
+        focusable,
+        visible,
+        mask: None,
+    };
+    let role = classify_role(engine, object, &namespace);
+    let id_name = engine.object(object).and_then(|obj| obj.id_name.clone());
+    Some(ManifestWindow {
+        object,
+        kind,
+        type_name,
+        role,
+        id_name,
+        spec,
+    })
+}
+
+pub fn build_manifest(engine: &Engine) -> RuntimeManifest {
+    let ids = engine.object_ids();
+    let mut manifest = RuntimeManifest {
+        windows: Vec::new(),
+        object_count: ids.len(),
+        type_counts: BTreeMap::new(),
+    };
+    for id in ids {
+        if let Some(type_name) = engine.type_name(id) {
+            *manifest
+                .type_counts
+                .entry(type_name.to_string())
+                .or_insert(0) += 1;
+            let kind = match type_name {
+                "PanelWindow" => Some(WindowKind::Panel),
+                "FloatingWindow" => Some(WindowKind::Floating),
+                "PopupWindow" => Some(WindowKind::Popup),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                if let Some(entry) = build_window_entry(engine, id, kind) {
+                    manifest.windows.push(entry);
+                }
+            }
+        }
+    }
+    manifest
+        .windows
+        .sort_by(|a, b| (a.object.0).cmp(&b.object.0));
+    manifest
+}

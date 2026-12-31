@@ -1,0 +1,14 @@
+[package]
+name = "kani-media"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Pure-Rust multimedia/frame layer for Kani behind the kani-shell media traits (FFmpeg CLI + image/gif fallbacks)"
+publish = false
+
+[dependencies]
+kani-shell = { path = "../kani-shell" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+
+[dev-dependencies]
+gif = { version = "0.14", default-features = false, features = ["std"] }

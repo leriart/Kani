@@ -1,0 +1,20 @@
+[package]
+name = "kani-bench"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Reproducible headless benchmark harness for Kani (parsing, QML cache, async Loader, wgpu renderer, memory bounds and footprint)"
+publish = false
+
+[[bin]]
+name = "kani-bench"
+path = "src/main.rs"
+
+[dependencies]
+qml-syntax.workspace = true
+qml-runtime = { path = "../qml-runtime" }
+kani-runtime = { path = "../kani-runtime" }
+kani-render = { path = "../kani-render" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }

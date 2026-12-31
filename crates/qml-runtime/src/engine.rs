@@ -1,0 +1,4382 @@
+//! Headless QML engine: arena, reactive bindings, events, timers, animations.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use qml_syntax::{Document, ObjectDecl, PropertyKind, parse_str};
+
+use crate::binding::{Binding, BindingId, BindingInfo, BindingState};
+use crate::cache::{QmlCacheConfig, QmlCacheStats, QmlDiskCache};
+use crate::error::{Diagnostic, LoadError, RuntimeError, Severity};
+use crate::fast_hash::FastMap;
+use crate::js::{FunctionInfo, JsEngine, JsError, JsFlow, JsHost, MiniJs};
+use crate::loader::{ImportContext, LoadTxn};
+use crate::object::{
+    BuiltinKind, FunctionDef, Handler, ObjectId, Property, PropertyId, QmlObject, ScopeData,
+    ScopeId, SignalDef, TypeMetadata, TypeRegistry,
+};
+use crate::value::{FunctionRef, QmlValue};
+
+/// Native method callable from QML/JS on a specific object.
+pub type NativeMethod =
+    Rc<RefCell<dyn FnMut(&mut Engine, ObjectId, &[QmlValue]) -> Result<QmlValue, JsError>>>;
+
+/// Native listener invoked after one of an object's properties changes.
+pub type NativePropertyListener =
+    Rc<RefCell<dyn FnMut(&mut Engine, ObjectId, &str, &QmlValue)>>;
+
+/// Native factory run for every object of a registered type when created.
+pub type NativeFactory = Rc<dyn Fn(&mut Engine, ObjectId)>;
+
+/// Native global function callable by name from JS.
+pub type NativeFunction =
+    Rc<RefCell<dyn FnMut(&mut Engine, &[QmlValue]) -> Result<QmlValue, JsError>>>;
+
+/// Native hook invoked when a specific object is destroyed.
+pub type NativeDestroyHook = Rc<RefCell<dyn FnMut(&mut Engine, ObjectId)>>;
+
+/// Native hook invoked whenever any object is destroyed.
+pub type NativeGlobalDestroyHook = Rc<RefCell<dyn FnMut(&mut Engine, ObjectId)>>;
+
+/// Native hook invoked when a signal is dispatched (queued signal delivery).
+pub type NativeSignalHook =
+    Rc<RefCell<dyn FnMut(&mut Engine, ObjectId, &str, &[QmlValue])>>;
+
+/// Native hook invoked at the end of every `flush()`.
+pub type NativeFlushHook = Rc<RefCell<dyn FnMut(&mut Engine)>>;
+
+/// Engine configuration.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// Strict loading rejects unknown types/properties/grouped assignments.
+    pub strict: bool,
+    /// Maximum work items processed in a single `flush()`.
+    pub max_flush_steps: usize,
+    /// Persistent QML disk cache configuration (disabled by default).
+    pub qml_cache: QmlCacheConfig,
+    /// Work units processed per `flush()`/`tick()` for asynchronous loaders.
+    pub async_budget: usize,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            strict: true,
+            max_flush_steps: 10_000,
+            qml_cache: QmlCacheConfig::default(),
+            async_budget: 64,
+        }
+    }
+}
+
+/// Pending signal delivery.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingSignal {
+    pub object: ObjectId,
+    pub signal: String,
+    pub args: Vec<QmlValue>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PendingEvent {
+    Signal(PendingSignal),
+    Completed(ObjectId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AliasTarget {
+    Property(PropertyId),
+    Object(ObjectId),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EasingSpec {
+    pub curve: i32,
+    pub amplitude: f64,
+    pub period: f64,
+    pub overshoot: f64,
+}
+
+impl Default for EasingSpec {
+    fn default() -> Self {
+        Self {
+            curve: 0,
+            amplitude: 1.0,
+            period: 0.4,
+            overshoot: 1.70158,
+        }
+    }
+}
+
+impl EasingSpec {
+    pub fn ease(&self, t: f64) -> f64 {
+        let t = t.clamp(0.0, 1.0);
+        let in_pow = |power: f64| t.powf(power);
+        let out_pow = |power: f64| 1.0 - (1.0 - t).powf(power);
+        let in_out_pow = |power: f64| {
+            if t < 0.5 {
+                0.5 * (2.0 * t).powf(power)
+            } else {
+                1.0 - 0.5 * (2.0 - 2.0 * t).powf(power)
+            }
+        };
+        match self.curve {
+            1 => in_pow(2.0),
+            2 => out_pow(2.0),
+            3 => in_out_pow(2.0),
+            4 => in_pow(3.0),
+            5 => out_pow(3.0),
+            6 => in_out_pow(3.0),
+            7 => in_pow(4.0),
+            8 => out_pow(4.0),
+            9 => in_out_pow(4.0),
+            10 => in_pow(5.0),
+            11 => out_pow(5.0),
+            12 => in_out_pow(5.0),
+            13 => 1.0 - (t * std::f64::consts::FRAC_PI_2).cos(),
+            14 => (t * std::f64::consts::FRAC_PI_2).sin(),
+            15 => 0.5 * (1.0 - (t * std::f64::consts::PI).cos()),
+            16 => {
+                if t <= 0.0 {
+                    0.0
+                } else {
+                    (2.0f64).powf(10.0 * (t - 1.0))
+                }
+            }
+            17 => {
+                if t >= 1.0 {
+                    1.0
+                } else {
+                    1.0 - (2.0f64).powf(-10.0 * t)
+                }
+            }
+            18 => {
+                if t <= 0.0 {
+                    0.0
+                } else if t >= 1.0 {
+                    1.0
+                } else if t < 0.5 {
+                    0.5 * (2.0f64).powf(20.0 * t - 10.0)
+                } else {
+                    1.0 - 0.5 * (2.0f64).powf(-20.0 * t + 10.0)
+                }
+            }
+            19 => {
+                let period = if self.period <= 0.0 { 0.4 } else { self.period };
+                let s = period / 4.0;
+                if t <= 0.0 {
+                    0.0
+                } else if t >= 1.0 {
+                    1.0
+                } else {
+                    -self.amplitude
+                        * (2.0f64).powf(10.0 * (t - 1.0))
+                        * ((t - 1.0 - s) * std::f64::consts::TAU / period).sin()
+                }
+            }
+            20 => {
+                let period = if self.period <= 0.0 { 0.4 } else { self.period };
+                let s = period / 4.0;
+                if t <= 0.0 {
+                    0.0
+                } else if t >= 1.0 {
+                    1.0
+                } else {
+                    self.amplitude
+                        * (2.0f64).powf(-10.0 * t)
+                        * ((t - s) * std::f64::consts::TAU / period).sin()
+                        + 1.0
+                }
+            }
+            21 => {
+                let period = if self.period <= 0.0 { 0.4 } else { self.period };
+                if t <= 0.0 {
+                    0.0
+                } else if t >= 1.0 {
+                    1.0
+                } else if t < 0.5 {
+                    -0.5
+                        * self.amplitude
+                        * (2.0f64).powf(20.0 * t - 10.0)
+                        * ((20.0 * t - 11.125) * std::f64::consts::TAU / (period * 2.0 / 3.0)).sin()
+                } else {
+                    self.amplitude
+                        * 0.5
+                        * (2.0f64).powf(-20.0 * t + 10.0)
+                        * ((20.0 * t - 11.125) * std::f64::consts::TAU / (period * 2.0 / 3.0)).sin()
+                        + 1.0
+                }
+            }
+            22 => {
+                let overshoot = self.overshoot.max(0.0);
+                let c3 = overshoot + 1.0;
+                c3 * t * t * t - overshoot * t * t
+            }
+            23 => {
+                let overshoot = self.overshoot.max(0.0);
+                let c3 = overshoot + 1.0;
+                1.0 + c3 * (t - 1.0).powi(3) + overshoot * (t - 1.0).powi(2)
+            }
+            24 => {
+                let overshoot = self.overshoot.max(0.0);
+                let c1 = overshoot * 1.525;
+                let c3 = c1 + 1.0;
+                if t < 0.5 {
+                    0.5 * ((2.0 * t).powi(3) * (c3 * 2.0 * t - c1))
+                } else {
+                    0.5
+                        * ((2.0 * t - 2.0).powi(3) * (c3 * (2.0 * t - 2.0) + c1) + 2.0)
+                }
+            }
+            _ => t,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AnimationState {
+    pub target: ObjectId,
+    pub property: String,
+    pub from_value: QmlValue,
+    pub to_value: QmlValue,
+    pub elapsed: f64,
+    pub duration: f64,
+    /// -1 means infinite.
+    pub loops: i64,
+    pub easing: EasingSpec,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AnimationGroupState {
+    pub parallel: bool,
+    pub members: Vec<AnimationState>,
+    pub active_index: usize,
+    pub loops: i64,
+    pub completed_loops: i64,
+}
+
+/// Headless QML runtime.
+pub struct Engine {
+    pub(crate) config: EngineConfig,
+    pub(crate) objects: FastMap<ObjectId, QmlObject>,
+    pub(crate) next_object_id: u64,
+    pub(crate) types: TypeRegistry,
+    pub(crate) root: Option<ObjectId>,
+    pub(crate) scopes: FastMap<ScopeId, ScopeData>,
+    pub(crate) next_scope_id: u64,
+    pub(crate) bindings: FastMap<BindingId, Binding>,
+    pub(crate) next_binding_id: u64,
+    pub(crate) target_bindings: FastMap<PropertyId, BindingId>,
+    pub(crate) reverse_deps: FastMap<PropertyId, Vec<BindingId>>,
+    pub(crate) dirty: VecDeque<BindingId>,
+    pub(crate) dirty_set: HashSet<BindingId>,
+    pub(crate) pending_signals: VecDeque<PendingSignal>,
+    pub(crate) pending_completions: VecDeque<ObjectId>,
+    pub(crate) js: Option<Box<dyn JsEngine>>,
+    pub(crate) js_reentry: Option<Box<dyn JsEngine>>,
+    pub(crate) signal_depth: u32,
+    pub(crate) flush_hooks_enabled: bool,
+    pub(crate) frame_dirty: bool,
+    pub(crate) in_binding_eval: bool,
+    pub(crate) connection_objects: Vec<ObjectId>,
+    pub(crate) connection_index: FastMap<ObjectId, Vec<ObjectId>>,
+    pub(crate) connection_index_dirty: bool,
+    pub(crate) scope_stack: Vec<ObjectId>,
+    pub(crate) dep_recorder: Option<Vec<PropertyId>>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) clock_ms: f64,
+    pub(crate) timer_elapsed: FastMap<ObjectId, f64>,
+    pub(crate) animations: FastMap<ObjectId, AnimationState>,
+    pub(crate) load_txn: Option<LoadTxn>,
+    pub(crate) shell_root: Option<PathBuf>,
+    pub(crate) scope_imports: FastMap<ScopeId, ImportContext>,
+    pub(crate) singletons: FastMap<PathBuf, ObjectId>,
+    pub(crate) loading_singletons: HashSet<PathBuf>,
+    pub(crate) model_rows: FastMap<ObjectId, Vec<BTreeMap<String, QmlValue>>>,
+    pub(crate) container_instances: FastMap<ObjectId, Vec<ObjectId>>,
+    pub(crate) loader_items: FastMap<ObjectId, Option<ObjectId>>,
+    pub(crate) pending_containers: VecDeque<ObjectId>,
+    pub(crate) pending_container_set: HashSet<ObjectId>,
+    pub(crate) aliases: FastMap<PropertyId, String>,
+    pub(crate) alias_depth: std::cell::Cell<u32>,
+    pub(crate) alias_targets: FastMap<PropertyId, AliasTarget>,
+    pub(crate) reverse_aliases: FastMap<PropertyId, Vec<PropertyId>>,
+    pub(crate) behaviors: FastMap<PropertyId, ObjectId>,
+    pub(crate) behaviors_running: FastMap<PropertyId, AnimationState>,
+    pub(crate) behavior_bypass: bool,
+    pub(crate) suppress_behaviors: bool,
+    pub(crate) group_objects: FastMap<(ObjectId, String), ObjectId>,
+    pub(crate) group_owners: FastMap<ObjectId, ObjectId>,
+    pub(crate) animation_groups: FastMap<ObjectId, AnimationGroupState>,
+    pub(crate) layout_active: bool,
+    pub(crate) geometry_active: bool,
+    pub(crate) geometry_dirty: bool,
+    pub(crate) pending_destroy: VecDeque<ObjectId>,
+    pub(crate) globals: FastMap<String, QmlValue>,
+    pub(crate) native_methods: FastMap<(ObjectId, String), NativeMethod>,
+    pub(crate) native_property_listeners: FastMap<(ObjectId, String), Vec<NativePropertyListener>>,
+    pub(crate) native_factories: FastMap<String, Vec<NativeFactory>>,
+    pub(crate) native_functions: FastMap<String, NativeFunction>,
+    pub(crate) binding_scope_override: Option<(ObjectId, ScopeId)>,
+    pub(crate) qml_cache: Option<QmlDiskCache>,
+    pub(crate) async_budget: usize,
+    pub(crate) async_jobs: FastMap<ObjectId, crate::async_loader::AsyncLoaderJob>,
+    pub(crate) async_order: VecDeque<ObjectId>,
+    pub(crate) async_queued: HashSet<ObjectId>,
+    pub(crate) native_object_destroy_hooks: FastMap<ObjectId, Vec<NativeDestroyHook>>,
+    pub(crate) native_destroy_hooks: Vec<NativeGlobalDestroyHook>,
+    pub(crate) native_signal_hooks: Vec<NativeSignalHook>,
+    pub(crate) native_flush_hooks: Vec<NativeFlushHook>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Engine {
+    /// Create a strict engine with the built-in `MiniJs` evaluator.
+    pub fn new() -> Self {
+        Self::with_config(EngineConfig::default())
+    }
+
+    /// Create a lenient engine: unknown types become generic objects and
+    /// unknown assignments become dynamic properties (diagnostics recorded).
+    pub fn new_lenient() -> Self {
+        Self::with_config(EngineConfig {
+            strict: false,
+            ..EngineConfig::default()
+        })
+    }
+
+    pub fn with_config(config: EngineConfig) -> Self {
+        Self::with_js_engine(config, Box::new(MiniJs::new()))
+    }
+
+    /// Create an engine with a custom script evaluator (e.g. a QuickJS bridge
+    /// in a future milestone).
+    pub fn with_js_engine(config: EngineConfig, js: Box<dyn JsEngine>) -> Self {
+        let options = format!("strict={}", config.strict);
+        let qml_cache = QmlDiskCache::from_config(config.qml_cache.clone(), options);
+        let async_budget = config.async_budget;
+        Self {
+            config,
+            objects: FastMap::default(),
+            next_object_id: 1,
+            types: TypeRegistry::with_builtins(),
+            root: None,
+            scopes: FastMap::default(),
+            next_scope_id: 1,
+            bindings: FastMap::default(),
+            next_binding_id: 1,
+            target_bindings: FastMap::default(),
+            reverse_deps: FastMap::default(),
+            dirty: VecDeque::new(),
+            dirty_set: HashSet::new(),
+            pending_signals: VecDeque::new(),
+            pending_completions: VecDeque::new(),
+            js: Some(js),
+            js_reentry: None,
+            signal_depth: 0,
+            flush_hooks_enabled: true,
+            frame_dirty: true,
+            in_binding_eval: false,
+            connection_objects: Vec::new(),
+            connection_index: FastMap::default(),
+            connection_index_dirty: true,
+            scope_stack: Vec::new(),
+            dep_recorder: None,
+            diagnostics: Vec::new(),
+            clock_ms: 0.0,
+            timer_elapsed: FastMap::default(),
+            animations: FastMap::default(),
+            load_txn: None,
+            shell_root: None,
+            scope_imports: FastMap::default(),
+            singletons: FastMap::default(),
+            loading_singletons: HashSet::new(),
+            model_rows: FastMap::default(),
+            container_instances: FastMap::default(),
+            loader_items: FastMap::default(),
+            pending_containers: VecDeque::new(),
+            pending_container_set: HashSet::new(),
+            aliases: FastMap::default(),
+            alias_depth: std::cell::Cell::new(0),
+            alias_targets: FastMap::default(),
+            reverse_aliases: FastMap::default(),
+            behaviors: FastMap::default(),
+            behaviors_running: FastMap::default(),
+            behavior_bypass: false,
+            suppress_behaviors: false,
+            group_objects: FastMap::default(),
+            group_owners: FastMap::default(),
+            animation_groups: FastMap::default(),
+            layout_active: false,
+            geometry_active: false,
+            geometry_dirty: true,
+            pending_destroy: VecDeque::new(),
+            globals: FastMap::default(),
+            native_methods: FastMap::default(),
+            native_property_listeners: FastMap::default(),
+            native_factories: FastMap::default(),
+            native_functions: FastMap::default(),
+            binding_scope_override: None,
+            qml_cache,
+            async_budget,
+            async_jobs: FastMap::default(),
+            async_order: VecDeque::new(),
+            async_queued: HashSet::new(),
+            native_object_destroy_hooks: FastMap::default(),
+            native_destroy_hooks: Vec::new(),
+            native_signal_hooks: Vec::new(),
+            native_flush_hooks: Vec::new(),
+        }
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    /// Current per-flush/tick work-unit budget for asynchronous loaders.
+    pub fn async_budget(&self) -> usize {
+        self.async_budget
+    }
+
+    /// Set the per-flush/tick work-unit budget for asynchronous loaders.
+    /// A budget of zero pauses async loading until raised again.
+    pub fn set_async_budget(&mut self, budget: usize) {
+        self.async_budget = budget;
+    }
+
+    /// Enable or suspend native flush hooks (for example `Process` polling
+    /// during initial QML loading). Suspending lets the shell map/render its
+    /// first frame before bulk process output is consumed.
+    pub fn set_flush_hooks_enabled(&mut self, enabled: bool) {
+        self.flush_hooks_enabled = enabled;
+    }
+
+    /// Consume the visual-dirty flag. The live host uses this to avoid
+    /// rebuilding and presenting every window on idle frames.
+    pub fn take_frame_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.frame_dirty, false)
+    }
+
+    /// Registry of QML types. Custom types can be registered with
+    /// [`Engine::register_type`].
+    pub fn types(&self) -> &TypeRegistry {
+        &self.types
+    }
+
+    pub fn register_type(&mut self, metadata: TypeMetadata) {
+        self.types.register(metadata);
+    }
+
+    /// Install an object as a global singleton identifier (for example
+    /// `Quickshell`) visible from every component scope and JS evaluation.
+    pub fn install_singleton(&mut self, name: impl Into<String>, object: ObjectId) {
+        self.globals.insert(name.into(), QmlValue::Object(object));
+    }
+
+    /// Install a constant/map value as a global identifier (for example an
+    /// enum namespace such as `WlrLayer` or `NotificationUrgency`).
+    pub fn install_global_value(&mut self, name: impl Into<String>, value: QmlValue) {
+        self.globals.insert(name.into(), value);
+    }
+
+    /// Read a global value installed with [`Engine::install_singleton`] or
+    /// [`Engine::install_global_value`].
+    pub fn global_value(&self, name: &str) -> Option<QmlValue> {
+        self.globals.get(name).cloned()
+    }
+
+    /// Register a native function callable as an unqualified JS function.
+    pub fn install_native_function<F>(&mut self, name: impl Into<String>, handler: F)
+    where
+        F: FnMut(&mut Engine, &[QmlValue]) -> Result<QmlValue, JsError> + 'static,
+    {
+        self.native_functions
+            .insert(name.into(), Rc::new(RefCell::new(handler)));
+    }
+
+    /// Create a native object in the arena, initialized from its registered
+    /// type metadata (or an empty generic object when the type is unknown).
+    pub fn create_object(
+        &mut self,
+        type_name: impl Into<String>,
+        parent: Option<ObjectId>,
+    ) -> ObjectId {
+        let type_name = type_name.into();
+        let metadata = self
+            .types
+            .get(&type_name)
+            .cloned()
+            .unwrap_or_else(|| TypeMetadata::new(type_name.clone()));
+        let scope = parent
+            .and_then(|parent| self.objects.get(&parent).map(|obj| obj.scope))
+            .unwrap_or(ScopeId(0));
+        let scope_object = parent.unwrap_or(ObjectId(0));
+        let id = self.allocate_object_id();
+        let mut object = QmlObject::new(
+            id,
+            type_name.clone(),
+            metadata.builtin,
+            scope,
+            scope_object,
+        );
+        for meta in &metadata.properties {
+            if !object.has_property(&meta.name) {
+                object.add_property(
+                    meta.name.clone(),
+                    meta.kind,
+                    meta.default.clone(),
+                    meta.readonly,
+                    false,
+                    None,
+                );
+            }
+        }
+        for signal in &metadata.signals {
+            object.signals.insert(
+                signal.name.clone(),
+                SignalDef {
+                    name: signal.name.clone(),
+                    params: signal.params.clone(),
+                },
+            );
+        }
+        self.insert_object(object);
+        if let Some(parent) = parent {
+            if let Some(child) = self.objects.get_mut(&id) {
+                child.parent = Some(parent);
+            }
+            if let Some(parent_obj) = self.objects.get_mut(&parent) {
+                if !parent_obj.children.contains(&id) {
+                    parent_obj.children.push(id);
+                }
+            }
+        }
+        self.run_native_factories(&type_name, id);
+        id
+    }
+
+    /// Add a property slot to a native-created object. Returns its id, or
+    /// `None` when the object does not exist.
+    pub fn add_native_property(
+        &mut self,
+        object: ObjectId,
+        name: impl Into<String>,
+        kind: PropertyKind,
+        default: QmlValue,
+        readonly: bool,
+    ) -> Option<PropertyId> {
+        let name = name.into();
+        if let Some(pid) = self.property_id(object, &name) {
+            return Some(pid);
+        }
+        let obj = self.objects.get_mut(&object)?;
+        Some(obj.add_property(name, kind, default, readonly, false, None))
+    }
+
+    /// Register a native method handler on an object. The handler runs with
+    /// the engine mutably borrowed, so it can update properties, emit signals
+    /// and use any state captured in its closure.
+    pub fn register_native_method<F>(
+        &mut self,
+        object: ObjectId,
+        name: impl Into<String>,
+        handler: F,
+    ) where
+        F: FnMut(&mut Engine, ObjectId, &[QmlValue]) -> Result<QmlValue, JsError> + 'static,
+    {
+        self.native_methods.insert(
+            (object, name.into()),
+            Rc::new(RefCell::new(handler)),
+        );
+    }
+
+    /// Register a listener invoked after `property` on `object` changes.
+    pub fn register_native_property_listener<F>(
+        &mut self,
+        object: ObjectId,
+        property: impl Into<String>,
+        listener: F,
+    ) where
+        F: FnMut(&mut Engine, ObjectId, &str, &QmlValue) + 'static,
+    {
+        self.native_property_listeners
+            .entry((object, property.into()))
+            .or_default()
+            .push(Rc::new(RefCell::new(listener)));
+    }
+
+    /// Register a hook invoked when `object` is destroyed (before the engine
+    /// forgets it). Useful for detaching external registries and caches.
+    pub fn register_native_destroy_hook<F>(&mut self, object: ObjectId, handler: F)
+    where
+        F: FnMut(&mut Engine, ObjectId) + 'static,
+    {
+        self.native_object_destroy_hooks
+            .entry(object)
+            .or_default()
+            .push(Rc::new(RefCell::new(handler)));
+    }
+
+    /// Register a hook invoked whenever any object is destroyed.
+    pub fn register_native_global_destroy_hook<F>(&mut self, handler: F)
+    where
+        F: FnMut(&mut Engine, ObjectId) + 'static,
+    {
+        self.native_destroy_hooks
+            .push(Rc::new(RefCell::new(handler)));
+    }
+
+    /// Register a hook invoked when a signal is dispatched to handlers.
+    pub fn register_native_signal_hook<F>(&mut self, handler: F)
+    where
+        F: FnMut(&mut Engine, ObjectId, &str, &[QmlValue]) + 'static,
+    {
+        self.native_signal_hooks
+            .push(Rc::new(RefCell::new(handler)));
+    }
+
+    /// Register a hook invoked at the end of every `flush()`.
+    pub fn register_native_flush_hook<F>(&mut self, handler: F)
+    where
+        F: FnMut(&mut Engine) + 'static,
+    {
+        self.native_flush_hooks
+            .push(Rc::new(RefCell::new(handler)));
+    }
+
+    /// Register a factory that initializes every object of `type_name` when
+    /// it is created (including objects instantiated by delegates/loaders).
+    pub fn register_native_factory<F>(&mut self, type_name: impl Into<String>, factory: F)
+    where
+        F: Fn(&mut Engine, ObjectId) + 'static,
+    {
+        self.native_factories
+            .entry(type_name.into())
+            .or_default()
+            .push(Rc::new(factory));
+    }
+
+    pub(crate) fn run_native_factories(&mut self, type_name: &str, object: ObjectId) {
+        let factories = self
+            .native_factories
+            .get(type_name)
+            .cloned()
+            .unwrap_or_default();
+        for factory in factories {
+            factory(self, object);
+        }
+    }
+
+    /// Look up the synthetic grouped object (`anchors`, `margins`,
+    /// `WlrLayershell`, ...) associated with `owner`.
+    pub fn group_object(&self, owner: ObjectId, prefix: &str) -> Option<ObjectId> {
+        self.group_objects
+            .get(&(owner, prefix.to_string()))
+            .copied()
+    }
+
+    pub fn root(&self) -> Option<ObjectId> {
+        self.root
+    }
+
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    pub fn clear_diagnostics(&mut self) {
+        self.diagnostics.clear();
+    }
+
+    pub fn clock_ms(&self) -> f64 {
+        self.clock_ms
+    }
+
+    /// Set the shell root used to resolve `root:` imports and component
+    /// sources. `load_file` sets it to the entry document directory.
+    pub fn set_shell_root(&mut self, path: impl AsRef<Path>) {
+        self.shell_root = Some(path.as_ref().to_path_buf());
+    }
+
+    pub fn shell_root(&self) -> Option<&Path> {
+        self.shell_root.as_deref()
+    }
+
+    /// Parse and load a QML document, returning its root object id.
+    pub fn load_str(&mut self, source: &str) -> Result<ObjectId, LoadError> {
+        self.suppress_behaviors = true;
+        let result = (|| {
+            let document = parse_str(source).map_err(LoadError::from_syntax)?;
+            let root = self.load_document_with_dir(&document, None)?;
+            self.flush();
+            Ok(root)
+        })();
+        self.suppress_behaviors = false;
+        result
+    }
+
+    /// Load a QML document from disk.
+    pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<ObjectId, LoadError> {
+        self.suppress_behaviors = true;
+        let result = (|| {
+            let path = path.as_ref();
+            let document = self.parse_qml_file(path)?;
+            let parent = path.parent().map(Path::to_path_buf);
+            self.shell_root = parent.clone();
+            let root = self.load_document_with_dir(&document, parent)?;
+            self.flush();
+            Ok(root)
+        })();
+        self.suppress_behaviors = false;
+        result
+    }
+
+    /// Parse a QML file, consulting the persistent cache when enabled.
+    pub(crate) fn parse_qml_file(&mut self, path: &Path) -> Result<Document, LoadError> {
+        let source = std::fs::read_to_string(path).map_err(|error| LoadError::Io {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        })?;
+        if self.qml_cache.is_some() {
+            if let Some(cache) = self.qml_cache.as_mut() {
+                if let Some(document) = cache.load(path, source.as_bytes()) {
+                    return Ok(document);
+                }
+            }
+        }
+        let document = parse_str(&source).map_err(LoadError::from_syntax)?;
+        if let Some(cache) = self.qml_cache.as_mut() {
+            cache.record_parse();
+            cache.store(path, source.as_bytes(), &document);
+        }
+        Ok(document)
+    }
+
+    /// Cache counters, or `None` when the disk cache is disabled.
+    pub fn qml_cache_stats(&self) -> Option<QmlCacheStats> {
+        self.qml_cache.as_ref().map(|cache| cache.stats().clone())
+    }
+
+    /// Directory backing the disk cache, or `None` when disabled.
+    pub fn qml_cache_dir(&self) -> Option<&Path> {
+        self.qml_cache.as_ref().map(|cache| cache.dir())
+    }
+
+    /// Replace the disk cache configuration (e.g. `QmlCacheConfig::at(tmp)` or
+    /// `QmlCacheConfig::default()` to disable).
+    pub fn set_qml_cache(&mut self, config: QmlCacheConfig) -> bool {
+        let options = format!("strict={}", self.config.strict);
+        self.qml_cache = QmlDiskCache::from_config(config, options);
+        self.qml_cache.is_some()
+    }
+
+    /// Validate entries, drop corrupt/outdated/temporary files and enforce
+    /// size limits. Returns the number of files removed.
+    pub fn cleanup_qml_cache(&mut self) -> u64 {
+        self.qml_cache
+            .as_mut()
+            .map(QmlDiskCache::cleanup)
+            .unwrap_or(0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Aliases, grouped properties, anchors and namespace constants
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn resolve_all_aliases(&mut self) {
+        let aliases: Vec<PropertyId> = self.aliases.keys().copied().collect();
+        for alias in aliases {
+            self.ensure_alias_resolved(alias);
+        }
+    }
+
+    fn find_id_in_subtree(&self, root: ObjectId, name: &str) -> Option<ObjectId> {
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back((root, 0usize));
+        while let Some((object, depth)) = queue.pop_front() {
+            if depth > 256 {
+                continue;
+            }
+            let Some(obj) = self.objects.get(&object) else {
+                continue;
+            };
+            if obj.destroyed {
+                continue;
+            }
+            if obj.id_name.as_deref() == Some(name) {
+                return Some(obj.id);
+            }
+            for child in &obj.children {
+                queue.push_back((*child, depth + 1));
+            }
+        }
+        None
+    }
+
+    fn resolve_alias_identifier(&self, owner: ObjectId, name: &str) -> Option<ObjectId> {
+        if name == "parent" {
+            return self.objects.get(&owner).and_then(|obj| obj.parent);
+        }
+        if name == "this" {
+            return Some(owner);
+        }
+        let mut scope = self.objects.get(&owner).map(|obj| obj.scope);
+        while let Some(scope_id) = scope {
+            let scope_data = self.scopes.get(&scope_id)?;
+            if let Some(object) = scope_data.ids.get(name) {
+                return Some(*object);
+            }
+            scope = scope_data.parent;
+        }
+        // Component scopes register child ids; if an alias is resolved before
+        // the owning scope is fully populated, resolve against the component
+        // root's live subtree instead of re-reading a same-named alias.
+        let scope_root = self
+            .objects
+            .get(&owner)
+            .map(|obj| obj.scope_object);
+        let mut current = Some(owner);
+        let mut guard = 0;
+        while let Some(object) = current {
+            if let Some(found) = self.find_id_in_subtree(object, name) {
+                return Some(found);
+            }
+            if Some(object) == scope_root {
+                break;
+            }
+            guard += 1;
+            if guard > 256 {
+                break;
+            }
+            current = self.objects.get(&object).and_then(|obj| obj.parent);
+        }
+        if let Some(pid) = self.property_id(owner, name) {
+            if self.aliases.contains_key(&pid) {
+                return None;
+            }
+            if let Some(QmlValue::Object(object)) = self.read_property_raw(pid) {
+                return Some(object);
+            }
+        }
+        None
+    }
+
+    fn resolve_alias_source(&self, alias_pid: PropertyId) -> Option<AliasTarget> {
+        let depth = self.alias_depth.get();
+        if depth >= 24 {
+            return None;
+        }
+        self.alias_depth.set(depth + 1);
+        let result = (|| {
+            let source = self.aliases.get(&alias_pid)?.trim();
+            if source.is_empty() {
+                return None;
+            }
+            let segments: Vec<&str> = source
+                .split('.')
+                .map(str::trim)
+                .filter(|segment| !segment.is_empty())
+                .collect();
+            if segments.is_empty() {
+                return None;
+            }
+            let owner = alias_pid.object;
+            if segments.len() == 1 {
+                if let Some(object) = self.resolve_alias_identifier(owner, segments[0]) {
+                    return Some(AliasTarget::Object(object));
+                }
+                if let Some(pid) = self.property_id(owner, segments[0]) {
+                    if pid != alias_pid {
+                        return Some(AliasTarget::Property(pid));
+                    }
+                }
+                return None;
+            }
+            let mut current = self.resolve_alias_identifier(owner, segments[0])?;
+            for segment in &segments[1..segments.len() - 1] {
+                let pid = self.property_id(current, segment)?;
+                let value = self.read_property_raw(pid)?;
+                current = value.as_object()?;
+            }
+            let target_name = segments[segments.len() - 1];
+            let pid = self.property_id(current, target_name)?;
+            Some(AliasTarget::Property(pid))
+        })();
+        self.alias_depth.set(depth);
+        result
+    }
+
+    pub(crate) fn ensure_alias_resolved(&mut self, alias_pid: PropertyId) -> Option<AliasTarget> {
+        if let Some(target) = self.alias_targets.get(&alias_pid) {
+            return Some(*target);
+        }
+        let mut target = self.resolve_alias_source(alias_pid)?;
+        let mut guard = 0;
+        while let AliasTarget::Property(pid) = target {
+            if !self.aliases.contains_key(&pid) {
+                break;
+            }
+            guard += 1;
+            if guard > 32 {
+                break;
+            }
+            match self
+                .alias_targets
+                .get(&pid)
+                .copied()
+                .or_else(|| self.resolve_alias_source(pid))
+            {
+                Some(next) => target = next,
+                None => break,
+            }
+        }
+        self.alias_targets.insert(alias_pid, target);
+        if let AliasTarget::Property(target_pid) = target {
+            let entry = self.reverse_aliases.entry(target_pid).or_default();
+            if !entry.contains(&alias_pid) {
+                entry.push(alias_pid);
+            }
+        }
+        Some(target)
+    }
+
+    fn read_property_raw(&self, pid: PropertyId) -> Option<QmlValue> {
+        let mut current = pid;
+        for _ in 0..32 {
+            if let Some(target) = self.alias_targets.get(&current).copied() {
+                match target {
+                    AliasTarget::Property(next) => {
+                        current = next;
+                        continue;
+                    }
+                    AliasTarget::Object(object) => return Some(QmlValue::Object(object)),
+                }
+            }
+            if self.aliases.contains_key(&current) {
+                if let Some(target) = self.resolve_alias_source(current) {
+                    match target {
+                        AliasTarget::Property(next) => {
+                            current = next;
+                            continue;
+                        }
+                        AliasTarget::Object(object) => return Some(QmlValue::Object(object)),
+                    }
+                }
+            }
+            let (_, property) = self.property_info(current)?;
+            return Some(property.value.clone());
+        }
+        None
+    }
+
+    pub(crate) fn ensure_group(&mut self, owner: ObjectId, prefix: &str) -> ObjectId {
+        if let Some(group) = self.group_objects.get(&(owner, prefix.to_string())) {
+            return *group;
+        }
+        let metadata = if prefix == "anchors" {
+            self.types
+                .get("Anchors")
+                .cloned()
+                .unwrap_or_else(|| TypeMetadata::new("Anchors").with_builtin(BuiltinKind::Anchors))
+        } else if let Some(metadata) = self.types.get(prefix).cloned() {
+            metadata
+        } else if prefix == "easing" {
+            TypeMetadata::new("Easing")
+                .with_property("type", PropertyKind::Var, QmlValue::Number(0.0))
+                .with_property("amplitude", PropertyKind::Real, QmlValue::Number(1.0))
+                .with_property("period", PropertyKind::Real, QmlValue::Number(0.4))
+                .with_property("overshoot", PropertyKind::Real, QmlValue::Number(1.70158))
+        } else if prefix == "font" {
+            TypeMetadata::new("Font")
+                .with_property("family", PropertyKind::String, QmlValue::String("sans-serif".into()))
+                .with_property("pixelSize", PropertyKind::Real, QmlValue::Number(16.0))
+                .with_property("pointSize", PropertyKind::Real, QmlValue::Number(-1.0))
+                .with_property("bold", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("italic", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("weight", PropertyKind::Var, QmlValue::Number(400.0))
+                .with_property("capitalization", PropertyKind::Var, QmlValue::Number(0.0))
+                .with_property("letterSpacing", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("wordSpacing", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("underline", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("strikeout", PropertyKind::Bool, QmlValue::Bool(false))
+        } else if prefix == "border" {
+            TypeMetadata::new("Border")
+                .with_property("width", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("color", PropertyKind::String, QmlValue::String("black".into()))
+        } else {
+            TypeMetadata::new(prefix)
+        };
+        let scope = self
+            .objects
+            .get(&owner)
+            .map(|obj| obj.scope)
+            .unwrap_or(ScopeId(0));
+        let scope_object = self
+            .objects
+            .get(&owner)
+            .map(|obj| obj.scope_object)
+            .unwrap_or(owner);
+        let id = self.allocate_object_id();
+        let mut group = QmlObject::new(
+            id,
+            metadata.name.clone(),
+            metadata.builtin,
+            scope,
+            scope_object,
+        );
+        group.parent = Some(owner);
+        for meta in &metadata.properties {
+            group.add_property(
+                meta.name.clone(),
+                meta.kind,
+                meta.default.clone(),
+                meta.readonly,
+                false,
+                None,
+            );
+        }
+        for signal in &metadata.signals {
+            group.signals.insert(
+                signal.name.clone(),
+                SignalDef {
+                    name: signal.name.clone(),
+                    params: signal.params.clone(),
+                },
+            );
+        }
+        self.insert_object(group);
+        self.group_objects
+            .insert((owner, prefix.to_string()), id);
+        self.group_owners.insert(id, owner);
+        if let Some(owner_object) = self.objects.get_mut(&owner) {
+            if let Some(index) = owner_object.property_index(prefix) {
+                if let Some(property) = owner_object.properties.get_mut(index as usize) {
+                    property.value = QmlValue::Object(id);
+                }
+            } else if !owner_object.dynamic_properties.contains_key(prefix) {
+                owner_object
+                    .dynamic_properties
+                    .insert(prefix.to_string(), QmlValue::Object(id));
+            }
+        }
+        id
+    }
+
+    fn update_anchor_chain(&mut self, _object: ObjectId, apply_self: bool) {
+        if self.geometry_active {
+            return;
+        }
+        let _ = apply_self;
+        self.geometry_dirty = true;
+    }
+
+    fn read_animation_easing(&self, animation: ObjectId) -> EasingSpec {
+        let mut spec = EasingSpec::default();
+        let Some(group) = self
+            .group_objects
+            .get(&(animation, "easing".to_string()))
+            .copied()
+        else {
+            return spec;
+        };
+        let Some(obj) = self.objects.get(&group) else {
+            return spec;
+        };
+        if let Some(property) = obj.property("type") {
+            match &property.value {
+                QmlValue::Number(value) => spec.curve = *value as i32,
+                QmlValue::String(name) => spec.curve = easing_curve_from_name(name),
+                _ => {}
+            }
+        }
+        spec.amplitude = obj
+            .property("amplitude")
+            .and_then(|p| p.value.as_f64())
+            .unwrap_or(spec.amplitude);
+        spec.period = obj
+            .property("period")
+            .and_then(|p| p.value.as_f64())
+            .unwrap_or(spec.period);
+        spec.overshoot = obj
+            .property("overshoot")
+            .and_then(|p| p.value.as_f64())
+            .unwrap_or(spec.overshoot);
+        spec
+    }
+
+    fn animation_duration(&self, animation: ObjectId) -> f64 {
+        self.objects
+            .get(&animation)
+            .and_then(|obj| obj.property("duration"))
+            .and_then(|p| p.value.as_f64())
+            .filter(|value| *value >= 0.0)
+            .unwrap_or(250.0)
+    }
+
+    fn start_behavior(
+        &mut self,
+        property: PropertyId,
+        from_value: QmlValue,
+        to_value: QmlValue,
+    ) -> bool {
+        let Some(behavior) = self.behaviors.get(&property).copied() else {
+            return false;
+        };
+        let enabled = self
+            .objects
+            .get(&behavior)
+            .and_then(|obj| obj.property("enabled"))
+            .map(|p| p.value.is_truthy())
+            .unwrap_or(true);
+        if !enabled {
+            return false;
+        }
+        let animation = self
+            .objects
+            .get(&behavior)
+            .and_then(|obj| {
+                obj.children.iter().copied().find(|child| {
+                    self.objects.get(child).is_some_and(|child_obj| {
+                        child_obj.builtin == BuiltinKind::Animation
+                    })
+                })
+            });
+        let Some(animation) = animation else {
+            return false;
+        };
+        let duration = self.animation_duration(animation);
+        if duration <= 0.0 {
+            return false;
+        }
+        let loops = self
+            .objects
+            .get(&animation)
+            .and_then(|obj| obj.property("loops"))
+            .and_then(|p| p.value.as_f64())
+            .map(|value| if value < 0.0 { -1 } else { value.max(1.0) as i64 })
+            .unwrap_or(1)
+            .max(1);
+        let easing = self.read_animation_easing(animation);
+        let property_name = self
+            .objects
+            .get(&property.object)
+            .and_then(|obj| obj.properties.get(property.index as usize))
+            .map(|prop| prop.name.clone())
+            .unwrap_or_default();
+        self.behaviors_running.insert(
+            property,
+            AnimationState {
+                target: property.object,
+                property: property_name,
+                from_value,
+                to_value,
+                elapsed: 0.0,
+                duration,
+                loops,
+                easing,
+            },
+        );
+        true
+    }
+
+    fn namespace_value(name: &str) -> Option<QmlValue> {
+        let entries: &[(&str, f64)] = match name {
+            "Easing" => &[
+                ("Linear", 0.0),
+                ("InQuad", 1.0),
+                ("OutQuad", 2.0),
+                ("InOutQuad", 3.0),
+                ("InCubic", 4.0),
+                ("OutCubic", 5.0),
+                ("InOutCubic", 6.0),
+                ("InQuart", 7.0),
+                ("OutQuart", 8.0),
+                ("InOutQuart", 9.0),
+                ("InQuint", 10.0),
+                ("OutQuint", 11.0),
+                ("InOutQuint", 12.0),
+                ("InSine", 13.0),
+                ("OutSine", 14.0),
+                ("InOutSine", 15.0),
+                ("InExpo", 16.0),
+                ("OutExpo", 17.0),
+                ("InOutExpo", 18.0),
+                ("InElastic", 19.0),
+                ("OutElastic", 20.0),
+                ("InOutElastic", 21.0),
+                ("InBack", 22.0),
+                ("OutBack", 23.0),
+                ("InOutBack", 24.0),
+            ],
+            "Loader" => &[("Null", 0.0), ("Ready", 1.0), ("Loading", 2.0), ("Error", 3.0)],
+            _ => return None,
+        };
+        let mut map = BTreeMap::new();
+        for (key, value) in entries {
+            map.insert((*key).to_string(), QmlValue::Number(*value));
+        }
+        Some(QmlValue::Map(map))
+    }
+
+    // -----------------------------------------------------------------------
+    // Object and property access
+    // -----------------------------------------------------------------------
+
+    pub fn object(&self, id: ObjectId) -> Option<&QmlObject> {
+        self.objects.get(&id)
+    }
+
+    pub fn object_mut(&mut self, id: ObjectId) -> Option<&mut QmlObject> {
+        self.objects.get_mut(&id)
+    }
+
+    /// Number of lexical scopes currently retained by the engine.
+    pub fn scope_count(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// Number of asynchronous loader jobs still queued/loading.
+    pub fn pending_async_jobs(&self) -> usize {
+        self.async_jobs.len()
+    }
+
+    pub fn object_ids(&self) -> Vec<ObjectId> {
+        let mut ids: Vec<ObjectId> = self.objects.keys().copied().collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn type_name(&self, id: ObjectId) -> Option<&str> {
+        self.objects.get(&id).map(|object| object.type_name.as_str())
+    }
+
+    pub fn parent(&self, id: ObjectId) -> Option<ObjectId> {
+        self.objects.get(&id).and_then(|object| object.parent)
+    }
+
+    pub fn children(&self, id: ObjectId) -> &[ObjectId] {
+        self.objects
+            .get(&id)
+            .map(|object| object.children.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn function_def(&self, object: ObjectId, name: &str) -> Option<&FunctionDef> {
+        self.objects
+            .get(&object)
+            .and_then(|obj| obj.functions.get(name))
+    }
+
+    /// All `id` bindings registered across component scopes, in no particular
+    /// order. Useful for tests and diagnostics.
+    pub fn registered_ids(&self) -> Vec<(String, ObjectId)> {
+        let mut ids = Vec::new();
+        for scope in self.scopes.values() {
+            for (name, object) in &scope.ids {
+                ids.push((name.clone(), *object));
+            }
+        }
+        ids.sort_by(|a, b| a.0.cmp(&b.0));
+        ids
+    }
+
+    pub(crate) fn property_id(&self, object: ObjectId, name: &str) -> Option<PropertyId> {
+        let obj = self.objects.get(&object)?;
+        let index = obj.property_index(name)?;
+        Some(PropertyId { object, index })
+    }
+
+    pub(crate) fn property_info(
+        &self,
+        pid: PropertyId,
+    ) -> Option<(&QmlObject, &Property)> {
+        let obj = self.objects.get(&pid.object)?;
+        let property = obj.properties.get(pid.index as usize)?;
+        Some((obj, property))
+    }
+
+    /// Read the raw current value of a property (does not call `flush()`).
+    pub fn get_property(
+        &self,
+        object: ObjectId,
+        name: &str,
+    ) -> Result<QmlValue, RuntimeError> {
+        let obj = self
+            .objects
+            .get(&object)
+            .ok_or(RuntimeError::UnknownObject(object))?;
+        if let Some(index) = obj.property_index(name) {
+            let pid = PropertyId { object, index };
+            if let Some(value) = self.read_property_raw(pid) {
+                return Ok(value);
+            }
+            return Ok(obj.properties[index as usize].value.clone());
+        }
+        if let Some(value) = obj.dynamic_properties.get(name) {
+            return Ok(value.clone());
+        }
+        Err(RuntimeError::UnknownProperty {
+            object,
+            property: name.to_string(),
+        })
+    }
+
+    pub fn get_root_property(&self, name: &str) -> Result<QmlValue, RuntimeError> {
+        let root = self
+            .root
+            .ok_or_else(|| RuntimeError::message("no QML document is loaded"))?;
+        self.get_property(root, name)
+    }
+
+    /// Write a property from the host. Breaks any active binding on the
+    /// property, coerces the value to the declared kind and queues change
+    /// signals. Call [`Engine::flush`] to settle dependent bindings/handlers.
+    pub fn set_property(
+        &mut self,
+        object: ObjectId,
+        name: &str,
+        value: impl Into<QmlValue>,
+    ) -> Result<(), RuntimeError> {
+        let value = value.into();
+        let pid = self.property_id(object, name);
+        match pid {
+            Some(pid) => {
+                self.assign_property_id(pid, value, true, false)
+                    .map(|_| ())
+                    .map_err(RuntimeError::from)
+            }
+            None => {
+                let lenient = !self.config.strict;
+                let obj = self
+                    .objects
+                    .get_mut(&object)
+                    .ok_or(RuntimeError::UnknownObject(object))?;
+                if obj.dynamic_properties.contains_key(name) || lenient {
+                    obj.dynamic_properties.insert(name.to_string(), value);
+                    Ok(())
+                } else {
+                    Err(RuntimeError::UnknownProperty {
+                        object,
+                        property: name.to_string(),
+                    })
+                }
+            }
+        }
+    }
+
+    pub fn set_root_property(
+        &mut self,
+        name: &str,
+        value: impl Into<QmlValue>,
+    ) -> Result<(), RuntimeError> {
+        let root = self
+            .root
+            .ok_or_else(|| RuntimeError::message("no QML document is loaded"))?;
+        self.set_property(root, name, value)
+    }
+
+    pub(crate) fn assign_named_property(
+        &mut self,
+        object: ObjectId,
+        name: &str,
+        value: QmlValue,
+        break_binding: bool,
+        from_js: bool,
+    ) -> Result<bool, JsError> {
+        let Some(pid) = self.property_id(object, name) else {
+            if self.config.strict {
+                return Err(JsError::new(format!(
+                    "unknown property '{name}' on object {object}"
+                )));
+            }
+            let Some(obj) = self.objects.get_mut(&object) else {
+                return Err(JsError::new(format!("unknown object {object}")));
+            };
+            obj.dynamic_properties.insert(name.to_string(), value);
+            return Ok(true);
+        };
+        self.assign_property_id(pid, value, break_binding, from_js)
+    }
+
+    pub(crate) fn assign_property_id(
+        &mut self,
+        pid: PropertyId,
+        value: QmlValue,
+        break_binding: bool,
+        from_js: bool,
+    ) -> Result<bool, JsError> {
+        if self.aliases.contains_key(&pid) {
+            if let Some(target) = self.ensure_alias_resolved(pid) {
+                match target {
+                    AliasTarget::Property(target_pid) => {
+                        return self.assign_property_id(
+                            target_pid,
+                            value,
+                            break_binding,
+                            from_js,
+                        );
+                    }
+                    AliasTarget::Object(_) => {
+                        return Err(JsError::new(
+                            "cannot assign to an object alias property",
+                        ));
+                    }
+                }
+            }
+        }
+        let (kind, readonly, old_value, prop_name) = {
+            let (_, property) = self
+                .property_info(pid)
+                .ok_or_else(|| JsError::new(format!("unknown property {pid}")))?;
+            (
+                property.kind,
+                property.readonly,
+                property.value.clone(),
+                property.name.clone(),
+            )
+        };
+        if from_js && readonly {
+            return Err(JsError::new(format!(
+                "cannot assign to read-only property '{prop_name}'"
+            )));
+        }
+        if break_binding {
+            self.remove_binding_for_property(pid);
+        }
+        let coerced = value.coerce(kind);
+        if values_equal(&old_value, &coerced) {
+            return Ok(false);
+        }
+        if !self.behavior_bypass
+            && !self.suppress_behaviors
+            && self.behaviors.contains_key(&pid)
+            && self.start_behavior(pid, old_value.clone(), coerced.clone())
+        {
+            return Ok(true);
+        }
+        let updated = self
+            .objects
+            .get_mut(&pid.object)
+            .and_then(|obj| obj.properties.get_mut(pid.index as usize))
+            .map(|property| {
+                property.value = coerced.clone();
+            })
+            .is_some();
+        if !updated {
+            return Err(JsError::new(format!("unknown property {pid}")));
+        }
+        self.after_property_change(pid, old_value, coerced);
+        Ok(true)
+    }
+
+    pub(crate) fn after_property_change(
+        &mut self,
+        pid: PropertyId,
+        old_value: QmlValue,
+        new_value: QmlValue,
+    ) {
+        let dependents = self
+            .reverse_deps
+            .get(&pid)
+            .cloned()
+            .unwrap_or_default();
+        for binding in dependents {
+            self.enqueue_dirty(binding);
+        }
+        if let Some(aliases) = self.reverse_aliases.get(&pid).cloned() {
+            for alias_pid in aliases {
+                let alias_message = self.property_info(alias_pid).map(|(obj, prop)| {
+                    (obj.id, prop.name.clone())
+                });
+                if let Some(property) = self
+                    .objects
+                    .get_mut(&alias_pid.object)
+                    .and_then(|obj| obj.properties.get_mut(alias_pid.index as usize))
+                {
+                    property.value = new_value.clone();
+                }
+                let alias_dependents = self
+                    .reverse_deps
+                    .get(&alias_pid)
+                    .cloned()
+                    .unwrap_or_default();
+                for binding in alias_dependents {
+                    self.enqueue_dirty(binding);
+                }
+                if let Some((alias_object, alias_name)) = alias_message {
+                    self.pending_signals.push_back(PendingSignal {
+                        object: alias_object,
+                        signal: format!("{alias_name}Changed"),
+                        args: Vec::new(),
+                    });
+                }
+            }
+        }
+        let (object_id, prop_name, builtin) = match self.property_info(pid) {
+            Some((obj, property)) => (obj.id, property.name.clone(), obj.builtin),
+            None => return,
+        };
+        self.frame_dirty = true;
+        if builtin == BuiltinKind::Connections {
+            self.connection_index_dirty = true;
+        }
+        let changed_signal = PendingSignal {
+            object: object_id,
+            signal: format!("{prop_name}Changed"),
+            args: Vec::new(),
+        };
+        if !self.geometry_active
+            && (matches!(
+                prop_name.as_str(),
+                "x" | "y" | "width" | "height"
+                    | "implicitWidth" | "implicitHeight"
+                    | "visible" | "spacing" | "padding"
+                    | "columns" | "rows" | "flow"
+                    | "text" | "font" | "pixelSize" | "pointSize"
+                    | "family" | "bold" | "italic" | "weight"
+                    | "letterSpacing" | "wordSpacing" | "lineHeight"
+                    | "wrapMode" | "elide" | "maximumLineCount"
+                    | "leftPadding" | "rightPadding" | "topPadding" | "bottomPadding"
+                    | "fillWidth" | "fillHeight" | "preferredWidth" | "preferredHeight"
+                    | "minimumWidth" | "minimumHeight" | "maximumWidth" | "maximumHeight"
+            ) || builtin == BuiltinKind::Anchors
+                || builtin == BuiltinKind::Layout)
+        {
+            self.geometry_dirty = true;
+        }
+        if let Some(listeners) = self
+            .native_property_listeners
+            .get(&(object_id, prop_name.clone()))
+            .cloned()
+        {
+            for listener in listeners {
+                if let Ok(mut listener) = listener.try_borrow_mut() {
+                    listener(self, object_id, &prop_name, &new_value);
+                }
+            }
+        }
+        match builtin {
+            BuiltinKind::Timer => match prop_name.as_str() {
+                "running" => {
+                    if new_value.is_truthy() {
+                        self.timer_elapsed.insert(object_id, 0.0);
+                        let triggered_on_start = self
+                            .get_property(object_id, "triggeredOnStart")
+                            .map(|value| value.is_truthy())
+                            .unwrap_or(false);
+                        if triggered_on_start && !old_value.is_truthy() {
+                            self.pending_signals.push_back(PendingSignal {
+                                object: object_id,
+                                signal: "triggered".to_string(),
+                                args: Vec::new(),
+                            });
+                        }
+                    } else {
+                        self.timer_elapsed.remove(&object_id);
+                    }
+                }
+                "interval" => {
+                    let running = self
+                        .get_property(object_id, "running")
+                        .map(|value| value.is_truthy())
+                        .unwrap_or(false);
+                    if running {
+                        self.timer_elapsed.insert(object_id, 0.0);
+                    }
+                }
+                "triggeredOnStart" => {
+                    // Property bindings evaluate in declaration order; if
+                    // `running` was evaluated before `triggeredOnStart`, honor
+                    // triggeredOnStart once the timer was just started.
+                    let running = self
+                        .get_property(object_id, "running")
+                        .map(|value| value.is_truthy())
+                        .unwrap_or(false);
+                    let just_started = self
+                        .timer_elapsed
+                        .get(&object_id)
+                        .is_some_and(|elapsed| *elapsed == 0.0);
+                    if new_value.is_truthy() && !old_value.is_truthy() && running && just_started {
+                        self.pending_signals.push_back(PendingSignal {
+                            object: object_id,
+                            signal: "triggered".to_string(),
+                            args: Vec::new(),
+                        });
+                    }
+                }
+                _ => {}
+            },
+            BuiltinKind::Animation => {
+                if prop_name == "running" {
+                    if new_value.is_truthy() {
+                        self.start_animation(object_id);
+                    } else {
+                        self.animations.remove(&object_id);
+                    }
+                } else if matches!(
+                    prop_name.as_str(),
+                    "property" | "target" | "from" | "to" | "duration" | "loops"
+                ) {
+                    let parent_group = self
+                        .objects
+                        .get(&object_id)
+                        .and_then(|obj| obj.parent)
+                        .filter(|parent| {
+                            self.objects.get(parent).is_some_and(|obj| {
+                                obj.builtin == BuiltinKind::AnimationGroup
+                            })
+                        });
+                    if let Some(parent) = parent_group {
+                        if self.read_bool_property(parent, "running") {
+                            self.enqueue_container(parent);
+                        }
+                    } else if self.read_bool_property(object_id, "running") {
+                        // Bindings on the animation's parameters may evaluate in
+                        // any order; restart once they settle.
+                        self.start_animation(object_id);
+                    }
+                }
+            }
+            BuiltinKind::Binding => {
+                if matches!(prop_name.as_str(), "target" | "property" | "value" | "when") {
+                    self.apply_binding_element(object_id);
+                }
+            }
+            BuiltinKind::Loader => {
+                if matches!(
+                    prop_name.as_str(),
+                    "active" | "source" | "sourceComponent" | "asynchronous" | "activeAsync"
+                ) {
+                    self.enqueue_container(object_id);
+                }
+            }
+            BuiltinKind::Repeater | BuiltinKind::Instantiator => {
+                if matches!(prop_name.as_str(), "model" | "delegate") {
+                    self.enqueue_container(object_id);
+                }
+            }
+            BuiltinKind::ListElement => {}
+            BuiltinKind::ListModel => {}
+            BuiltinKind::AnimationGroup => {
+                if prop_name == "running" {
+                    if new_value.is_truthy() {
+                        self.enqueue_container(object_id);
+                    } else {
+                        self.animation_groups.remove(&object_id);
+                    }
+                } else if prop_name == "loops" && self.read_bool_property(object_id, "running") {
+                    self.enqueue_container(object_id);
+                }
+            }
+            BuiltinKind::Behavior => {}
+            BuiltinKind::Anchors => {
+                if let Some(owner) = self.group_owners.get(&object_id).copied() {
+                    self.update_anchor_chain(owner, true);
+                }
+            }
+            BuiltinKind::Layout => {
+                if !self.layout_active {
+                    self.geometry_dirty = true;
+                }
+            }
+            _ => {}
+        }
+        if matches!(prop_name.as_str(), "x" | "y" | "width" | "height") {
+            if !self.geometry_active && !self.layout_active {
+                self.geometry_dirty = true;
+            }
+        }
+        let inside_js = self.js.is_none() && self.js_reentry.is_some();
+        if self.geometry_active
+            || self.load_txn.is_some()
+            || self.in_binding_eval
+            || !inside_js
+            || self.signal_depth >= 64
+        {
+            self.pending_signals.push_back(changed_signal);
+        } else {
+            self.signal_depth += 1;
+            self.dispatch_event(PendingEvent::Signal(changed_signal));
+            self.signal_depth -= 1;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Arena creation / destruction
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn allocate_object_id(&mut self) -> ObjectId {
+        let id = ObjectId(self.next_object_id);
+        self.next_object_id += 1;
+        id
+    }
+
+    pub(crate) fn allocate_scope_id(&mut self) -> ScopeId {
+        let id = ScopeId(self.next_scope_id);
+        self.next_scope_id += 1;
+        id
+    }
+
+    pub(crate) fn insert_scope(&mut self, scope: ScopeData) -> ScopeId {
+        let id = scope.id;
+        self.scopes.insert(id, scope);
+        if let Some(txn) = self.load_txn.as_mut() {
+            txn.scopes.push(id);
+        }
+        id
+    }
+
+    pub(crate) fn insert_object(&mut self, object: QmlObject) -> ObjectId {
+        let id = object.id;
+        if object.builtin == BuiltinKind::Connections {
+            self.connection_objects.push(id);
+            self.connection_index_dirty = true;
+        }
+        self.objects.insert(id, object);
+        self.geometry_dirty = true;
+        self.frame_dirty = true;
+        if let Some(txn) = self.load_txn.as_mut() {
+            txn.objects.push(id);
+        }
+        id
+    }
+
+    /// Destroy an object and its children, detaching bindings and events.
+    pub fn destroy_object(&mut self, object: ObjectId) -> bool {
+        if self.objects.get(&object).is_none() {
+            return false;
+        }
+        self.frame_dirty = true;
+        if self.connection_objects.contains(&object) {
+            self.connection_objects.retain(|id| *id != object);
+            self.connection_index_dirty = true;
+        }
+        let Some(obj) = self.objects.get(&object) else {
+            return false;
+        };
+        if obj.destroyed {
+            return false;
+        }
+        let builtin = obj.builtin;
+        let parent = obj.parent;
+        let children = obj.children.clone();
+        let destruction_handlers = obj
+            .handlers
+            .get("destruction")
+            .cloned()
+            .unwrap_or_default();
+        self.cancel_async_job(object);
+        self.native_methods.retain(|(owner, _), _| *owner != object);
+        self.native_property_listeners.retain(|(owner, _), _| *owner != object);
+        let owned_groups: Vec<ObjectId> = self
+            .group_objects
+            .iter()
+            .filter(|((owner, _), _)| *owner == object)
+            .map(|(_, group)| *group)
+            .collect();
+        self.group_objects.retain(|(owner, _), group| {
+            *owner != object && *group != object
+        });
+        self.group_owners.remove(&object);
+        self.aliases.retain(|pid, _| pid.object != object);
+        self.alias_targets.retain(|pid, target| {
+            pid.object != object
+                && match target {
+                    AliasTarget::Property(target_pid) => target_pid.object != object,
+                    AliasTarget::Object(target_object) => *target_object != object,
+                }
+        });
+        self.reverse_aliases.retain(|target, aliases| {
+            target.object != object
+                && {
+                    aliases.retain(|alias| alias.object != object);
+                    !aliases.is_empty()
+                }
+        });
+        self.behaviors.retain(|pid, behavior| {
+            pid.object != object && *behavior != object
+        });
+        self.behaviors_running
+            .retain(|pid, _| pid.object != object);
+        self.animation_groups.remove(&object);
+        for group in owned_groups {
+            if self.objects.contains_key(&group) {
+                self.destroy_object(group);
+            }
+        }
+        if let Some(obj) = self.objects.get_mut(&object) {
+            obj.destroyed = true;
+        }
+        for handler in destruction_handlers {
+            self.execute_handler(&handler, &[]);
+        }
+        if builtin == BuiltinKind::Loader {
+            if let Some(Some(item)) = self.loader_items.remove(&object) {
+                if item != object && self.objects.contains_key(&item) {
+                    self.destroy_object(item);
+                }
+            }
+        } else if matches!(builtin, BuiltinKind::Repeater | BuiltinKind::Instantiator) {
+            if let Some(items) = self.container_instances.remove(&object) {
+                for item in items {
+                    if item != object && self.objects.contains_key(&item) {
+                        self.destroy_object(item);
+                    }
+                }
+            }
+        }
+        self.model_rows.remove(&object);
+        self.pending_destroy.retain(|id| *id != object);
+        self.pending_container_set.remove(&object);
+        self.pending_containers.retain(|item| *item != object);
+        self.loader_items.remove(&object);
+        for (_, item) in self.loader_items.iter_mut() {
+            if *item == Some(object) {
+                *item = None;
+            }
+        }
+        for items in self.container_instances.values_mut() {
+            items.retain(|id| *id != object);
+        }
+        // Remove from parent's children.
+        if let Some(parent) = parent {
+            if let Some(parent_obj) = self.objects.get_mut(&parent) {
+                parent_obj.children.retain(|child| *child != object);
+            }
+        }
+        // Remove ids pointing at this object.
+        for scope in self.scopes.values_mut() {
+            scope.ids.retain(|_, value| *value != object);
+        }
+        // Remove bindings targeting this object's properties.
+        let pids: Vec<PropertyId> = self
+            .objects
+            .get(&object)
+            .map(|obj| obj.properties.iter().map(|property| property.id).collect())
+            .unwrap_or_default();
+        for pid in pids {
+            self.remove_binding_for_property(pid);
+            self.reverse_deps.remove(&pid);
+        }
+        // Remove bindings owned/evaluated on this object (dependencies).
+        let binding_ids: Vec<BindingId> = self.bindings.keys().copied().collect();
+        for bid in binding_ids {
+            let target_object = self
+                .bindings
+                .get(&bid)
+                .map(|binding| binding.target.object);
+            if target_object == Some(object) {
+                self.remove_binding(bid);
+            }
+        }
+        self.timer_elapsed.remove(&object);
+        self.animations.remove(&object);
+        self.animations.retain(|_, state| state.target != object);
+        self.animation_groups.remove(&object);
+        self.singletons.retain(|_, id| *id != object);
+        self.root = self.root.filter(|id| *id != object);
+        self.pending_signals.retain(|event| event.object != object);
+        self.pending_completions.retain(|id| *id != object);
+        if let Some(obj) = self.objects.get_mut(&object) {
+            obj.destroyed = true;
+        }
+        for child in children {
+            self.destroy_object(child);
+        }
+        self.objects.remove(&object);
+        // Drop scopes owned by this object (and any scope whose owner no
+        // longer exists), plus any binding still pointing at a stale scope.
+        let stale_scopes: Vec<ScopeId> = self
+            .scopes
+            .iter()
+            .filter(|(_, scope)| {
+                scope.scope_object == object
+                    || !self.objects.contains_key(&scope.scope_object)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if !stale_scopes.is_empty() {
+            for scope in &stale_scopes {
+                self.scopes.remove(scope);
+                self.scope_imports.remove(scope);
+            }
+            let stale_bindings: Vec<BindingId> = self
+                .bindings
+                .iter()
+                .filter(|(_, binding)| {
+                    binding
+                        .lexical_scope
+                        .is_some_and(|scope| stale_scopes.contains(&scope))
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for bid in stale_bindings {
+                self.remove_binding(bid);
+            }
+        }
+        let scoped_hooks = self
+            .native_object_destroy_hooks
+            .remove(&object)
+            .unwrap_or_default();
+        let global_hooks = self.native_destroy_hooks.clone();
+        for hook in scoped_hooks.into_iter().chain(global_hooks) {
+            let mut hook = hook.borrow_mut();
+            hook(self, object);
+        }
+        true
+    }
+
+    // -----------------------------------------------------------------------
+    // Bindings
+    // -----------------------------------------------------------------------
+
+    /// Install a reactive binding on `object.name`, replacing any previous
+    /// binding. The expression is evaluated on the next [`Engine::flush`].
+    pub fn add_binding(
+        &mut self,
+        object: ObjectId,
+        property: &str,
+        source: impl Into<String>,
+    ) -> Result<(), RuntimeError> {
+        let pid = self
+            .property_id(object, property)
+            .ok_or_else(|| RuntimeError::UnknownProperty {
+                object,
+                property: property.to_string(),
+            })?;
+        self.install_binding(pid, source.into(), None);
+        Ok(())
+    }
+
+    pub(crate) fn install_binding(
+        &mut self,
+        target: PropertyId,
+        source: String,
+        line: Option<usize>,
+    ) -> BindingId {
+        self.install_binding_with_scope(target, source, line, None)
+    }
+
+    pub(crate) fn install_binding_with_scope(
+        &mut self,
+        target: PropertyId,
+        source: String,
+        line: Option<usize>,
+        lexical_scope: Option<ScopeId>,
+    ) -> BindingId {
+        if let Some(old) = self.target_bindings.remove(&target) {
+            self.remove_binding(old);
+        }
+        let id = BindingId(self.next_binding_id);
+        self.next_binding_id += 1;
+        let binding = Binding {
+            id,
+            target,
+            source,
+            line,
+            lexical_scope,
+            deps: Vec::new(),
+            state: BindingState::Dirty,
+            error: None,
+            error_diagnostic: None,
+            disabled: false,
+        };
+        self.bindings.insert(id, binding);
+        self.target_bindings.insert(target, id);
+        if let Some(txn) = self.load_txn.as_mut() {
+            txn.bindings.push(id);
+        }
+        self.enqueue_dirty(id);
+        id
+    }
+
+    pub(crate) fn remove_binding(&mut self, bid: BindingId) {
+        let Some(binding) = self.bindings.remove(&bid) else {
+            return;
+        };
+        for dep in &binding.deps {
+            if let Some(list) = self.reverse_deps.get_mut(dep) {
+                list.retain(|item| *item != bid);
+                if list.is_empty() {
+                    self.reverse_deps.remove(dep);
+                }
+            }
+        }
+        if self.target_bindings.get(&binding.target) == Some(&bid) {
+            self.target_bindings.remove(&binding.target);
+        }
+        self.dirty_set.remove(&bid);
+        self.dirty.retain(|id| *id != bid);
+    }
+
+    pub(crate) fn remove_binding_for_property(&mut self, target: PropertyId) {
+        if let Some(bid) = self.target_bindings.remove(&target) {
+            self.remove_binding(bid);
+        }
+    }
+
+    fn enqueue_dirty(&mut self, bid: BindingId) {
+        let eligible = self
+            .bindings
+            .get(&bid)
+            .is_some_and(|binding| !binding.disabled);
+        if !eligible {
+            return;
+        }
+        if self.dirty_set.insert(bid) {
+            self.dirty.push_back(bid);
+        }
+        if let Some(binding) = self.bindings.get_mut(&bid) {
+            if binding.state != BindingState::Evaluating {
+                binding.state = BindingState::Dirty;
+            }
+        }
+    }
+
+    /// Evaluate all dirty bindings and dispatch queued signal/completion
+    /// handlers until the engine reaches a fixed point.
+    pub fn flush(&mut self) {
+        let max_steps = self.config.max_flush_steps.max(1);
+        let mut steps = 0usize;
+        let mut async_remaining = self.async_budget;
+        loop {
+            if let Some(bid) = self.dirty.pop_front() {
+                self.dirty_set.remove(&bid);
+                steps += 1;
+                if steps > max_steps {
+                    self.diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        "flush step limit exceeded (possible reactive loop)",
+                    ));
+                    self.dirty.clear();
+                    self.dirty_set.clear();
+                    self.pending_signals.clear();
+                    self.pending_completions.clear();
+                    break;
+                }
+                self.evaluate_binding(bid);
+                continue;
+            }
+            if let Some(object) = self.pending_destroy.pop_front() {
+                steps += 1;
+                if steps > max_steps {
+                    self.diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        "flush step limit exceeded (possible event loop)",
+                    ));
+                    self.pending_signals.clear();
+                    self.pending_completions.clear();
+                    self.pending_containers.clear();
+                    self.pending_container_set.clear();
+                    self.pending_destroy.clear();
+                    break;
+                }
+                if self.objects.contains_key(&object) {
+                    self.destroy_object(object);
+                }
+                continue;
+            }
+            if let Some(container) = self.pending_containers.pop_front() {
+                self.pending_container_set.remove(&container);
+                steps += 1;
+                if steps > max_steps {
+                    self.diagnostics.push(Diagnostic::new(
+                        Severity::Error,
+                        "flush step limit exceeded (possible event loop)",
+                    ));
+                    self.pending_signals.clear();
+                    self.pending_completions.clear();
+                    self.pending_containers.clear();
+                    self.pending_container_set.clear();
+                    break;
+                }
+                self.update_container(container);
+                continue;
+            }
+            if async_remaining > 0 && !self.async_jobs.is_empty() {
+                if self.advance_async_scheduler() {
+                    async_remaining -= 1;
+                    steps += 1;
+                    if steps > max_steps {
+                        self.diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            "flush step limit exceeded (possible event loop)",
+                        ));
+                        self.pending_signals.clear();
+                        self.pending_completions.clear();
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let event = if let Some(signal) = self.pending_signals.pop_front() {
+                Some(PendingEvent::Signal(signal))
+            } else if let Some(object) = self.pending_completions.pop_front() {
+                Some(PendingEvent::Completed(object))
+            } else {
+                None
+            };
+            let Some(event) = event else {
+                if self.geometry_dirty {
+                    self.geometry_dirty = false;
+                    steps += 1;
+                    if steps > max_steps {
+                        self.diagnostics.push(Diagnostic::new(
+                            Severity::Error,
+                            "flush step limit exceeded (possible geometry loop)",
+                        ));
+                        self.pending_signals.clear();
+                        self.pending_completions.clear();
+                        break;
+                    }
+                    if self.resolve_geometry() {
+                        continue;
+                    }
+                }
+                break;
+            };
+            steps += 1;
+            if steps > max_steps {
+                self.diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "flush step limit exceeded (possible event loop)",
+                ));
+                self.pending_signals.clear();
+                self.pending_completions.clear();
+                break;
+            }
+            self.dispatch_event(event);
+        }
+        if self.flush_hooks_enabled {
+            let hooks = self.native_flush_hooks.clone();
+            for hook in hooks {
+                let mut hook = hook.borrow_mut();
+                hook(self);
+            }
+        }
+    }
+
+    fn evaluate_binding(&mut self, bid: BindingId) {
+        let Some(binding) = self.bindings.get(&bid).cloned() else {
+            return;
+        };
+        if binding.disabled {
+            return;
+        }
+        if let Some(b) = self.bindings.get_mut(&bid) {
+            b.state = BindingState::Evaluating;
+        }
+        let target = binding.target;
+        let source_object = target.object;
+        // Old dependencies are detached before re-registering fresh ones.
+        let old_deps = binding.deps.clone();
+
+        self.scope_stack.push(source_object);
+        let previous_scope_override = self.binding_scope_override;
+        self.binding_scope_override = binding
+            .lexical_scope
+            .map(|scope| (target.object, scope));
+        self.dep_recorder = Some(Vec::new());
+        let mut js = match self.js.take() {
+            Some(js) => js,
+            None => {
+                self.scope_stack.pop();
+                self.binding_scope_override = previous_scope_override;
+                self.dep_recorder = None;
+                self.diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "internal error: js evaluator missing",
+                ));
+                return;
+            }
+        };
+        self.js_reentry = js.fork();
+        self.in_binding_eval = true;
+        let result = js.eval(&binding.source, self);
+        self.in_binding_eval = false;
+        self.js_reentry = None;
+        self.js = Some(js);
+        self.scope_stack.pop();
+        self.binding_scope_override = previous_scope_override;
+        let recorded = self.dep_recorder.take().unwrap_or_default();
+
+        // Detach old reverse dependencies regardless of the result.
+        for dep in &old_deps {
+            if let Some(list) = self.reverse_deps.get_mut(dep) {
+                list.retain(|item| *item != bid);
+                if list.is_empty() {
+                    self.reverse_deps.remove(dep);
+                }
+            }
+        }
+
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                let message = format!("binding for {target} failed: {error}");
+                let mut seen = HashSet::new();
+                let mut deps = Vec::new();
+                for dep in recorded {
+                    if seen.insert(dep) {
+                        deps.push(dep);
+                    }
+                }
+                for dep in &deps {
+                    let entry = self.reverse_deps.entry(*dep).or_default();
+                    if !entry.contains(&bid) {
+                        entry.push(bid);
+                    }
+                }
+                // Keep the binding retryable when its dependencies change;
+                // transient undefined values during initial layout should not
+                // permanently disable the binding. Genuine cycle errors below
+                // are disabled explicitly.
+                let previous_diagnostic = self
+                    .bindings
+                    .get(&bid)
+                    .and_then(|b| b.error_diagnostic.clone());
+                if let Some(previous) = previous_diagnostic {
+                    if let Some(index) = self
+                        .diagnostics
+                        .iter()
+                        .rposition(|diagnostic| diagnostic.message == previous)
+                    {
+                        self.diagnostics.remove(index);
+                    }
+                }
+                let (object, property, line) = self
+                    .property_info(target)
+                    .map(|(obj, prop)| (obj.id, prop.name.clone(), binding.line))
+                    .unwrap_or((source_object, target.to_string(), binding.line));
+                let diagnostic = Diagnostic::new(
+                    Severity::Error,
+                    format!("{message} (property '{property}')"),
+                )
+                .with_object(object);
+                let diagnostic = if let Some(line) = line {
+                    diagnostic.with_line(line)
+                } else {
+                    diagnostic
+                };
+                let diagnostic_message = diagnostic.message.clone();
+                if let Some(b) = self.bindings.get_mut(&bid) {
+                    b.error = Some(message.clone());
+                    b.state = BindingState::Error;
+                    b.disabled = false;
+                    b.deps = deps;
+                    b.error_diagnostic = Some(diagnostic_message);
+                }
+                self.diagnostics.push(diagnostic);
+                return;
+            }
+        };
+
+        // Deduplicate dependencies while preserving first-read order.
+        let mut seen = HashSet::new();
+        let mut deps = Vec::new();
+        for dep in recorded {
+            if seen.insert(dep) {
+                deps.push(dep);
+            }
+        }
+
+        if let Some(b) = self.bindings.get_mut(&bid) {
+            b.deps = deps.clone();
+        }
+
+        if self.binding_has_cycle(bid) {
+            let target_name = self
+                .property_info(target)
+                .map(|(_, prop)| prop.name.clone())
+                .unwrap_or_else(|| target.to_string());
+            let message = format!(
+                "binding cycle detected for property '{target_name}' on object {source_object}"
+            );
+            if let Some(b) = self.bindings.get_mut(&bid) {
+                b.error = Some(message.clone());
+                b.state = BindingState::Error;
+                b.disabled = true;
+                b.deps.clear();
+            }
+            self.diagnostics
+                .push(Diagnostic::new(Severity::Error, message).with_object(source_object));
+            return;
+        }
+
+        // Register fresh reverse dependencies.
+        for dep in &deps {
+            let entry = self.reverse_deps.entry(*dep).or_default();
+            if !entry.contains(&bid) {
+                entry.push(bid);
+            }
+        }
+
+        let coerced = match self.property_info(target) {
+            Some((_, property)) => value.coerce(property.kind),
+            None => value,
+        };
+        let old_value = match self.property_info(target) {
+            Some((_, property)) => property.value.clone(),
+            None => QmlValue::Undefined,
+        };
+        let previous_diagnostic = self
+            .bindings
+            .get(&bid)
+            .and_then(|b| b.error_diagnostic.clone());
+        if let Some(previous) = previous_diagnostic {
+            if let Some(index) = self
+                .diagnostics
+                .iter()
+                .rposition(|diagnostic| diagnostic.message == previous)
+            {
+                self.diagnostics.remove(index);
+            }
+        }
+        if let Some(b) = self.bindings.get_mut(&bid) {
+            b.state = BindingState::Clean;
+            b.error = None;
+            b.error_diagnostic = None;
+        }
+        if !values_equal(&old_value, &coerced) {
+            let updated = self
+                .objects
+                .get_mut(&target.object)
+                .and_then(|obj| obj.properties.get_mut(target.index as usize))
+                .map(|property| {
+                    property.value = coerced.clone();
+                })
+                .is_some();
+            if !updated {
+                return;
+            }
+            self.after_property_change(target, old_value, coerced);
+        }
+    }
+
+    fn binding_has_cycle(&self, start: BindingId) -> bool {
+        let mut stack = vec![start];
+        let mut visited = HashSet::new();
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current) {
+                continue;
+            }
+            let Some(binding) = self.bindings.get(&current) else {
+                continue;
+            };
+            for dep in &binding.deps {
+                if *dep == binding.target {
+                    return true;
+                }
+                if let Some(next) = self.target_bindings.get(dep) {
+                    if *next == start {
+                        return true;
+                    }
+                    if visited.contains(next) {
+                        continue;
+                    }
+                    stack.push(*next);
+                }
+            }
+        }
+        false
+    }
+
+    pub fn binding_info(&self, object: ObjectId, property: &str) -> Option<BindingInfo> {
+        let pid = self.property_id(object, property)?;
+        let bid = *self.target_bindings.get(&pid)?;
+        let binding = self.bindings.get(&bid)?;
+        Some(self.snapshot_binding(binding))
+    }
+
+    fn snapshot_binding(&self, binding: &Binding) -> BindingInfo {
+        let target_property = self
+            .property_info(binding.target)
+            .map(|(_, property)| property.name.clone())
+            .unwrap_or_else(|| binding.target.to_string());
+        let dependencies = binding
+            .deps
+            .iter()
+            .map(|dep| {
+                let name = self
+                    .property_info(*dep)
+                    .map(|(_, property)| property.name.clone())
+                    .unwrap_or_else(|| dep.to_string());
+                (dep.object, name)
+            })
+            .collect();
+        BindingInfo {
+            id: binding.id,
+            target_object: binding.target.object,
+            target_property,
+            source: binding.source.clone(),
+            line: binding.line,
+            dependencies,
+            dirty: binding.state == BindingState::Dirty,
+            error: binding.error.clone(),
+            disabled: binding.disabled,
+        }
+    }
+
+    pub fn binding_error(&self, object: ObjectId, property: &str) -> Option<String> {
+        let pid = self.property_id(object, property)?;
+        let bid = *self.target_bindings.get(&pid)?;
+        self.bindings.get(&bid).and_then(|b| b.error.clone())
+    }
+
+    pub fn dependencies_of(
+        &self,
+        object: ObjectId,
+        property: &str,
+    ) -> Vec<(ObjectId, String)> {
+        self.binding_info(object, property)
+            .map(|info| info.dependencies)
+            .unwrap_or_default()
+    }
+
+    pub fn bindings(&self) -> Vec<BindingInfo> {
+        let mut ids: Vec<BindingId> = self.bindings.keys().copied().collect();
+        ids.sort();
+        ids.into_iter()
+            .filter_map(|id| self.bindings.get(&id).map(|b| self.snapshot_binding(b)))
+            .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Signals, handlers and Connections
+    // -----------------------------------------------------------------------
+
+    /// Queue a signal emission. Handlers (inline and matching `Connections`)
+    /// run on the next [`Engine::flush`].
+    pub fn emit_signal(
+        &mut self,
+        object: ObjectId,
+        signal: &str,
+        args: Vec<QmlValue>,
+    ) -> Result<(), RuntimeError> {
+        if !self.objects.contains_key(&object) {
+            return Err(RuntimeError::UnknownObject(object));
+        }
+        self.frame_dirty = true;
+        self.pending_signals.push_back(PendingSignal {
+            object,
+            signal: signal.to_string(),
+            args,
+        });
+        Ok(())
+    }
+
+    /// Deliver a signal to already-connected handlers immediately when the
+    /// engine is not inside a re-entrant geometry/binding pass; otherwise
+    /// queue it for the next flush. Used for high-volume stream parsers so a
+    /// large process output does not accumulate tens of thousands of queued
+    /// signals.
+    pub fn emit_signal_now(
+        &mut self,
+        object: ObjectId,
+        signal: &str,
+        args: Vec<QmlValue>,
+    ) -> Result<(), RuntimeError> {
+        if !self.objects.contains_key(&object) {
+            return Err(RuntimeError::UnknownObject(object));
+        }
+        if !self.geometry_active
+            && self.signal_depth < 64
+            && (self.js.is_some() || self.js_reentry.is_some())
+        {
+            self.frame_dirty = true;
+            self.signal_depth += 1;
+            self.dispatch_event(PendingEvent::Signal(PendingSignal {
+                object,
+                signal: signal.to_string(),
+                args,
+            }));
+            self.signal_depth -= 1;
+            Ok(())
+        } else {
+            self.emit_signal(object, signal, args)
+        }
+    }
+
+    fn dispatch_event(&mut self, event: PendingEvent) {
+        match event {
+            PendingEvent::Signal(signal) => {
+                let hooks = self.native_signal_hooks.clone();
+                for hook in hooks {
+                    let mut hook = hook.borrow_mut();
+                    hook(self, signal.object, &signal.signal, &signal.args);
+                }
+                let mut handlers: Vec<Handler> = Vec::new();
+                if let Some(object) = self.objects.get(&signal.object) {
+                    if let Some(list) = object.handlers.get(&signal.signal) {
+                        handlers.extend(list.iter().cloned());
+                    }
+                }
+                if self.connection_index_dirty {
+                    self.connection_index.clear();
+                    for id in self.connection_objects.clone() {
+                        let Some(connection) = self.objects.get(&id) else {
+                            continue;
+                        };
+                        if connection.destroyed {
+                            continue;
+                        }
+                        if let Some(target) = connection
+                            .property("target")
+                            .and_then(|property| property.value.as_object())
+                        {
+                            self.connection_index.entry(target).or_default().push(id);
+                        }
+                    }
+                    self.connection_index_dirty = false;
+                }
+                let connection_ids = self
+                    .connection_index
+                    .get(&signal.object)
+                    .cloned()
+                    .unwrap_or_default();
+                for connection_id in connection_ids {
+                    let Some(connection) = self.objects.get(&connection_id) else {
+                        continue;
+                    };
+                    let enabled = connection
+                        .property("enabled")
+                        .map(|property| property.value.is_truthy())
+                        .unwrap_or(true);
+                    if enabled {
+                        if let Some(list) = connection.handlers.get(&signal.signal) {
+                            handlers.extend(list.iter().cloned());
+                        }
+                    }
+                }
+                for handler in handlers {
+                    self.execute_handler(&handler, &signal.args);
+                }
+            }
+            PendingEvent::Completed(object) => {
+                let handlers = self
+                    .objects
+                    .get(&object)
+                    .and_then(|obj| obj.handlers.get("completed"))
+                    .cloned()
+                    .unwrap_or_default();
+                for handler in handlers {
+                    self.execute_handler(&handler, &[]);
+                }
+            }
+        }
+    }
+
+    fn execute_handler(&mut self, handler: &Handler, args: &[QmlValue]) {
+        let nested = self.js.is_none();
+        let mut js = if let Some(js) = self.js.take() {
+            js
+        } else if let Some(js) = self.js_reentry.take() {
+            js
+        } else {
+            return;
+        };
+        let previous_reentry = if nested {
+            None
+        } else {
+            self.js_reentry.take()
+        };
+        self.js_reentry = js.fork();
+        self.scope_stack.push(handler.owner);
+        let result = js.exec(&handler.body, self, handler.params.as_ref(), args);
+        self.scope_stack.pop();
+        if nested {
+            self.js_reentry = Some(js);
+        } else {
+            self.js_reentry = previous_reentry;
+            self.js = Some(js);
+        }
+        match result {
+            Ok(JsFlow::Normal(_)) | Ok(JsFlow::Return(_)) => {}
+            Ok(JsFlow::Break) | Ok(JsFlow::Continue) => {
+                self.diagnostics.push(
+                    Diagnostic::new(Severity::Error, "loop control outside a loop in handler")
+                        .with_object(handler.owner)
+                        .with_line(handler.line),
+                );
+            }
+            Err(error) => {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        Severity::Error,
+                        format!("handler '{}' failed: {error}", handler.signal),
+                    )
+                    .with_object(handler.owner)
+                    .with_line(handler.line),
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Function invocation
+    // -----------------------------------------------------------------------
+
+    /// Call a QML-declared function from Rust.
+    pub fn invoke(
+        &mut self,
+        object: ObjectId,
+        function: &str,
+        args: Vec<QmlValue>,
+    ) -> Result<QmlValue, RuntimeError> {
+        let info = self
+            .function_info(object, function)
+            .ok_or_else(|| RuntimeError::message(format!("unknown function '{function}'")))?;
+        let mut js = self
+            .js
+            .take()
+            .ok_or_else(|| RuntimeError::message("js evaluator missing"))?;
+        self.js_reentry = js.fork();
+        self.scope_stack.push(object);
+        let result = js.exec(&info.body, self, &info.params, &args);
+        self.scope_stack.pop();
+        self.js_reentry = None;
+        self.js = Some(js);
+        let value = result.map_err(RuntimeError::from)?.into_value()?;
+        Ok(value)
+    }
+
+    pub(crate) fn eval_constant(
+        &mut self,
+        scope_object: ObjectId,
+        source: &str,
+    ) -> Result<QmlValue, LoadError> {
+        let mut js = self.js.take().ok_or_else(|| {
+            LoadError::Unsupported {
+                what: "script evaluator unavailable".to_string(),
+                line: 0,
+            }
+        })?;
+        self.js_reentry = js.fork();
+        self.scope_stack.push(scope_object);
+        let result = js.eval(source, self);
+        self.scope_stack.pop();
+        self.js_reentry = None;
+        self.js = Some(js);
+        result.map_err(|error| LoadError::Unsupported {
+            what: format!("failed to evaluate constant array element: {error}"),
+            line: 0,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Timers, animations and time
+    // -----------------------------------------------------------------------
+
+    /// Advance the headless clock by `dt_ms` milliseconds, fire due timers,
+    /// advance basic animations and flush bindings/handlers.
+    pub fn tick(&mut self, dt_ms: f64) {
+        let dt = if dt_ms.is_finite() && dt_ms > 0.0 {
+            dt_ms
+        } else {
+            0.0
+        };
+        self.clock_ms += dt;
+
+        let timer_ids: Vec<ObjectId> = self
+            .objects
+            .values()
+            .filter(|obj| obj.builtin == BuiltinKind::Timer && !obj.destroyed)
+            .map(|obj| obj.id)
+            .collect();
+        for object in &timer_ids {
+            let running = self.read_bool_property(*object, "running");
+            let paused = self.read_bool_property(*object, "paused");
+            if running && !paused {
+                *self.timer_elapsed.entry(*object).or_insert(0.0) += dt;
+            }
+        }
+
+        self.advance_animations(dt);
+        self.advance_animation_groups(dt);
+        self.advance_behaviors(dt);
+
+        let mut guard = 0usize;
+        loop {
+            guard += 1;
+            if guard > 10_000 {
+                self.diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "tick timer iteration limit exceeded",
+                ));
+                break;
+            }
+            let mut due = None;
+            for object in &timer_ids {
+                if !self.objects.contains_key(object) {
+                    continue;
+                }
+                if !self.read_bool_property(*object, "running")
+                    || self.read_bool_property(*object, "paused")
+                {
+                    continue;
+                }
+                let interval = self
+                    .get_property(*object, "interval")
+                    .ok()
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(1000.0)
+                    .max(1.0);
+                let elapsed = *self.timer_elapsed.get(object).unwrap_or(&0.0);
+                if elapsed >= interval {
+                    due = Some((*object, interval));
+                    break;
+                }
+            }
+            let Some((object, interval)) = due else {
+                break;
+            };
+            let repeat = self.read_bool_property(object, "repeat");
+            if let Some(elapsed) = self.timer_elapsed.get_mut(&object) {
+                *elapsed -= interval;
+                if *elapsed < 0.0 {
+                    *elapsed = 0.0;
+                }
+            }
+            if !repeat {
+                let _ = self.assign_named_property(
+                    object,
+                    "running",
+                    QmlValue::Bool(false),
+                    false,
+                    false,
+                );
+                self.timer_elapsed.remove(&object);
+            }
+            self.frame_dirty = true;
+            self.pending_signals.push_back(PendingSignal {
+                object,
+                signal: "triggered".to_string(),
+                args: Vec::new(),
+            });
+            self.flush();
+        }
+        self.flush();
+    }
+
+    pub(crate) fn read_bool_property(&self, object: ObjectId, name: &str) -> bool {
+        self.get_property(object, name)
+            .map(|value| value.is_truthy())
+            .unwrap_or(false)
+    }
+
+    fn apply_binding_element(&mut self, binding_object: ObjectId) {
+        let Some(object) = self.objects.get(&binding_object) else {
+            return;
+        };
+        let target = object.property("target").map(|p| p.value.clone());
+        let property_name = object
+            .property("property")
+            .map(|p| p.value.to_js_string())
+            .unwrap_or_default();
+        let value = object
+            .property("value")
+            .map(|p| p.value.clone())
+            .unwrap_or(QmlValue::Undefined);
+        let when = object
+            .property("when")
+            .map(|p| p.value.is_truthy())
+            .unwrap_or(true);
+        if !when || property_name.is_empty() {
+            return;
+        }
+        let Some(QmlValue::Object(target)) = target else {
+            return;
+        };
+        let Some(pid) = self.property_id(target, &property_name) else {
+            return;
+        };
+        // A Binding element takes ownership of the target property while it
+        // is active, replacing a previous binding.
+        let _ = self.assign_property_id(pid, value, true, false);
+    }
+
+    fn build_animation_state(&mut self, animation_object: ObjectId) -> Option<AnimationState> {
+        let anim = self.objects.get(&animation_object)?;
+        let target = match anim.property("target").map(|p| p.value.clone()) {
+            Some(QmlValue::Object(id)) => Some(id),
+            _ => anim.parent,
+        }?;
+        let property = anim
+            .property("property")
+            .map(|p| p.value.to_js_string())
+            .unwrap_or_default();
+        if property.is_empty() {
+            return None;
+        }
+        let duration = anim
+            .property("duration")
+            .map(|p| p.value.to_number_js())
+            .filter(|value| *value >= 0.0)
+            .unwrap_or(250.0);
+        let loops = anim
+            .property("loops")
+            .map(|p| p.value.to_number_js())
+            .map(|value| {
+                if value < 0.0 {
+                    -1
+                } else if value < 1.0 {
+                    1
+                } else {
+                    value as i64
+                }
+            })
+            .unwrap_or(1);
+        let from_prop = anim
+            .property("from")
+            .map(|p| p.value.clone())
+            .unwrap_or(QmlValue::Undefined);
+        let to_prop = anim
+            .property("to")
+            .map(|p| p.value.clone())
+            .unwrap_or(QmlValue::Undefined);
+        let easing = self.read_animation_easing(animation_object);
+        let current = self
+            .get_property(target, &property)
+            .unwrap_or(QmlValue::Undefined);
+        let from_value = match from_prop {
+            QmlValue::Undefined | QmlValue::Null => current,
+            other => other,
+        };
+        let to_value = match to_prop {
+            QmlValue::Undefined | QmlValue::Null => from_value.clone(),
+            other => other,
+        };
+        Some(AnimationState {
+            target,
+            property,
+            from_value,
+            to_value,
+            elapsed: 0.0,
+            duration,
+            loops,
+            easing,
+        })
+    }
+
+    fn start_animation(&mut self, animation_object: ObjectId) {
+        if let Some(state) = self.build_animation_state(animation_object) {
+            self.animations.insert(animation_object, state);
+        }
+    }
+
+    fn apply_animation_state(&mut self, state: &AnimationState, progress: f64, finished: bool) {
+        let value = if finished {
+            state.to_value.clone()
+        } else {
+            let eased = state.easing.ease(progress);
+            interpolate_values(&state.from_value, &state.to_value, eased)
+        };
+        let previous = self.behavior_bypass;
+        self.behavior_bypass = true;
+        let _ = self.assign_named_property(
+            state.target,
+            &state.property,
+            value,
+            false,
+            false,
+        );
+        self.behavior_bypass = previous;
+    }
+
+    fn start_animation_group(&mut self, group: ObjectId) {
+        let Some(obj) = self.objects.get(&group) else {
+            return;
+        };
+        let parallel = obj.type_name == "ParallelAnimation";
+        let loops = obj
+            .property("loops")
+            .and_then(|p| p.value.as_f64())
+            .map(|value| {
+                if value < 0.0 {
+                    -1
+                } else if value < 1.0 {
+                    1
+                } else {
+                    value as i64
+                }
+            })
+            .unwrap_or(1);
+        let children = obj.children.clone();
+        let mut members = Vec::new();
+        for child in children {
+            let is_animation = self
+                .objects
+                .get(&child)
+                .is_some_and(|child_obj| child_obj.builtin == BuiltinKind::Animation);
+            if is_animation {
+                if let Some(state) = self.build_animation_state(child) {
+                    members.push(state);
+                }
+            }
+        }
+        self.animation_groups.insert(
+            group,
+            AnimationGroupState {
+                parallel,
+                members,
+                active_index: 0,
+                loops,
+                completed_loops: 0,
+            },
+        );
+    }
+
+    fn advance_animations(&mut self, dt: f64) {
+        let ids: Vec<ObjectId> = self.animations.keys().copied().collect();
+        for animation in ids {
+            let Some(state) = self.animations.get(&animation).cloned() else {
+                continue;
+            };
+            if !self.objects.contains_key(&animation) {
+                self.animations.remove(&animation);
+                continue;
+            }
+            if !self.read_bool_property(animation, "running") {
+                self.animations.remove(&animation);
+                continue;
+            }
+            let elapsed = state.elapsed + dt;
+            let duration = state.duration;
+            let finished = if duration <= 0.0 {
+                true
+            } else if state.loops < 0 {
+                false
+            } else {
+                elapsed >= duration * state.loops as f64
+            };
+            let progress = if duration <= 0.0 {
+                1.0
+            } else if finished {
+                1.0
+            } else {
+                let cycle = elapsed / duration;
+                if state.loops < 0 {
+                    cycle.fract()
+                } else {
+                    cycle - cycle.floor()
+                }
+            };
+            if finished {
+                self.animations.remove(&animation);
+            } else if let Some(entry) = self.animations.get_mut(&animation) {
+                entry.elapsed = elapsed;
+            }
+            self.apply_animation_state(&state, progress, finished);
+            if finished {
+                self.pending_signals.push_back(PendingSignal {
+                    object: animation,
+                    signal: "finished".to_string(),
+                    args: Vec::new(),
+                });
+                let previous = self.behavior_bypass;
+                self.behavior_bypass = true;
+                let _ = self.assign_named_property(
+                    animation,
+                    "running",
+                    QmlValue::Bool(false),
+                    false,
+                    false,
+                );
+                self.behavior_bypass = previous;
+            }
+        }
+    }
+
+    fn advance_animation_groups(&mut self, dt: f64) {
+        let ids: Vec<ObjectId> = self.animation_groups.keys().copied().collect();
+        for group in ids {
+            let Some(mut state) = self.animation_groups.get(&group).cloned() else {
+                continue;
+            };
+            if !self.objects.contains_key(&group) {
+                self.animation_groups.remove(&group);
+                continue;
+            }
+            if !self.read_bool_property(group, "running") {
+                self.animation_groups.remove(&group);
+                continue;
+            }
+            let mut finished_group = false;
+            if state.parallel {
+                let mut all_done = true;
+                for index in 0..state.members.len() {
+                    let mut member = state.members[index].clone();
+                    if member.duration <= 0.0 {
+                        self.apply_animation_state(&member, 1.0, true);
+                        continue;
+                    }
+                    member.elapsed += dt;
+                    let done = member.elapsed >= member.duration;
+                    let progress = if done {
+                        1.0
+                    } else {
+                        (member.elapsed / member.duration).clamp(0.0, 1.0)
+                    };
+                    self.apply_animation_state(&member, progress, done);
+                    state.members[index].elapsed = if done { member.duration } else { member.elapsed };
+                    if !done {
+                        all_done = false;
+                    }
+                }
+                if all_done {
+                    state.completed_loops += 1;
+                    if state.loops < 0 || state.completed_loops < state.loops {
+                        for member in &mut state.members {
+                            member.elapsed = 0.0;
+                        }
+                    } else {
+                        finished_group = true;
+                    }
+                }
+            } else if state.members.is_empty() {
+                finished_group = true;
+            } else {
+                let len = state.members.len();
+                let mut guard = 0usize;
+                loop {
+                    guard += 1;
+                    if guard > len + 2 {
+                        break;
+                    }
+                    let index = state.active_index.min(len - 1);
+                    let member = state.members[index].clone();
+                    if member.duration <= 0.0 {
+                        self.apply_animation_state(&member, 1.0, true);
+                        if index + 1 < len {
+                            state.active_index = index + 1;
+                            continue;
+                        }
+                        state.completed_loops += 1;
+                        if state.loops < 0 || state.completed_loops < state.loops {
+                            for item in &mut state.members {
+                                item.elapsed = 0.0;
+                            }
+                            state.active_index = 0;
+                        } else {
+                            finished_group = true;
+                        }
+                        break;
+                    }
+                    state.members[index].elapsed += dt;
+                    let elapsed = state.members[index].elapsed;
+                    let done = elapsed >= member.duration;
+                    let progress = if done {
+                        1.0
+                    } else {
+                        (elapsed / member.duration).clamp(0.0, 1.0)
+                    };
+                    self.apply_animation_state(&member, progress, done);
+                    if done {
+                        state.members[index].elapsed = 0.0;
+                        if index + 1 < len {
+                            state.active_index = index + 1;
+                        } else {
+                            state.completed_loops += 1;
+                            if state.loops < 0 || state.completed_loops < state.loops {
+                                for item in &mut state.members {
+                                    item.elapsed = 0.0;
+                                }
+                                state.active_index = 0;
+                            } else {
+                                finished_group = true;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            if finished_group {
+                self.animation_groups.remove(&group);
+                self.pending_signals.push_back(PendingSignal {
+                    object: group,
+                    signal: "finished".to_string(),
+                    args: Vec::new(),
+                });
+                let previous = self.behavior_bypass;
+                self.behavior_bypass = true;
+                let _ = self.assign_named_property(
+                    group,
+                    "running",
+                    QmlValue::Bool(false),
+                    false,
+                    false,
+                );
+                self.behavior_bypass = previous;
+            } else {
+                self.animation_groups.insert(group, state);
+            }
+        }
+    }
+
+    fn advance_behaviors(&mut self, dt: f64) {
+        let keys: Vec<PropertyId> = self.behaviors_running.keys().copied().collect();
+        for property in keys {
+            let Some(mut state) = self.behaviors_running.remove(&property) else {
+                continue;
+            };
+            if !self.objects.contains_key(&property.object) {
+                continue;
+            }
+            let elapsed = state.elapsed + dt;
+            let duration = state.duration;
+            let finished = duration <= 0.0 || elapsed >= duration;
+            let progress = if duration <= 0.0 {
+                1.0
+            } else if finished {
+                1.0
+            } else {
+                (elapsed / duration).clamp(0.0, 1.0)
+            };
+            state.elapsed = elapsed;
+            let value = if finished {
+                state.to_value.clone()
+            } else {
+                let eased = state.easing.ease(progress);
+                interpolate_values(&state.from_value, &state.to_value, eased)
+            };
+            let previous = self.behavior_bypass;
+            self.behavior_bypass = true;
+            let _ = self.assign_property_id(property, value, false, false);
+            self.behavior_bypass = previous;
+            if !finished {
+                self.behaviors_running.insert(property, state);
+            }
+        }
+    }
+
+    pub(crate) fn enqueue_container(&mut self, object: ObjectId) {
+        if !self.objects.contains_key(&object) {
+            return;
+        }
+        if self.pending_container_set.insert(object) {
+            self.pending_containers.push_back(object);
+        }
+    }
+
+    fn update_container(&mut self, object: ObjectId) {
+        let Some(builtin) = self.objects.get(&object).map(|obj| obj.builtin) else {
+            return;
+        };
+        match builtin {
+            BuiltinKind::Loader => self.update_loader_container(object),
+            BuiltinKind::Repeater | BuiltinKind::Instantiator => {
+                self.rebuild_instances(object)
+            }
+            BuiltinKind::AnimationGroup => {
+                if self.read_bool_property(object, "running") {
+                    self.start_animation_group(object);
+                } else {
+                    self.animation_groups.remove(&object);
+                }
+            }
+            BuiltinKind::Layout => {
+                self.geometry_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn set_container_property(&mut self, object: ObjectId, name: &str, value: QmlValue) {
+        if let Some(pid) = self.property_id(object, name) {
+            let _ = self.assign_property_id(pid, value, true, false);
+        } else if let Some(obj) = self.objects.get_mut(&object) {
+            obj.dynamic_properties.insert(name.to_string(), value);
+        }
+    }
+
+    fn component_template_of(&self, component: ObjectId) -> Option<ObjectDecl> {
+        let obj = self.objects.get(&component)?;
+        if obj.builtin != BuiltinKind::Component {
+            return None;
+        }
+        obj.component_template
+            .as_ref()
+            .map(|template| template.as_ref().clone())
+    }
+
+    pub(crate) fn rebuild_loader(&mut self, loader: ObjectId) {
+        let Some(obj) = self.objects.get(&loader) else {
+            return;
+        };
+        let active = obj
+            .property("active")
+            .map(|property| property.value.is_truthy())
+            .unwrap_or(true);
+        let source = obj
+            .property("source")
+            .map(|property| property.value.to_js_string())
+            .unwrap_or_default();
+        let source_component = match obj.property("sourceComponent").map(|p| p.value.clone()) {
+            Some(QmlValue::Object(id)) => Some(id),
+            _ => None,
+        };
+        if let Some(Some(old)) = self.loader_items.remove(&loader) {
+            if old != loader && self.objects.contains_key(&old) {
+                self.destroy_object(old);
+            }
+        }
+        if !active {
+            self.set_container_property(loader, "item", QmlValue::Null);
+            self.set_container_property(loader, "status", QmlValue::Number(0.0));
+            self.set_container_property(loader, "progress", QmlValue::Number(0.0));
+            self.loader_items.insert(loader, None);
+            return;
+        }
+        let mut status = 0.0;
+        let mut item = None;
+        if let Some(component) = source_component {
+            match self.create_object_from_component(component, Some(loader), None) {
+                Ok(created) => {
+                    item = Some(created);
+                    status = 1.0;
+                }
+                Err(error) => {
+                    status = 3.0;
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!("Loader failed to create sourceComponent: {error}"),
+                        )
+                        .with_object(loader),
+                    );
+                }
+            }
+        } else if !source.trim().is_empty() {
+            let scope = self.objects.get(&loader).map(|obj| obj.scope);
+            let path = scope
+                .and_then(|scope| self.scope_imports.get(&scope))
+                .map(|imports| imports.resolve_source(source.trim()));
+            match path {
+                Some(path) if path.is_file() => {
+                    let lexical_scope = self.objects.get(&loader).map(|obj| obj.scope);
+                    match self.instantiate_file_component_with_scope(&path, Some(loader), lexical_scope) {
+                        Ok(created) => {
+                            item = Some(created);
+                            status = 1.0;
+                        }
+                        Err(error) => {
+                            status = 3.0;
+                            self.diagnostics.push(
+                                Diagnostic::new(
+                                    Severity::Error,
+                                    format!(
+                                        "Loader failed to load '{}': {error}",
+                                        path.display()
+                                    ),
+                                )
+                                .with_object(loader),
+                            );
+                        }
+                    }
+                }
+                Some(path) => {
+                    status = 3.0;
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            Severity::Error,
+                            format!("Loader source '{}' does not exist", path.display()),
+                        )
+                        .with_object(loader),
+                    );
+                }
+                None => status = 3.0,
+            }
+        }
+        if let Some(created) = item {
+            self.set_container_property(loader, "item", QmlValue::Object(created));
+            self.set_container_property(loader, "status", QmlValue::Number(status));
+            self.set_container_property(loader, "progress", QmlValue::Number(1.0));
+        } else {
+            self.set_container_property(loader, "item", QmlValue::Null);
+            self.set_container_property(loader, "status", QmlValue::Number(status));
+            self.set_container_property(loader, "progress", QmlValue::Number(0.0));
+        }
+        self.loader_items.insert(loader, item);
+    }
+
+    fn rebuild_instances(&mut self, container: ObjectId) {
+        let Some(obj) = self.objects.get(&container) else {
+            return;
+        };
+        let model = obj
+            .property("model")
+            .map(|property| property.value.clone())
+            .unwrap_or(QmlValue::Undefined);
+        let component = match obj.property("delegate").map(|p| p.value.clone()) {
+            Some(QmlValue::Object(id))
+                if self
+                    .objects
+                    .get(&id)
+                    .is_some_and(|obj| obj.builtin == BuiltinKind::Component) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        };
+        let old = self
+            .container_instances
+            .remove(&container)
+            .unwrap_or_default();
+        for item in old {
+            if item != container && self.objects.contains_key(&item) {
+                self.destroy_object(item);
+            }
+        }
+        let mut specs: Vec<(usize, QmlValue, BTreeMap<String, QmlValue>)> = Vec::new();
+        match &model {
+            QmlValue::Number(value) if value.is_finite() => {
+                let count = value.trunc().max(0.0).min(usize::MAX as f64) as usize;
+                for index in 0..count {
+                    specs.push((
+                        index,
+                        QmlValue::Number(index as f64),
+                        BTreeMap::new(),
+                    ));
+                }
+            }
+            QmlValue::Array(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    specs.push((index, value.clone(), BTreeMap::new()));
+                }
+            }
+            QmlValue::Object(id) => {
+                let is_list_model = self
+                    .objects
+                    .get(id)
+                    .is_some_and(|obj| obj.builtin == BuiltinKind::ListModel);
+                if is_list_model {
+                    let rows = self.model_rows.get(id).cloned().unwrap_or_default();
+                    for (index, row) in rows.into_iter().enumerate() {
+                        specs.push((
+                            index,
+                            QmlValue::Map(row.clone()),
+                            row,
+                        ));
+                    }
+                }
+            }
+            QmlValue::Map(map) => {
+                specs.push((0, QmlValue::Map(map.clone()), map.clone()));
+            }
+            _ => {}
+        }
+        let mut items = Vec::new();
+        if let Some(component_id) = component {
+            if let Some(template) = self.component_template_of(component_id) {
+                let parent = self
+                    .objects
+                    .get(&container)
+                    .and_then(|obj| obj.parent)
+                    .unwrap_or(container);
+                let lexical_scope = self.objects.get(&component_id).map(|obj| obj.scope);
+                let imports = lexical_scope
+                    .and_then(|scope| self.scope_imports.get(&scope).cloned())
+                    .unwrap_or_default();
+                for (index, model_data, roles) in specs {
+                    match self.instantiate_component_with_imports(
+                        &template,
+                        Some(parent),
+                        lexical_scope,
+                        imports.clone(),
+                    ) {
+                        Ok(item) => {
+                            self.set_container_property(
+                                item,
+                                "index",
+                                QmlValue::Number(index as f64),
+                            );
+                            self.set_container_property(item, "modelData", model_data);
+                            for (role, value) in roles {
+                                self.set_container_property(item, &role, value);
+                            }
+                            items.push(item);
+                        }
+                        Err(error) => {
+                            self.diagnostics.push(
+                                Diagnostic::new(
+                                    Severity::Error,
+                                    format!(
+                                        "container delegate failed to instantiate: {error}"
+                                    ),
+                                )
+                                .with_object(container),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let count = items.len();
+        self.container_instances.insert(container, items);
+        self.set_container_property(container, "count", QmlValue::Number(count as f64));
+    }
+
+    fn container_item_at(&self, container: ObjectId, index: i64) -> QmlValue {
+        if index < 0 {
+            return QmlValue::Null;
+        }
+        self.container_instances
+            .get(&container)
+            .and_then(|items| items.get(index as usize).copied())
+            .map(QmlValue::Object)
+            .unwrap_or(QmlValue::Null)
+    }
+
+    fn notify_model_changed(&mut self, model: ObjectId) {
+        let containers: Vec<ObjectId> = self
+            .objects
+            .values()
+            .filter(|obj| {
+                matches!(obj.builtin, BuiltinKind::Repeater | BuiltinKind::Instantiator)
+                    && obj
+                        .property("model")
+                        .is_some_and(|property| property.value.as_object() == Some(model))
+            })
+            .map(|obj| obj.id)
+            .collect();
+        for container in containers {
+            self.enqueue_container(container);
+        }
+    }
+
+    fn list_model_rows(&self, model: ObjectId) -> Vec<BTreeMap<String, QmlValue>> {
+        self.model_rows.get(&model).cloned().unwrap_or_default()
+    }
+
+    fn sync_list_model_count(&mut self, model: ObjectId) {
+        let count = self.model_rows.get(&model).map_or(0, Vec::len);
+        if let Some(pid) = self.property_id(model, "count") {
+            let _ = self.assign_property_id(pid, QmlValue::Number(count as f64), false, false);
+        }
+        self.notify_model_changed(model);
+    }
+
+    fn list_model_data_map(value: &QmlValue) -> Option<BTreeMap<String, QmlValue>> {
+        match value {
+            QmlValue::Map(map) => Some(map.clone()),
+            _ => None,
+        }
+    }
+
+    fn list_model_method(
+        &mut self,
+        model: ObjectId,
+        name: &str,
+        args: &[QmlValue],
+    ) -> Option<Result<QmlValue, JsError>> {
+        match name {
+            "append" => {
+                let data = args.first().and_then(Self::list_model_data_map);
+                let Some(data) = data else {
+                    return Some(Err(JsError::new("ListModel.append expects an object")));
+                };
+                self.model_rows.entry(model).or_default().push(data);
+                self.sync_list_model_count(model);
+                Some(Ok(QmlValue::Undefined))
+            }
+            "insert" => {
+                let index = args
+                    .first()
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc().max(0.0) as usize)
+                    .unwrap_or(0);
+                let data = args.get(1).and_then(Self::list_model_data_map);
+                let Some(data) = data else {
+                    return Some(Err(JsError::new("ListModel.insert expects an object")));
+                };
+                let rows = self.model_rows.entry(model).or_default();
+                let index = index.min(rows.len());
+                rows.insert(index, data);
+                self.sync_list_model_count(model);
+                Some(Ok(QmlValue::Undefined))
+            }
+            "remove" => {
+                let index = args
+                    .first()
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc().max(0.0) as usize)
+                    .unwrap_or(0);
+                let remove_count = args
+                    .get(1)
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc().max(0.0) as usize)
+                    .unwrap_or(1);
+                let rows = self.model_rows.entry(model).or_default();
+                if index < rows.len() {
+                    let end = (index + remove_count.max(1)).min(rows.len());
+                    rows.drain(index..end);
+                }
+                self.sync_list_model_count(model);
+                Some(Ok(QmlValue::Undefined))
+            }
+            "get" => {
+                let index = args
+                    .first()
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc() as i64)
+                    .unwrap_or(-1);
+                if index < 0 {
+                    return Some(Ok(QmlValue::Undefined));
+                }
+                let rows = self.list_model_rows(model);
+                Some(Ok(rows
+                    .get(index as usize)
+                    .cloned()
+                    .map(QmlValue::Map)
+                    .unwrap_or(QmlValue::Undefined)))
+            }
+            "set" => {
+                let index = args
+                    .first()
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc().max(0.0) as usize)
+                    .unwrap_or(usize::MAX);
+                let data = args.get(1).and_then(Self::list_model_data_map);
+                let Some(data) = data else {
+                    return Some(Err(JsError::new("ListModel.set expects an object")));
+                };
+                let rows = self.model_rows.entry(model).or_default();
+                if index < rows.len() {
+                    rows[index] = data;
+                    self.sync_list_model_count(model);
+                }
+                Some(Ok(QmlValue::Undefined))
+            }
+            "setProperty" => {
+                let index = args
+                    .first()
+                    .and_then(QmlValue::as_f64)
+                    .map(|value| value.trunc().max(0.0) as usize)
+                    .unwrap_or(usize::MAX);
+                let Some(role) = args.get(1).map(QmlValue::to_js_string) else {
+                    return Some(Err(JsError::new("ListModel.setProperty expects a role")));
+                };
+                let value = args.get(2).cloned().unwrap_or(QmlValue::Undefined);
+                let rows = self.model_rows.entry(model).or_default();
+                if let Some(row) = rows.get_mut(index) {
+                    row.insert(role, value);
+                    self.sync_list_model_count(model);
+                }
+                Some(Ok(QmlValue::Undefined))
+            }
+            "clear" => {
+                if let Some(rows) = self.model_rows.get_mut(&model) {
+                    rows.clear();
+                }
+                self.sync_list_model_count(model);
+                Some(Ok(QmlValue::Undefined))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn easing_curve_from_name(name: &str) -> i32 {
+    match name {
+        "Linear" => 0,
+        "InQuad" => 1,
+        "OutQuad" => 2,
+        "InOutQuad" => 3,
+        "InCubic" => 4,
+        "OutCubic" => 5,
+        "InOutCubic" => 6,
+        "InQuart" => 7,
+        "OutQuart" => 8,
+        "InOutQuart" => 9,
+        "InQuint" => 10,
+        "OutQuint" => 11,
+        "InOutQuint" => 12,
+        "InSine" => 13,
+        "OutSine" => 14,
+        "InOutSine" => 15,
+        "InExpo" => 16,
+        "OutExpo" => 17,
+        "InOutExpo" => 18,
+        "InElastic" => 19,
+        "OutElastic" => 20,
+        "InOutElastic" => 21,
+        "InBack" => 22,
+        "OutBack" => 23,
+        "InOutBack" => 24,
+        _ => 0,
+    }
+}
+
+fn parse_color(text: &str) -> Option<(f64, f64, f64, f64)> {
+    let value = text.trim().to_ascii_lowercase();
+    if let Some(hex) = value.strip_prefix('#') {
+        let parse_pair = |slice: &str| u8::from_str_radix(slice, 16).ok().map(f64::from);
+        return match hex.len() {
+            3 => {
+                let r = parse_pair(&hex[0..1])? * 17.0;
+                let g = parse_pair(&hex[1..2])? * 17.0;
+                let b = parse_pair(&hex[2..3])? * 17.0;
+                Some((r, g, b, 255.0))
+            }
+            4 => {
+                let a = parse_pair(&hex[0..1])? * 17.0;
+                let r = parse_pair(&hex[1..2])? * 17.0;
+                let g = parse_pair(&hex[2..3])? * 17.0;
+                let b = parse_pair(&hex[3..4])? * 17.0;
+                Some((r, g, b, a))
+            }
+            6 => {
+                let r = parse_pair(&hex[0..2])?;
+                let g = parse_pair(&hex[2..4])?;
+                let b = parse_pair(&hex[4..6])?;
+                Some((r, g, b, 255.0))
+            }
+            8 => {
+                let a = parse_pair(&hex[0..2])?;
+                let r = parse_pair(&hex[2..4])?;
+                let g = parse_pair(&hex[4..6])?;
+                let b = parse_pair(&hex[6..8])?;
+                Some((r, g, b, a))
+            }
+            _ => None,
+        };
+    }
+    let rgb = match value.as_str() {
+        "transparent" => (0.0, 0.0, 0.0, 0.0),
+        "black" => (0.0, 0.0, 0.0, 255.0),
+        "white" => (255.0, 255.0, 255.0, 255.0),
+        "red" => (255.0, 0.0, 0.0, 255.0),
+        "green" => (0.0, 128.0, 0.0, 255.0),
+        "blue" => (0.0, 0.0, 255.0, 255.0),
+        "yellow" => (255.0, 255.0, 0.0, 255.0),
+        "cyan" => (0.0, 255.0, 255.0, 255.0),
+        "magenta" => (255.0, 0.0, 255.0, 255.0),
+        "gray" | "grey" => (128.0, 128.0, 128.0, 255.0),
+        "orange" => (255.0, 165.0, 0.0, 255.0),
+        "purple" => (128.0, 0.0, 128.0, 255.0),
+        _ => return None,
+    };
+    Some(rgb)
+}
+
+fn format_color(r: f64, g: f64, b: f64, a: f64) -> String {
+    let r = r.round().clamp(0.0, 255.0) as u8;
+    let g = g.round().clamp(0.0, 255.0) as u8;
+    let b = b.round().clamp(0.0, 255.0) as u8;
+    let a = a.round().clamp(0.0, 255.0) as u8;
+    if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{a:02x}{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+fn interpolate_values(from: &QmlValue, to: &QmlValue, progress: f64) -> QmlValue {
+    match (from, to) {
+        (QmlValue::Number(a), QmlValue::Number(b)) => {
+            QmlValue::Number(a + (b - a) * progress)
+        }
+        (QmlValue::String(a), QmlValue::String(b)) => {
+            if let (Some((ar, ag, ab, aa)), Some((br, bg, bb, ba))) =
+                (parse_color(a), parse_color(b))
+            {
+                QmlValue::String(format_color(
+                    ar + (br - ar) * progress,
+                    ag + (bg - ag) * progress,
+                    ab + (bb - ab) * progress,
+                    aa + (ba - aa) * progress,
+                ))
+            } else if progress < 0.5 {
+                from.clone()
+            } else {
+                to.clone()
+            }
+        }
+        _ => {
+            if progress >= 1.0 {
+                to.clone()
+            } else {
+                from.clone()
+            }
+        }
+    }
+}
+
+pub(crate) fn values_equal(left: &QmlValue, right: &QmlValue) -> bool {
+    match (left, right) {
+        (QmlValue::Number(a), QmlValue::Number(b)) => {
+            (a.is_nan() && b.is_nan()) || a == b
+        }
+        _ => left.strict_eq(right),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JsHost implementation
+// ---------------------------------------------------------------------------
+
+impl JsHost for Engine {
+    fn read_property(&mut self, object: ObjectId, name: &str) -> Option<QmlValue> {
+        let pid = self
+            .objects
+            .get(&object)?
+            .property_index(name)
+            .map(|index| PropertyId { object, index });
+        if let Some(pid) = pid {
+            if self.aliases.contains_key(&pid) {
+                if let Some(target) = self.ensure_alias_resolved(pid) {
+                    match target {
+                        AliasTarget::Property(target_pid) => {
+                            if let Some(recorder) = self.dep_recorder.as_mut() {
+                                recorder.push(target_pid);
+                            }
+                            return self.read_property_raw(target_pid);
+                        }
+                        AliasTarget::Object(id) => return Some(QmlValue::Object(id)),
+                    }
+                }
+            }
+            if let Some(recorder) = self.dep_recorder.as_mut() {
+                recorder.push(pid);
+            }
+            if let Some(value) = self.read_property_raw(pid) {
+                return Some(value);
+            }
+            return self
+                .objects
+                .get(&object)
+                .and_then(|obj| obj.properties.get(pid.index as usize))
+                .map(|property| property.value.clone());
+        }
+        if let Some(value) = self
+            .objects
+            .get(&object)
+            .and_then(|obj| obj.dynamic_properties.get(name))
+            .cloned()
+        {
+            return Some(value);
+        }
+        if matches!(
+            name,
+            "left" | "right" | "top" | "bottom"
+                | "horizontalCenter" | "verticalCenter" | "baseline"
+        ) {
+            if let Some(obj) = self.objects.get(&object) {
+                if obj.property_index("width").is_some() && obj.property_index("height").is_some() {
+                    return Some(QmlValue::String(format!(
+                        "\u{1}anchor:{}:{name}",
+                        object.0
+                    )));
+                }
+            }
+        }
+        if name == "anchors" || name == "easing" {
+            let group = self.ensure_group(object, name);
+            return Some(QmlValue::Object(group));
+        }
+        if self.native_methods.contains_key(&(object, name.to_string())) {
+            return Some(QmlValue::Function(FunctionRef::Builtin(format!(
+                "native:{object}:{name}"
+            ))));
+        }
+        None
+    }
+
+    fn write_property(
+        &mut self,
+        object: ObjectId,
+        name: &str,
+        value: QmlValue,
+    ) -> Result<(), JsError> {
+        self.assign_named_property(object, name, value, true, true)
+            .map(|_| ())
+    }
+
+    fn lookup_identifier(&mut self, name: &str) -> Option<QmlValue> {
+        let raw_current = *self.scope_stack.last()?;
+        let current = self
+            .group_owners
+            .get(&raw_current)
+            .copied()
+            .unwrap_or(raw_current);
+        if name == "parent" {
+            return Some(
+                self.objects
+                    .get(&current)
+                    .and_then(|obj| obj.parent)
+                    .map(QmlValue::Object)
+                    .unwrap_or(QmlValue::Null),
+            );
+        }
+        if name == "this" {
+            return Some(QmlValue::Object(current));
+        }
+        let mut cursor = Some(current);
+        while let Some(object) = cursor {
+            let Some(obj) = self.objects.get(&object) else {
+                break;
+            };
+            if obj.property_index(name).is_some() || obj.dynamic_properties.contains_key(name) {
+                return self.read_property(object, name);
+            }
+            if object == current && name == "anchors" {
+                let group = self.ensure_group(current, "anchors");
+                return Some(QmlValue::Object(group));
+            }
+            cursor = obj.parent;
+        }
+        let override_scope = self
+            .binding_scope_override
+            .filter(|(owner, _)| self.scope_stack.last().copied() == Some(*owner))
+            .map(|(_, scope)| scope);
+        let scope = override_scope
+            .or_else(|| self.objects.get(&current).map(|obj| obj.scope))?;
+        let mut scope_cursor = Some(scope);
+        while let Some(scope_id) = scope_cursor {
+            let Some(scope_data) = self.scopes.get(&scope_id) else {
+                break;
+            };
+            if let Some(object) = scope_data.ids.get(name) {
+                return Some(QmlValue::Object(*object));
+            }
+            scope_cursor = scope_data.parent;
+        }
+        if let Some(imports) = self.scope_imports.get(&scope).cloned() {
+            if let Some(path) = imports.resolve_component(name) {
+                if !self.loading_singletons.contains(&path) {
+                    if let Ok(document) = self.parse_qml_file(&path) {
+                        if document.is_singleton() {
+                            match self.instantiate_file_component(&path, None) {
+                                Ok(object) => {
+                                    if let Some(scope_data) = self.scopes.get_mut(&scope) {
+                                        scope_data.ids.insert(name.to_string(), object);
+                                    }
+                                    return Some(QmlValue::Object(object));
+                                }
+                                Err(error) => {
+                                    self.diagnostics.push(Diagnostic::new(
+                                        Severity::Error,
+                                        format!("failed to load singleton '{name}': {error}"),
+                                    ));
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(value) = self.globals.get(name) {
+            return Some(value.clone());
+        }
+        if self.native_functions.contains_key(name) {
+            return Some(QmlValue::Function(FunctionRef::Builtin(name.to_string())));
+        }
+        Engine::namespace_value(name)
+    }
+
+    fn write_identifier(&mut self, name: &str, value: QmlValue) -> Result<(), JsError> {
+        let raw_current = *self
+            .scope_stack
+            .last()
+            .ok_or_else(|| JsError::new("no evaluation scope"))?;
+        let current = self
+            .group_owners
+            .get(&raw_current)
+            .copied()
+            .unwrap_or(raw_current);
+        let mut cursor = Some(current);
+        while let Some(object) = cursor {
+            let Some(obj) = self.objects.get(&object) else {
+                break;
+            };
+            if let Some(index) = obj.property_index(name) {
+                let pid = PropertyId { object, index };
+                self.assign_property_id(pid, value, true, true)?;
+                return Ok(());
+            }
+            if obj.dynamic_properties.contains_key(name) {
+                if let Some(obj) = self.objects.get_mut(&object) {
+                    obj.dynamic_properties.insert(name.to_string(), value);
+                }
+                return Ok(());
+            }
+            cursor = obj.parent;
+        }
+        // Check id scope for a clearer error.
+        let override_scope = self
+            .binding_scope_override
+            .filter(|(owner, _)| self.scope_stack.last().copied() == Some(*owner))
+            .map(|(_, scope)| scope);
+        let scope = override_scope
+            .or_else(|| self.objects.get(&current).map(|obj| obj.scope));
+        if let Some(scope_id) = scope {
+            let mut cursor = Some(scope_id);
+            while let Some(id) = cursor {
+                if let Some(scope) = self.scopes.get(&id) {
+                    if scope.ids.contains_key(name) {
+                        return Err(JsError::new(format!("cannot assign to id '{name}'")));
+                    }
+                    cursor = scope.parent;
+                } else {
+                    break;
+                }
+            }
+        }
+        if self.config.strict {
+            return Err(JsError::new(format!("unknown identifier '{name}'")));
+        }
+        if let Some(obj) = self.objects.get_mut(&current) {
+            obj.dynamic_properties.insert(name.to_string(), value);
+            Ok(())
+        } else {
+            Err(JsError::new(format!("unknown identifier '{name}'")))
+        }
+    }
+
+    fn push_scope(&mut self, object: ObjectId) {
+        self.scope_stack.push(object);
+    }
+
+    fn pop_scope(&mut self) {
+        self.scope_stack.pop();
+    }
+
+    fn function_info(&mut self, object: ObjectId, name: &str) -> Option<FunctionInfo> {
+        let obj = self.objects.get(&object)?;
+        let function = obj.functions.get(name)?;
+        Some(FunctionInfo {
+            owner: object,
+            name: function.name.clone(),
+            params: function.params.clone(),
+            body: function.body.clone(),
+        })
+    }
+
+    fn lookup_function(&mut self, name: &str) -> Option<FunctionInfo> {
+        let raw_current = *self.scope_stack.last()?;
+        let current = self
+            .group_owners
+            .get(&raw_current)
+            .copied()
+            .unwrap_or(raw_current);
+        let mut cursor = Some(current);
+        while let Some(object) = cursor {
+            let obj = self.objects.get(&object)?;
+            if obj.functions.contains_key(name) {
+                return self.function_info(object, name);
+            }
+            cursor = obj.parent;
+        }
+        None
+    }
+
+    fn call_signal(&mut self, name: &str, args: &[QmlValue]) -> bool {
+        let Some(raw_current) = self.scope_stack.last().copied() else {
+            return false;
+        };
+        let current = self
+            .group_owners
+            .get(&raw_current)
+            .copied()
+            .unwrap_or(raw_current);
+        let mut cursor = Some(current);
+        while let Some(object) = cursor {
+            let Some(obj) = self.objects.get(&object) else {
+                break;
+            };
+            if obj.signals.contains_key(name) {
+                self.pending_signals.push_back(PendingSignal {
+                    object,
+                    signal: name.to_string(),
+                    args: args.to_vec(),
+                });
+                return true;
+            }
+            cursor = obj.parent;
+        }
+        false
+    }
+
+    fn has_method(&mut self, object: ObjectId, name: &str) -> bool {
+        let Some(obj) = self.objects.get(&object) else {
+            return false;
+        };
+        if obj.signals.contains_key(name) || obj.functions.contains_key(name) {
+            return true;
+        }
+        if name == "destroy" {
+            return true;
+        }
+        if self.native_methods.contains_key(&(object, name.to_string())) {
+            return true;
+        }
+        match obj.builtin {
+            BuiltinKind::Timer => matches!(name, "start" | "stop" | "restart"),
+            BuiltinKind::Component => matches!(name, "createObject" | "destroy"),
+            BuiltinKind::Animation => matches!(name, "start" | "stop" | "restart"),
+            BuiltinKind::Loader => matches!(name, "reload" | "setSource"),
+            BuiltinKind::Repeater => name == "itemAt",
+            BuiltinKind::Instantiator => name == "objectAt",
+            BuiltinKind::ListModel => matches!(
+                name,
+                "append" | "insert" | "remove" | "get" | "set" | "setProperty" | "clear"
+            ),
+            BuiltinKind::ListElement => false,
+            BuiltinKind::AnimationGroup => matches!(name, "start" | "stop" | "restart"),
+            BuiltinKind::Behavior | BuiltinKind::Anchors | BuiltinKind::Layout => false,
+            BuiltinKind::Connections | BuiltinKind::Generic | BuiltinKind::Binding => {
+                name == "destroy"
+            }
+        }
+    }
+
+    fn is_signal(&mut self, name: &str) -> bool {
+        let Some(raw_current) = self.scope_stack.last().copied() else {
+            return false;
+        };
+        let current = self
+            .group_owners
+            .get(&raw_current)
+            .copied()
+            .unwrap_or(raw_current);
+        let mut cursor = Some(current);
+        while let Some(object) = cursor {
+            let Some(obj) = self.objects.get(&object) else {
+                break;
+            };
+            if obj.signals.contains_key(name) {
+                return true;
+            }
+            cursor = obj.parent;
+        }
+        false
+    }
+
+    fn call_method(
+        &mut self,
+        object: ObjectId,
+        name: &str,
+        args: &[QmlValue],
+    ) -> Option<Result<QmlValue, JsError>> {
+        let builtin = self.objects.get(&object)?.builtin;
+        if name == "destroy" {
+            if self.objects.contains_key(&object) {
+                if self.js.is_none() {
+                    self.pending_destroy.push_back(object);
+                } else {
+                    self.destroy_object(object);
+                }
+            }
+            return Some(Ok(QmlValue::Undefined));
+        }
+        if let Some(handler) = self
+            .native_methods
+            .remove(&(object, name.to_string()))
+        {
+            let result = {
+                let mut handler = handler.borrow_mut();
+                handler(self, object, args)
+            };
+            if self.objects.contains_key(&object) {
+                self.native_methods
+                    .insert((object, name.to_string()), handler);
+            }
+            return Some(result);
+        }
+        match builtin {
+            BuiltinKind::Timer => match name {
+                "start" => Some(self.timer_start(object).map(|_| QmlValue::Undefined)),
+                "stop" => Some(
+                    self.assign_named_property(
+                        object,
+                        "running",
+                        QmlValue::Bool(false),
+                        false,
+                        false,
+                    )
+                    .map(|_| QmlValue::Undefined),
+                ),
+                "restart" => Some(
+                    self.assign_named_property(
+                        object,
+                        "running",
+                        QmlValue::Bool(false),
+                        false,
+                        false,
+                    )
+                    .and_then(|_| self.timer_start(object))
+                    .map(|_| QmlValue::Undefined),
+                ),
+                _ => None,
+            },
+            BuiltinKind::Component => match name {
+                "createObject" => {
+                    let parent = args.first().and_then(QmlValue::as_object);
+                    let properties = match args.get(1) {
+                        Some(QmlValue::Map(map)) => Some(map.clone()),
+                        _ => None,
+                    };
+                    Some(
+                        self.create_object_from_component(object, parent, properties)
+                            .map(QmlValue::Object)
+                            .map_err(|error| JsError::new(error.to_string())),
+                    )
+                }
+                _ => None,
+            },
+            BuiltinKind::Animation => match name {
+                "start" => Some(
+                    self.assign_named_property(
+                        object,
+                        "running",
+                        QmlValue::Bool(true),
+                        false,
+                        false,
+                    )
+                    .map(|_| QmlValue::Undefined),
+                ),
+                "stop" => Some(
+                    self.assign_named_property(
+                        object,
+                        "running",
+                        QmlValue::Bool(false),
+                        false,
+                        false,
+                    )
+                    .map(|_| QmlValue::Undefined),
+                ),
+                "restart" => {
+                    self.animations.remove(&object);
+                    Some(
+                        self.assign_named_property(
+                            object,
+                            "running",
+                            QmlValue::Bool(true),
+                            false,
+                            false,
+                        )
+                        .map(|_| QmlValue::Undefined),
+                    )
+                }
+                _ => None,
+            },
+            BuiltinKind::Loader => match name {
+                "reload" => {
+                    self.enqueue_container(object);
+                    Some(Ok(QmlValue::Undefined))
+                }
+                "setSource" => {
+                    let source = args
+                        .first()
+                        .map(QmlValue::to_js_string)
+                        .unwrap_or_default();
+                    Some(
+                        self.assign_named_property(
+                            object,
+                            "source",
+                            QmlValue::String(source),
+                            true,
+                            false,
+                        )
+                        .map(|_| {
+                            self.enqueue_container(object);
+                            QmlValue::Undefined
+                        }),
+                    )
+                }
+                _ => None,
+            },
+            BuiltinKind::Repeater => match name {
+                "itemAt" => {
+                    let index = args
+                        .first()
+                        .and_then(QmlValue::as_f64)
+                        .map(|value| value.trunc() as i64)
+                        .unwrap_or(-1);
+                    Some(Ok(self.container_item_at(object, index)))
+                }
+                _ => None,
+            },
+            BuiltinKind::Instantiator => match name {
+                "objectAt" => {
+                    let index = args
+                        .first()
+                        .and_then(QmlValue::as_f64)
+                        .map(|value| value.trunc() as i64)
+                        .unwrap_or(-1);
+                    Some(Ok(self.container_item_at(object, index)))
+                }
+                _ => None,
+            },
+            BuiltinKind::ListModel => self.list_model_method(object, name, args),
+            BuiltinKind::ListElement => None,
+            BuiltinKind::AnimationGroup => match name {
+                "start" => Some(
+                    self.assign_named_property(
+                        object,
+                        "running",
+                        QmlValue::Bool(true),
+                        false,
+                        false,
+                    )
+                    .map(|_| QmlValue::Undefined),
+                ),
+                "stop" => Some(
+                    self.assign_named_property(
+                        object,
+                        "running",
+                        QmlValue::Bool(false),
+                        false,
+                        false,
+                    )
+                    .map(|_| QmlValue::Undefined),
+                ),
+                "restart" => {
+                    self.animation_groups.remove(&object);
+                    self.enqueue_container(object);
+                    Some(
+                        self.assign_named_property(
+                            object,
+                            "running",
+                            QmlValue::Bool(true),
+                            false,
+                            false,
+                        )
+                        .map(|_| QmlValue::Undefined),
+                    )
+                }
+                _ => None,
+            },
+            BuiltinKind::Behavior | BuiltinKind::Anchors | BuiltinKind::Layout => None,
+            BuiltinKind::Connections | BuiltinKind::Generic | BuiltinKind::Binding => {
+                if self
+                    .objects
+                    .get(&object)
+                    .is_some_and(|obj| obj.signals.contains_key(name))
+                {
+                    self.pending_signals.push_back(PendingSignal {
+                        object,
+                        signal: name.to_string(),
+                        args: args.to_vec(),
+                    });
+                    return Some(Ok(QmlValue::Undefined));
+                }
+                if name == "destroy" {
+                    if self.objects.contains_key(&object) {
+                        self.destroy_object(object);
+                    }
+                    return Some(Ok(QmlValue::Undefined));
+                }
+                None
+            }
+        }
+    }
+
+    fn update_map_property(
+        &mut self,
+        identifier: &str,
+        key: &str,
+        value: QmlValue,
+    ) -> Result<bool, JsError> {
+        let Some(raw_current) = self.scope_stack.last().copied() else {
+            return Ok(false);
+        };
+        let current = self
+            .group_owners
+            .get(&raw_current)
+            .copied()
+            .unwrap_or(raw_current);
+        let mut cursor = Some(current);
+        while let Some(object) = cursor {
+            let Some(obj) = self.objects.get_mut(&object) else {
+                break;
+            };
+            if let Some(index) = obj.property_index(identifier) {
+                let idx = index as usize;
+                if let Some(property) = obj.properties.get_mut(idx) {
+                    if let QmlValue::Map(map) = &mut property.value {
+                        map.insert(key.to_string(), value);
+                        return Ok(true);
+                    }
+                }
+            }
+            if let Some(existing) = obj.dynamic_properties.get_mut(identifier) {
+                if let QmlValue::Map(map) = existing {
+                    map.insert(key.to_string(), value);
+                    return Ok(true);
+                }
+            }
+            cursor = obj.parent;
+        }
+        Ok(false)
+    }
+
+    fn call_scope_method(
+        &mut self,
+        name: &str,
+        args: &[QmlValue],
+    ) -> Option<Result<QmlValue, JsError>> {
+        let raw_current = self.scope_stack.last().copied()?;
+        let current = self
+            .group_owners
+            .get(&raw_current)
+            .copied()
+            .unwrap_or(raw_current);
+        if !self.objects.contains_key(&current) {
+            return None;
+        }
+        if self.has_method(current, name) {
+            self.call_method(current, name, args)
+        } else {
+            None
+        }
+    }
+
+    fn call_global_function(
+        &mut self,
+        name: &str,
+        args: &[QmlValue],
+    ) -> Option<Result<QmlValue, JsError>> {
+        let handler = self.native_functions.remove(name)?;
+        let result = {
+            let mut handler = handler.borrow_mut();
+            handler(self, args)
+        };
+        self.native_functions.insert(name.to_string(), handler);
+        Some(result)
+    }
+
+    fn now_ms(&mut self) -> f64 {
+        self.clock_ms
+    }
+}
+
+impl Engine {
+    fn timer_start(&mut self, object: ObjectId) -> Result<(), JsError> {
+        self.timer_elapsed.insert(object, 0.0);
+        let was_running = self.read_bool_property(object, "running");
+        self.assign_named_property(object, "running", QmlValue::Bool(true), false, false)?;
+        if was_running {
+            // start() while running restarts the countdown; triggeredOnStart
+            // still applies if requested.
+            let triggered_on_start = self.read_bool_property(object, "triggeredOnStart");
+            if triggered_on_start {
+                self.pending_signals.push_back(PendingSignal {
+                    object,
+                    signal: "triggered".to_string(),
+                    args: Vec::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+

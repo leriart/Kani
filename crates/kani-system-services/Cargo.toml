@@ -1,0 +1,24 @@
+[package]
+name = "kani-system-services"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Headless system service adapters for Kani: PAM helper protocol, polkit agent, brightness and clipboard bridge"
+readme = "README.md"
+publish = false
+
+[lib]
+name = "kani_system_services"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kani-pam-helper"
+path = "src/bin/kani-pam-helper.rs"
+
+[dependencies]
+kani-shell = { path = "../kani-shell" }
+zbus.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zvariant = "5"
+async-channel = "2"

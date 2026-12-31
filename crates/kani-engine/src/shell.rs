@@ -1,0 +1,724 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! End-to-end shell bridge: `kani-runtime` QML loading, window manifest,
+//! conversion to `kani-session` plans and per-window scene snapshots.
+//!
+//! This module ties the Quickshell-compatible QML runtime to the pure-Rust
+//! session planner and renderer bridge without touching Qt or a display. The
+//! live Wayland session is only involved when a frontend explicitly connects.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use kani_render::{Color, Scene};
+use kani_runtime::{
+    ManifestWindow, Runtime, RuntimeConfig, RuntimeManifest, Screen, WindowKind,
+};
+use kani_session::{
+    region_to_input_region, wayland_spec_from_shell, window_config_from_wayland_spec, ScreenInfo,
+    SessionPlan, WindowConfig, WindowRole,
+};
+use kani_shell::window::{Gravity, Region};
+use kani_wayland::InputRegion;
+use qml_runtime::{Engine, ObjectId, QmlValue};
+
+use crate::bridge::{build_object_scene, build_window_scene};
+use crate::preprocess::rewrite_qml_enums;
+
+/// Convert a runtime screen description to a session `ScreenInfo`.
+pub fn screen_info_from_runtime(screen: &Screen) -> ScreenInfo {
+    let mut info = ScreenInfo::new(
+        screen.name.clone(),
+        screen.width.max(1) as u32,
+        screen.height.max(1) as u32,
+        if screen.scale > 0.0 {
+            screen.scale as f32
+        } else {
+            1.0
+        },
+    );
+    if screen.primary {
+        info = info.primary();
+    }
+    info
+}
+
+/// Convert session screen metadata to the runtime `Quickshell.screens` model.
+pub fn runtime_screen_from_info(screen: &ScreenInfo) -> Screen {
+    Screen::new(
+        screen.name.clone(),
+        screen.width.max(1) as i32,
+        screen.height.max(1) as i32,
+        screen.scale.max(0.0) as f64,
+        screen.primary,
+    )
+}
+
+/// Parse screens from `KANI_SCREENS` (JSON array or `name:WxH[@scale]`) or
+/// return one 1920x1080@1 primary headless screen.
+pub fn screens_from_env() -> Vec<ScreenInfo> {
+    if let Some(raw) = std::env::var_os("KANI_SCREENS") {
+        let parsed = kani_runtime::parse_screens(&raw.to_string_lossy());
+        if !parsed.is_empty() {
+            return parsed.iter().map(screen_info_from_runtime).collect();
+        }
+    }
+    vec![ScreenInfo::new("KANI-1", 1920, 1080, 1.0).primary()]
+}
+
+/// Build the default single-screen headless metadata.
+pub fn default_screens() -> Vec<ScreenInfo> {
+    vec![ScreenInfo::new("KANI-1", 1920, 1080, 1.0).primary()]
+}
+
+/// A configured QML shell backed by `kani-runtime`, able to load a shell
+/// document, build its window manifest/session plan and snapshot each window
+/// into an isolated scene.
+pub struct ShellRuntime {
+    runtime: Runtime,
+    config: RuntimeConfig,
+    base_dir: Option<PathBuf>,
+}
+
+impl ShellRuntime {
+    /// Create a shell runtime from a `RuntimeConfig`. The screens exposed to
+    /// QML come from the config (`KANI_SCREENS` or one headless screen unless
+    /// overridden with [`ShellRuntime::with_screens`]).
+    pub fn new(config: RuntimeConfig) -> Self {
+        Self {
+            runtime: Runtime::with_config(config.clone()),
+            config,
+            base_dir: None,
+        }
+    }
+
+    /// Create a shell runtime whose `Quickshell.screens` match `screens`.
+    pub fn with_screens(config: RuntimeConfig, screens: &[ScreenInfo]) -> Self {
+        let config = config.with_screens(
+            screens
+                .iter()
+                .map(runtime_screen_from_info)
+                .collect::<Vec<_>>(),
+        );
+        Self::new(config)
+    }
+
+    /// Load QML source text, applying the namespace enum preprocessor.
+    pub fn load_str(&mut self, source: &str) -> Result<ObjectId, qml_runtime::LoadError> {
+        // Loading a new generation starts from a fresh runtime so old window
+        // objects do not leak into the manifest on reload.
+        self.runtime = Runtime::with_config(self.config.clone());
+        self.base_dir = None;
+        self.runtime.engine_mut().set_flush_hooks_enabled(false);
+        let rewritten = rewrite_qml_enums(source);
+        let root = self.runtime.engine_mut().load_str(&rewritten)?;
+        self.runtime.engine_mut().flush();
+        self.runtime.engine_mut().set_flush_hooks_enabled(true);
+        Ok(root)
+    }
+
+    /// Load a QML file, rewriting enum constants and tracking its directory
+    /// for relative image sources and runtime path helpers.
+    pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<ObjectId, qml_runtime::LoadError> {
+        let path = path.as_ref();
+        let parent = path.parent().map(Path::to_path_buf);
+        self.runtime = Runtime::with_config(self.config.clone());
+        self.base_dir = parent.clone();
+        self.runtime.engine_mut().set_flush_hooks_enabled(false);
+        let root = match std::fs::read_to_string(path) {
+            Ok(source) => {
+                if let Some(dir) = &parent {
+                    self.runtime.engine_mut().set_shell_root(dir);
+                }
+                let rewritten = rewrite_qml_enums(&source);
+                self.runtime.engine_mut().load_str(&rewritten)?
+            }
+            Err(_) => self.runtime.load_file(path)?,
+        };
+        self.runtime.engine_mut().flush();
+        self.runtime.engine_mut().set_flush_hooks_enabled(true);
+        Ok(root)
+    }
+
+    pub fn base_dir(&self) -> Option<&Path> {
+        self.base_dir.as_deref()
+    }
+
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    pub fn runtime_mut(&mut self) -> &mut Runtime {
+        &mut self.runtime
+    }
+
+    pub fn engine(&self) -> &Engine {
+        self.runtime.engine()
+    }
+
+    pub fn engine_mut(&mut self) -> &mut Engine {
+        self.runtime.engine_mut()
+    }
+
+    /// Exposed screens in session form.
+    pub fn screens(&self) -> Vec<ScreenInfo> {
+        self.runtime
+            .screens()
+            .iter()
+            .map(screen_info_from_runtime)
+            .collect()
+    }
+
+    /// Replace the screen list exposed to QML and used by the manifest plan.
+    pub fn set_screens(&mut self, screens: &[ScreenInfo]) {
+        let runtime_screens: Vec<Screen> = screens.iter().map(runtime_screen_from_info).collect();
+        self.config.screens = Some(runtime_screens.clone());
+        self.runtime.set_screens(runtime_screens);
+    }
+
+    /// Advance the QML runtime clock by `dt_ms`.
+    pub fn tick(&mut self, dt_ms: f64) {
+        self.runtime.engine_mut().tick(dt_ms);
+    }
+
+    /// Settle pending bindings.
+    pub fn flush(&mut self) {
+        self.runtime.engine_mut().flush();
+    }
+
+    /// Runtime diagnostics (parse/load/type/evaluation).
+    pub fn diagnostics(&self) -> &[qml_runtime::Diagnostic] {
+        self.runtime.diagnostics()
+    }
+
+    /// Current window manifest for all instantiated shell windows.
+    pub fn manifest(&self) -> RuntimeManifest {
+        self.runtime.manifest()
+    }
+
+    /// Convert the current manifest into a `kani-session` plan using the
+    /// supplied screens. Popup windows are kept in `entries` (with role
+    /// `Popup` and anchor data) and in `popups`; `plan` holds the surfaces
+    /// directly applicable through `Session::apply_plan`.
+    pub fn session_plan(&self, screens: &[ScreenInfo]) -> ManifestSessionPlan {
+        let manifest = self.manifest();
+        manifest_session_plan(&manifest, Some(self.engine()), screens)
+    }
+
+    /// Snapshot one QML window object into an isolated scene. `width` and
+    /// `height` override the window's own logical size when provided.
+    pub fn window_scene(
+        &self,
+        window: ObjectId,
+        width: Option<f32>,
+        height: Option<f32>,
+    ) -> (Scene, Vec<String>) {
+        build_window_scene(
+            self.engine(),
+            window,
+            width,
+            height,
+            self.base_dir.as_deref(),
+        )
+    }
+
+    /// Snapshot a specific QML object subtree into an isolated scene.
+    pub fn object_scene(&self, object: ObjectId) -> (Scene, Vec<String>) {
+        build_object_scene(self.engine(), object, self.base_dir.as_deref())
+    }
+
+    pub fn take_frame_dirty(&mut self) -> bool {
+        self.runtime.engine_mut().take_frame_dirty()
+    }
+
+    pub fn set_flush_hooks(&mut self, enabled: bool) {
+        self.runtime
+            .engine_mut()
+            .set_flush_hooks_enabled(enabled);
+    }
+
+    /// Set the resolved surface geometry of a shell window object so QML
+    /// bindings (for example `parent.width` and anchors) see the same size as
+    /// the renderer. Called by the live host before each scene snapshot.
+    pub fn set_window_size(&mut self, window: ObjectId, width: u32, height: u32) {
+        let engine = self.runtime.engine_mut();
+        let _ = engine.set_property(window, "width", width as f64);
+        let _ = engine.set_property(window, "height", height as f64);
+    }
+
+    /// Access host-injected FileView virtual contents (after reload/writes).
+    pub fn file_contents(&self, path: &str) -> Option<String> {
+        self.runtime.file_contents(path)
+    }
+}
+
+/// Popup anchoring metadata projected from a `PopupWindow` QML object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupAnchorData {
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+    pub anchor_width: u32,
+    pub anchor_height: u32,
+    pub anchor_gravity: Gravity,
+    pub popup_gravity: Gravity,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub grab: bool,
+    /// QML object id of the window the popup is anchored to, when known.
+    pub parent_object: Option<ObjectId>,
+}
+
+impl Default for PopupAnchorData {
+    fn default() -> Self {
+        Self {
+            anchor_x: 0,
+            anchor_y: 0,
+            anchor_width: 0,
+            anchor_height: 0,
+            anchor_gravity: Gravity::None,
+            popup_gravity: Gravity::None,
+            offset_x: 0,
+            offset_y: 0,
+            grab: false,
+            parent_object: None,
+        }
+    }
+}
+
+/// One manifest window converted to a session configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedWindow {
+    pub object: ObjectId,
+    pub kind: WindowKind,
+    pub role: WindowRole,
+    pub config: WindowConfig,
+    /// Window background color parsed from the QML `color` property.
+    pub background: Option<Color>,
+    /// Popup anchor data (only for `WindowRole::Popup` entries).
+    pub popup: Option<PopupAnchorData>,
+}
+
+/// Result of converting a QML shell manifest into a session plan.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ManifestSessionPlan {
+    /// Every manifest window, in deterministic object-id order, including
+    /// popups. `config.role` preserves `WindowRole::Popup`.
+    pub entries: Vec<PlannedWindow>,
+    /// Surfaces applicable through `Session::apply_plan` (non-popup windows).
+    pub plan: SessionPlan,
+    /// Popup entries with anchor data (also present in `entries`).
+    pub popups: Vec<PlannedWindow>,
+    pub screens: Vec<ScreenInfo>,
+}
+
+impl ManifestSessionPlan {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entry_for_object(&self, object: ObjectId) -> Option<&PlannedWindow> {
+        self.entries.iter().find(|entry| entry.object == object)
+    }
+
+    pub fn entry_for_key(&self, key: &kani_session::WindowKey) -> Option<&PlannedWindow> {
+        self.entries
+            .iter()
+            .find(|entry| entry.config.key() == *key)
+    }
+
+    /// Counts per role in `entries`.
+    pub fn role_counts(&self) -> std::collections::BTreeMap<WindowRole, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for entry in &self.entries {
+            *counts.entry(entry.role).or_insert(0) += 1;
+        }
+        counts
+    }
+}
+
+/// Map a manifest role string/kind to a `kani-session` window role.
+pub fn role_from_manifest(window: &ManifestWindow) -> WindowRole {
+    if window.kind == WindowKind::Popup {
+        return WindowRole::Popup;
+    }
+    match window.role.as_str() {
+        "bar" | "panel" => WindowRole::Bar,
+        "dock" => WindowRole::Dock,
+        "wallpaper" => WindowRole::Wallpaper,
+        "visualizer" => WindowRole::Visualizer,
+        "corners" | "corner" | "cornertrigger" => WindowRole::ScreenCorner,
+        "notch" => WindowRole::Notch,
+        // Layer-surface menus, OSDs, notifications, CRT and floating windows
+        // are free-standing utility surfaces; only xdg PopupWindow maps to
+        // WindowRole::Popup (which needs an explicit parent window).
+        _ => WindowRole::Utility,
+    }
+}
+
+fn value_number(engine: &Engine, object: ObjectId, name: &str) -> Option<f64> {
+    engine
+        .get_property(object, name)
+        .ok()
+        .and_then(|value| value.as_f64())
+}
+
+fn value_bool(engine: &Engine, object: ObjectId, name: &str) -> Option<bool> {
+    engine.get_property(object, name).ok().map(|value| value.is_truthy())
+}
+
+fn read_rect(engine: &Engine, value: &QmlValue) -> Option<(f32, f32, f32, f32)> {
+    match value {
+        QmlValue::Map(map) => {
+            let get = |name: &str| map.get(name).and_then(QmlValue::as_f64).unwrap_or(0.0) as f32;
+            Some((get("x"), get("y"), get("width").max(0.0), get("height").max(0.0)))
+        }
+        QmlValue::Array(items) if items.len() >= 4 => Some((
+            items[0].as_f64().unwrap_or(0.0) as f32,
+            items[1].as_f64().unwrap_or(0.0) as f32,
+            items[2].as_f64().unwrap_or(0.0).max(0.0) as f32,
+            items[3].as_f64().unwrap_or(0.0).max(0.0) as f32,
+        )),
+        QmlValue::Object(id) => {
+            let x = value_number(engine, *id, "x").unwrap_or(0.0) as f32;
+            let y = value_number(engine, *id, "y").unwrap_or(0.0) as f32;
+            let width = value_number(engine, *id, "width").unwrap_or(0.0).max(0.0) as f32;
+            let height = value_number(engine, *id, "height").unwrap_or(0.0).max(0.0) as f32;
+            Some((x, y, width, height))
+        }
+        _ => None,
+    }
+}
+
+/// Read a QML `Region` (or plain rect-like value) into a `kani-shell` region.
+pub fn read_region_value(engine: &Engine, object: ObjectId, property: &str) -> Option<Region> {
+    let value = engine.get_property(object, property).ok()?;
+    read_region_from_value(engine, &value)
+}
+
+/// Convert a QML `Region` value (object/map/array) into a `kani-shell` region.
+pub fn read_region_from_value(engine: &Engine, value: &QmlValue) -> Option<Region> {
+    match value {
+        QmlValue::Undefined | QmlValue::Null => None,
+        QmlValue::Object(id) => {
+            let mut rects = Vec::new();
+            if let Ok(QmlValue::Array(items)) = engine.get_property(*id, "rects") {
+                for item in &items {
+                    if let Some((x, y, w, h)) = read_rect(engine, item) {
+                        if w > 0.0 && h > 0.0 {
+                            rects.push((
+                                x.round() as i32,
+                                y.round() as i32,
+                                w.round() as i32,
+                                h.round() as i32,
+                            ));
+                        }
+                    }
+                }
+            }
+            if rects.is_empty() {
+                let x = value_number(engine, *id, "x").unwrap_or(0.0) as i32;
+                let y = value_number(engine, *id, "y").unwrap_or(0.0) as i32;
+                let width = value_number(engine, *id, "width").unwrap_or(0.0) as i32;
+                let height = value_number(engine, *id, "height").unwrap_or(0.0) as i32;
+                if width > 0 && height > 0 {
+                    rects.push((x, y, width, height));
+                }
+            }
+            Some(Region { rects })
+        }
+        QmlValue::Map(_) | QmlValue::Array(_) => {
+            let mut rects = Vec::new();
+            if let Some((x, y, w, h)) = read_rect(engine, value) {
+                if w > 0.0 && h > 0.0 {
+                    rects.push((
+                        x.round() as i32,
+                        y.round() as i32,
+                        w.round() as i32,
+                        h.round() as i32,
+                    ));
+                }
+            }
+            Some(Region { rects })
+        }
+        _ => None,
+    }
+}
+
+fn gravity_from_edges(edges: i64) -> Gravity {
+    // kani-runtime `Edges`: Left=1, Right=2, Top=4, Bottom=8.
+    match edges {
+        4 => Gravity::Top,
+        8 => Gravity::Bottom,
+        1 => Gravity::Left,
+        2 => Gravity::Right,
+        5 => Gravity::TopLeft,
+        6 => Gravity::TopRight,
+        9 => Gravity::BottomLeft,
+        10 => Gravity::BottomRight,
+        _ => Gravity::None,
+    }
+}
+
+fn gravity_from_number(value: i64) -> Gravity {
+    match value {
+        1 => Gravity::Top,
+        2 => Gravity::Bottom,
+        3 => Gravity::Left,
+        4 => Gravity::Right,
+        5 => Gravity::TopLeft,
+        6 => Gravity::TopRight,
+        7 => Gravity::BottomLeft,
+        8 => Gravity::BottomRight,
+        _ => Gravity::None,
+    }
+}
+
+fn find_ancestor_window(engine: &Engine, object: ObjectId) -> Option<ObjectId> {
+    let mut current = Some(object);
+    let mut guard = 0;
+    while let Some(id) = current {
+        guard += 1;
+        if guard > 512 {
+            return None;
+        }
+        if engine
+            .type_name(id)
+            .is_some_and(crate::bridge::is_window_type)
+        {
+            return Some(id);
+        }
+        current = engine.parent(id);
+    }
+    None
+}
+
+/// Read popup anchor data from a `PopupWindow` QML object.
+pub fn read_popup_anchor(engine: &Engine, window: ObjectId) -> PopupAnchorData {
+    let mut data = PopupAnchorData::default();
+    data.grab = value_bool(engine, window, "grabFocus").unwrap_or(true);
+
+    // Newer anchor grouped object: anchor.rect / anchor.gravity / anchor.item.
+    let anchor_group = engine.group_object(window, "anchor");
+    if let Some(group) = anchor_group {
+        if let Ok(QmlValue::Object(parent)) = engine.get_property(group, "item") {
+            data.parent_object =
+                find_ancestor_window(engine, parent).or(Some(parent));
+        }
+        if let Ok(value) = engine.get_property(group, "rect") {
+            if let Some((x, y, w, h)) = read_rect(engine, &value) {
+                data.anchor_x = x.round() as i32;
+                data.anchor_y = y.round() as i32;
+                data.anchor_width = w.round().max(0.0) as u32;
+                data.anchor_height = h.round().max(0.0) as u32;
+            } else if let QmlValue::Object(rect_id) = value {
+                if let Some((x, y, w, h)) = read_rect(engine, &QmlValue::Object(rect_id)) {
+                    data.anchor_x = x.round() as i32;
+                    data.anchor_y = y.round() as i32;
+                    data.anchor_width = w.round().max(0.0) as u32;
+                    data.anchor_height = h.round().max(0.0) as u32;
+                }
+            }
+        }
+        if let Some(rect_group) = engine.group_object(group, "rect") {
+            if let Some(x) = value_number(engine, rect_group, "x") {
+                data.anchor_x = x.round() as i32;
+            }
+            if let Some(y) = value_number(engine, rect_group, "y") {
+                data.anchor_y = y.round() as i32;
+            }
+            if let Some(width) = value_number(engine, rect_group, "width") {
+                data.anchor_width = width.round().max(0.0) as u32;
+            }
+            if let Some(height) = value_number(engine, rect_group, "height") {
+                data.anchor_height = height.round().max(0.0) as u32;
+            }
+        }
+        let gravity = engine
+            .get_property(group, "gravity")
+            .ok()
+            .and_then(|value| value.as_f64())
+            .map(|value| gravity_from_edges(value.round() as i64))
+            .unwrap_or(Gravity::None);
+        data.anchor_gravity = gravity;
+        data.popup_gravity = gravity;
+    }
+
+    // Legacy/simple properties on PopupWindow itself.
+    if let Ok(value) = engine.get_property(window, "anchorRect") {
+        if let Some((x, y, w, h)) = read_rect(engine, &value) {
+            data.anchor_x = x.round() as i32;
+            data.anchor_y = y.round() as i32;
+            data.anchor_width = w.round().max(0.0) as u32;
+            data.anchor_height = h.round().max(0.0) as u32;
+        }
+    }
+    let anchor_gravity = value_number(engine, window, "anchorGravity").unwrap_or(0.0);
+    let popup_gravity = value_number(engine, window, "popupGravity").unwrap_or(0.0);
+    if anchor_gravity != 0.0 {
+        data.anchor_gravity = gravity_from_number(anchor_gravity.round() as i64);
+    }
+    if popup_gravity != 0.0 {
+        data.popup_gravity = gravity_from_number(popup_gravity.round() as i64);
+    }
+    if let Ok(offset) = engine.get_property(window, "offset") {
+        if let Some((x, y, _, _)) = read_rect(engine, &offset) {
+            data.offset_x = x.round() as i32;
+            data.offset_y = y.round() as i32;
+        }
+    }
+    if data.parent_object.is_none() {
+        if let Ok(QmlValue::Object(parent)) = engine.get_property(window, "parentWindow") {
+            data.parent_object = find_ancestor_window(engine, parent).or(Some(parent));
+        }
+    }
+    data
+}
+
+fn instance_base(window: &ManifestWindow, role: WindowRole) -> String {
+    window
+        .id_name
+        .as_deref()
+        .filter(|name| {
+            !name.is_empty() && !matches!(*name, "root" | "strip" | "popup" | "win" | "window")
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| role.default_instance().to_string())
+}
+
+/// Convert one manifest window to a `kani-session` `WindowConfig`, reading
+/// masks and popup anchor details from the QML engine when available.
+pub fn window_config_from_manifest(
+    window: &ManifestWindow,
+    engine: Option<&Engine>,
+    screens: &[ScreenInfo],
+) -> WindowConfig {
+    let role = role_from_manifest(window);
+    let spec = &window.spec;
+    let wayland = wayland_spec_from_shell(spec);
+    let mut config = window_config_from_wayland_spec(role, &wayland);
+    config.screen = spec.output.clone();
+    config.namespace = spec.namespace.clone();
+    config.xdg = wayland.xdg;
+    config.layer = wayland.layer;
+    config.anchors = wayland.anchors;
+    config.size = spec.size;
+    config.margins = wayland.margins;
+    config.exclusive_zone = spec.exclusive_zone;
+    config.keyboard_interactivity = wayland.keyboard_interactivity;
+    config.focusable = spec.focusable;
+    config.visible = spec.visible;
+    // The runtime manifest exposes scale 1.0 when unspecified; leave `None`
+    // so the session follows the assigned screen's DPR instead of pinning 1.0.
+    config.scale = if (spec.scale - 1.0).abs() < 1e-6 {
+        None
+    } else {
+        Some(spec.scale)
+    };
+    if config.screen.is_none() && screens.len() == 1 && role != WindowRole::Popup {
+        // Keep unassigned layer windows on the single available output.
+        config.screen = Some(screens[0].name.clone());
+    }
+
+    let engine_mask = engine.and_then(|engine| read_region_value(engine, window.object, "mask"));
+    let mask = engine_mask
+        .or_else(|| spec.mask.clone())
+        .map(|region| region_to_input_region(&region));
+    if let Some(mask) = mask {
+        if !matches!(mask, InputRegion::Full) {
+            config.mask = Some(mask);
+        }
+    }
+    if role == WindowRole::Utility {
+        // Free-standing xdg windows follow role defaults, keeping the spec.
+        config.pause_on_fullscreen = false;
+    }
+    config
+}
+
+fn manifest_background(window: &ManifestWindow) -> Option<Color> {
+    let text = window.spec.background.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("transparent") {
+        return None;
+    }
+    Color::parse(text).ok()
+}
+
+/// Pure conversion from a `kani-runtime` manifest to a session plan. Masks
+/// and popup anchor details are read from `engine` when supplied.
+pub fn manifest_session_plan(
+    manifest: &RuntimeManifest,
+    engine: Option<&Engine>,
+    screens: &[ScreenInfo],
+) -> ManifestSessionPlan {
+    let mut out = ManifestSessionPlan {
+        entries: Vec::new(),
+        plan: SessionPlan::new(),
+        popups: Vec::new(),
+        screens: screens.to_vec(),
+    };
+    let mut used_keys: BTreeSet<kani_session::WindowKey> = BTreeSet::new();
+    let mut windows: Vec<&ManifestWindow> = manifest.windows.iter().collect();
+    windows.sort_by_key(|window| window.object.0);
+
+    for window in windows {
+        let role = role_from_manifest(window);
+        let mut config = window_config_from_manifest(window, engine, screens);
+        let base = instance_base(window, role);
+        let mut instance = base.clone();
+        let mut suffix = 2usize;
+        while used_keys.contains(&kani_session::WindowKey::new(
+            role,
+            config.screen.clone(),
+            instance.clone(),
+        )) {
+            instance = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        config.instance = instance;
+
+        let popup = if role == WindowRole::Popup {
+            Some(match engine {
+                Some(engine) => read_popup_anchor(engine, window.object),
+                None => PopupAnchorData {
+                    grab: window.spec.focusable,
+                    ..PopupAnchorData::default()
+                },
+            })
+        } else {
+            None
+        };
+
+        let key = config.key();
+        used_keys.insert(key);
+        let entry = PlannedWindow {
+            object: window.object,
+            kind: window.kind,
+            role,
+            background: manifest_background(window),
+            popup,
+            config,
+        };
+        if role == WindowRole::Popup {
+            out.popups.push(entry.clone());
+        } else {
+            out.plan.push(entry.config.clone());
+        }
+        out.entries.push(entry);
+    }
+    out
+}
+
+/// Pure manifest helper without an engine (no QML mask/popup probing).
+pub fn manifest_session_plan_pure(
+    manifest: &RuntimeManifest,
+    screens: &[ScreenInfo],
+) -> ManifestSessionPlan {
+    manifest_session_plan(manifest, None, screens)
+}
+
+// Keep `region_to_input_region` re-exported for callers converting their own
+// `kani-shell` regions alongside manifest plans.
+pub use kani_session::region_to_input_region as region_to_wayland_input;

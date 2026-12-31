@@ -1,0 +1,17 @@
+[package]
+name = "kani-sdk"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Library-mode SDK to embed the Kani shell runtime: lifecycle, QML pipeline, reload and native hooks"
+publish = false
+
+[dependencies]
+kani-engine = { path = "../kani-engine" }
+kani-host = { path = "../kani-host" }
+kani-render = { path = "../kani-render" }
+kani-session = { path = "../kani-session" }
+kani-shell = { path = "../kani-shell" }
+kani-wayland = { path = "../kani-wayland" }
+qml-runtime = { path = "../qml-runtime" }
+qml-syntax = { path = "../qml-syntax" }

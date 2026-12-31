@@ -1,0 +1,13 @@
+[package]
+name = "kani-runtime"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Headless Quickshell/Kabuto runtime layer on top of qml-runtime and kani-shell"
+publish = false
+
+[dependencies]
+qml-runtime = { path = "../qml-runtime" }
+qml-syntax = { path = "../qml-syntax" }
+kani-shell = { path = "../kani-shell" }
+serde_json = "1"

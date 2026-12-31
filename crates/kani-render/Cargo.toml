@@ -1,0 +1,17 @@
+[package]
+name = "kani-render"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Pure-Rust scene graph and wgpu renderer for Kani (rects, text, images, WGSL shaders)"
+publish = false
+
+[dependencies]
+wgpu = "27"
+raw-window-handle = "0.6"
+swash = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+bytemuck = { version = "1", features = ["derive"] }
+fontdb = "0.23"
+naga = { version = "27", features = ["wgsl-in"] }
+pollster = "0.4"

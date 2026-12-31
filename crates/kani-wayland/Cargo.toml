@@ -1,0 +1,15 @@
+[package]
+name = "kani-wayland"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Pure-Rust Wayland client, layer-shell window model and headless state machine for Kani"
+publish = false
+
+[dependencies]
+wayland-client.workspace = true
+wayland-backend = { workspace = true, features = ["dlopen"] }
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
+raw-window-handle = "0.6"
+libc = "0.2"

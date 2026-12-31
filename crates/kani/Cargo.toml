@@ -1,0 +1,23 @@
+[package]
+name = "kani"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust Kani runtime and Quickshell-compatible CLI"
+publish = false
+
+[[bin]]
+name = "Kani"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+qml-syntax = { path = "../qml-syntax" }
+qml-runtime = { path = "../qml-runtime" }
+kani-shell = { path = "../kani-shell" }
+kani-render = { path = "../kani-render" }
+kani-wayland = { path = "../kani-wayland" }
+kani-engine = { path = "../kani-engine" }
+kani-host = { path = "../kani-host" }
+kani-runtime = { path = "../kani-runtime" }
+kani-session = { path = "../kani-session" }

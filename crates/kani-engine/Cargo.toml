@@ -1,0 +1,17 @@
+[package]
+name = "kani-engine"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Integration layer: QML runtime bridge to kani-render scene and Wayland layer-shell window"
+publish = false
+
+[dependencies]
+qml-runtime = { path = "../qml-runtime" }
+qml-syntax = { path = "../qml-syntax" }
+kani-render = { path = "../kani-render" }
+kani-wayland = { path = "../kani-wayland" }
+kani-session = { path = "../kani-session" }
+kani-shell = { path = "../kani-shell" }
+kani-runtime = { path = "../kani-runtime" }
+image = { version = "0.25", default-features = false, features = ["png"] }

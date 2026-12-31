@@ -1,0 +1,12 @@
+[package]
+name = "kani-dbus-services"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Async zbus clients and notification server for Kani desktop services"
+publish = false
+
+[dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+kani-shell = { path = "../kani-shell" }
+zbus.workspace = true

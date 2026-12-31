@@ -1,0 +1,9 @@
+[package]
+name = "kani-quick"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Pure-Rust QtQuick item tree, anchors, layouts, text metrics, input and animation core for Kani"
+publish = false
+
+[dependencies]
