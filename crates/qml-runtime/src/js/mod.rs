@@ -101,6 +101,12 @@ pub trait JsHost {
     /// Assign an unqualified identifier in the current component scope.
     fn write_identifier(&mut self, name: &str, value: QmlValue) -> Result<(), JsError>;
 
+    /// Current object on the evaluation scope stack, if any. Used to bind
+    /// deferred callbacks to their declaring scope.
+    fn current_scope_object(&mut self) -> Option<ObjectId> {
+        None
+    }
+
     /// Push an object onto the evaluation scope stack (binding target, handler
     /// owner or QML function owner).
     fn push_scope(&mut self, object: ObjectId);
@@ -175,6 +181,36 @@ pub trait JsHost {
         false
     }
 
+    /// Connect a script callback to a QML signal (`signal.connect(fn)`).
+    fn connect_signal(
+        &mut self,
+        _object: ObjectId,
+        _signal: &str,
+        _callback: QmlValue,
+    ) -> Result<(), JsError> {
+        Err(JsError::new("signal connections are not supported"))
+    }
+
+    /// Disconnect a callback from a QML signal (`signal.disconnect(fn)`).
+    fn disconnect_signal(
+        &mut self,
+        _object: ObjectId,
+        _signal: &str,
+        _callback: QmlValue,
+    ) -> Result<(), JsError> {
+        Ok(())
+    }
+
+    /// Emit a signal on an object from script (`obj.signal(args)`).
+    fn emit_object_signal(
+        &mut self,
+        _object: ObjectId,
+        _signal: &str,
+        _args: &[QmlValue],
+    ) -> Result<(), JsError> {
+        Err(JsError::new("signal emission is not supported"))
+    }
+
     /// Optional console sink. The headless default ignores output.
     fn log(&mut self, _message: &str) {}
 }
@@ -206,5 +242,16 @@ pub trait JsEngine {
     /// immediately.
     fn drain_deferred(&mut self, _host: &mut dyn JsHost) -> Result<(), JsError> {
         Ok(())
+    }
+
+    /// Invoke a callable value created by this engine (a QML function, a
+    /// MiniJs closure or a signal handle) on behalf of the host.
+    fn invoke_callable(
+        &mut self,
+        _host: &mut dyn JsHost,
+        _callback: QmlValue,
+        _args: Vec<QmlValue>,
+    ) -> Result<QmlValue, JsError> {
+        Err(JsError::new("callable invocation is not supported"))
     }
 }

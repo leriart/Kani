@@ -23,14 +23,15 @@ pub fn install_qt_singleton(engine: &mut Engine) -> ObjectId {
             return QmlValue::String(path);
         }
         let base = engine
-            .shell_root()
-            .map(|p| p.to_path_buf())
+            .current_base_dir()
+            .or_else(|| engine.shell_root().map(|p| p.to_path_buf()))
             .unwrap_or_default();
         let full = if path.starts_with('/') {
             std::path::PathBuf::from(path)
         } else {
             base.join(path)
         };
+        let full = std::fs::canonicalize(&full).unwrap_or(full);
         QmlValue::String(format!("file://{}", full.display()))
     };
     engine.register_native_method(qt, "resolvedUrl", {

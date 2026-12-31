@@ -1606,6 +1606,7 @@ struct Closure {
 struct DeferredCall {
     callback: QmlValue,
     args: Vec<QmlValue>,
+    scope: Option<ObjectId>,
 }
 
 /// Built-in MiniJs evaluator.
@@ -1703,9 +1704,27 @@ impl JsEngine for MiniJs {
             if drained > MAX_LOOP_ITERATIONS {
                 return Err(JsError::new("deferred callback limit exceeded"));
             }
-            interp.invoke_value(call.callback, call.args)?;
+            let pushed = call.scope.is_some();
+            if let Some(scope) = call.scope {
+                interp.host.push_scope(scope);
+            }
+            let result = interp.invoke_value(call.callback, call.args);
+            if pushed {
+                interp.host.pop_scope();
+            }
+            result?;
         }
         Ok(())
+    }
+
+    fn invoke_callable(
+        &mut self,
+        host: &mut dyn JsHost,
+        callback: QmlValue,
+        args: Vec<QmlValue>,
+    ) -> Result<QmlValue, JsError> {
+        let mut interp = self.interp(host, vec![Rc::new(RefCell::new(FastMap::default()))]);
+        interp.invoke_value(callback, args)
     }
 }
 
@@ -2099,7 +2118,6 @@ impl<'a> Interp<'a> {
                         | "Number"
                         | "String"
                         | "Boolean"
-                        | "Qt"
                 ) {
                     return Ok(QmlValue::Undefined);
                 }
@@ -2599,9 +2617,11 @@ impl<'a> Interp<'a> {
                     "Qt" if property == "callLater" && self.lookup_local("Qt").is_none() => {
                         let args = self.eval_args(args_expr)?;
                         if let Some(callback) = args.first().cloned() {
+                            let scope = self.host.current_scope_object();
                             self.deferred.borrow_mut().push_back(DeferredCall {
                                 callback,
                                 args: args[1..].to_vec(),
+                                scope,
                             });
                         }
                         return Ok(QmlValue::Undefined);
@@ -2784,6 +2804,10 @@ impl<'a> Interp<'a> {
                 }
             }
             QmlValue::Function(FunctionRef::Local(id)) => self.call_closure(id, args),
+            QmlValue::Function(FunctionRef::Signal { owner, signal }) => {
+                self.host.emit_object_signal(owner, &signal, &args)?;
+                Ok(QmlValue::Undefined)
+            }
             QmlValue::Function(FunctionRef::Builtin(kind)) => {
                 call_builtin_value(&kind, &args)
             }
@@ -2823,6 +2847,41 @@ impl<'a> Interp<'a> {
                     Err(JsError::new(format!("unknown function '{name}'")))
                 }
             }
+            QmlValue::Function(FunctionRef::Signal { owner, signal }) => match property {
+                "connect" => {
+                    let callback = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                    self.host.connect_signal(*owner, signal, callback)?;
+                    Ok(QmlValue::Undefined)
+                }
+                "disconnect" => {
+                    let callback = args.first().cloned().unwrap_or(QmlValue::Undefined);
+                    self.host.disconnect_signal(*owner, signal, callback)?;
+                    Ok(QmlValue::Undefined)
+                }
+                "call" => {
+                    let mut rest = args;
+                    if !rest.is_empty() {
+                        rest.remove(0);
+                    }
+                    self.invoke_value(receiver.clone(), rest)
+                }
+                "apply" => {
+                    let mut rest = args;
+                    let applied = if rest.len() >= 2 {
+                        rest.remove(0);
+                        match rest.remove(1) {
+                            QmlValue::Array(values) => values,
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    self.invoke_value(receiver.clone(), applied)
+                }
+                _ => Err(JsError::new(format!(
+                    "'{property}' is not a function on signal"
+                ))),
+            },
             QmlValue::Function(FunctionRef::Local(_)) | QmlValue::Function(FunctionRef::Builtin(_)) => {
                 match property {
                     "call" => {

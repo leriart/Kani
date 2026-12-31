@@ -16,6 +16,8 @@ pub enum FunctionRef {
     Builtin(String),
     /// A MiniJs closure stored in the interpreter's closure table.
     Local(u64),
+    /// A QML signal exposed as a callable handle with `.connect()`/`.disconnect()`.
+    Signal { owner: ObjectId, signal: String },
 }
 
 /// A dynamically typed QML/JavaScript value.

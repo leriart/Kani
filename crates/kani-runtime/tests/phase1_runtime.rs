@@ -414,3 +414,53 @@ fn qt_rgba_and_hsla_produce_parseable_color_strings() {
     );
     assert!(runtime.diagnostics().is_empty(), "{:?}", runtime.diagnostics());
 }
+
+#[test]
+fn qt_resolved_url_uses_declaring_file_directory_for_nested_components() {
+    use std::path::PathBuf;
+    let base = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("kani-phase1-resolved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("components")).unwrap();
+    std::fs::create_dir_all(base.join("assets")).unwrap();
+    std::fs::write(base.join("assets/icon.svg"), "<svg/>").unwrap();
+    std::fs::write(
+        base.join("components/Nested.qml"),
+        r#"
+        import QtQuick
+        Item {
+            readonly property string assetUrl: String(Qt.resolvedUrl("../assets/icon.svg"))
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("shell.qml"),
+        r#"
+        import QtQuick
+        import "components"
+        Item {
+            Nested { id: nested }
+            readonly property string assetUrl: nested.assetUrl
+        }
+        "#,
+    )
+    .unwrap();
+    let mut runtime = kani_runtime::Runtime::with_config(kani_runtime::RuntimeConfig::isolated());
+    let root = runtime.load_file(base.join("shell.qml")).unwrap();
+    let url = runtime
+        .engine()
+        .get_property(root, "assetUrl")
+        .unwrap()
+        .to_js_string();
+    let expected = std::fs::canonicalize(base.join("assets/icon.svg")).unwrap();
+    assert_eq!(url, format!("file://{}", expected.display()));
+    assert!(
+        runtime.diagnostics().iter().all(|d| d.severity != qml_runtime::Severity::Error),
+        "{:?}",
+        runtime.diagnostics()
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

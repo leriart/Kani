@@ -80,6 +80,14 @@ pub(crate) struct PendingSignal {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct SignalConnection {
+    pub object: ObjectId,
+    pub signal: String,
+    pub callback: QmlValue,
+    pub scope: ObjectId,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum PendingEvent {
     Signal(PendingSignal),
     Completed(ObjectId),
@@ -310,6 +318,7 @@ pub struct Engine {
     pub(crate) connection_objects: Vec<ObjectId>,
     pub(crate) connection_index: FastMap<ObjectId, Vec<ObjectId>>,
     pub(crate) connection_index_dirty: bool,
+    pub(crate) signal_connections: Vec<SignalConnection>,
     pub(crate) scope_stack: Vec<ObjectId>,
     pub(crate) dep_recorder: Option<Vec<PropertyId>>,
     pub(crate) diagnostics: Vec<Diagnostic>,
@@ -414,6 +423,7 @@ impl Engine {
             connection_objects: Vec::new(),
             connection_index: FastMap::default(),
             connection_index_dirty: true,
+            signal_connections: Vec::new(),
             scope_stack: Vec::new(),
             dep_recorder: None,
             diagnostics: Vec::new(),
@@ -734,6 +744,23 @@ impl Engine {
 
     pub fn shell_root(&self) -> Option<&Path> {
         self.shell_root.as_deref()
+    }
+
+    /// Directory of the QML file that declared the object currently being
+    /// evaluated (binding, handler or JS function), falling back to the shell
+    /// root. Used by `Qt.resolvedUrl`.
+    pub fn current_base_dir(&self) -> Option<PathBuf> {
+        let raw_current = self.scope_stack.last().copied()?;
+        let current = self
+            .group_owners
+            .get(&raw_current)
+            .copied()
+            .unwrap_or(raw_current);
+        let scope = self.objects.get(&current)?.scope;
+        self.scope_imports
+            .get(&scope)
+            .and_then(|imports| imports.base_dir.clone())
+            .or_else(|| self.shell_root.clone())
     }
 
     /// Parse and load a QML document, returning its root object id.
@@ -2018,6 +2045,15 @@ impl Engine {
         if let Some(obj) = self.objects.get_mut(&object) {
             obj.destroyed = true;
         }
+        self.signal_connections.retain(|connection| {
+            if connection.object == object || connection.scope == object {
+                return false;
+            }
+            if let QmlValue::Function(FunctionRef::Qml { owner, .. }) = &connection.callback {
+                return *owner != object;
+            }
+            true
+        });
         for handler in destruction_handlers {
             self.execute_handler(&handler, &[]);
         }
@@ -2250,6 +2286,7 @@ impl Engine {
         let max_steps = self.config.max_flush_steps.max(1);
         let mut steps = 0usize;
         let mut async_remaining = self.async_budget;
+        let mut deferred_drained = false;
         loop {
             if let Some(bid) = self.dirty.pop_front() {
                 self.dirty_set.remove(&bid);
@@ -2328,6 +2365,29 @@ impl Engine {
                 None
             };
             let Some(event) = event else {
+                if !deferred_drained {
+                    deferred_drained = true;
+                    if self.js.is_some() {
+                        steps += 1;
+                        if steps > max_steps {
+                            self.diagnostics.push(Diagnostic::new(
+                                Severity::Error,
+                                "flush step limit exceeded (possible deferred callback loop)",
+                            ));
+                            break;
+                        }
+                        let mut js = self.js.take().expect("checked js engine");
+                        let result = js.drain_deferred(self);
+                        self.js = Some(js);
+                        if let Err(error) = result {
+                            self.diagnostics.push(Diagnostic::new(
+                                Severity::Error,
+                                format!("deferred callback failed: {error}"),
+                            ));
+                        }
+                        continue;
+                    }
+                }
                 if self.geometry_dirty {
                     self.geometry_dirty = false;
                     steps += 1;
@@ -2762,6 +2822,19 @@ impl Engine {
                 for handler in handlers {
                     self.execute_handler(&handler, &signal.args);
                 }
+                let callbacks: Vec<SignalConnection> = self
+                    .signal_connections
+                    .iter()
+                    .filter(|connection| {
+                        connection.object == signal.object
+                            && connection.signal == signal.signal
+                            && self.objects.contains_key(&connection.object)
+                    })
+                    .cloned()
+                    .collect();
+                for connection in callbacks {
+                    self.invoke_signal_callback(connection, &signal.args);
+                }
             }
             PendingEvent::Completed(object) => {
                 let handlers = self
@@ -2820,6 +2893,46 @@ impl Engine {
                     .with_line(handler.line),
                 );
             }
+        }
+    }
+
+    fn invoke_signal_callback(&mut self, connection: SignalConnection, args: &[QmlValue]) {
+        let nested = self.js.is_none();
+        let mut js = if let Some(js) = self.js.take() {
+            js
+        } else if let Some(js) = self.js_reentry.take() {
+            js
+        } else {
+            return;
+        };
+        let previous_reentry = if nested {
+            None
+        } else {
+            self.js_reentry.take()
+        };
+        self.js_reentry = js.fork();
+        let pushed = self.objects.contains_key(&connection.scope);
+        if pushed {
+            self.scope_stack.push(connection.scope);
+        }
+        let result = js.invoke_callable(self, connection.callback.clone(), args.to_vec());
+        if pushed {
+            self.scope_stack.pop();
+        }
+        if nested {
+            self.js_reentry = Some(js);
+        } else {
+            self.js_reentry = previous_reentry;
+            self.js = Some(js);
+        }
+        if let Err(error) = result {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    format!("signal '{}' callback failed: {error}", connection.signal),
+                )
+                .with_object(connection.object),
+            );
         }
     }
 
@@ -4091,6 +4204,19 @@ impl JsHost for Engine {
                 name: function.name.clone(),
             }));
         }
+        let is_signal = self.objects.get(&object).is_some_and(|obj| {
+            obj.signals.contains_key(name)
+                || name.strip_suffix("Changed").is_some_and(|prop| {
+                    obj.property_index(prop).is_some()
+                        || obj.dynamic_properties.contains_key(prop)
+                })
+        });
+        if is_signal {
+            return Some(QmlValue::Function(FunctionRef::Signal {
+                owner: object,
+                signal: name.to_string(),
+            }));
+        }
         if self.native_methods.contains_key(&(object, name.to_string())) {
             return Some(QmlValue::Function(FunctionRef::Builtin(format!(
                 "native:{object}:{name}"
@@ -4258,6 +4384,10 @@ impl JsHost for Engine {
         } else {
             Err(JsError::new(format!("unknown identifier '{name}'")))
         }
+    }
+
+    fn current_scope_object(&mut self) -> Option<ObjectId> {
+        self.scope_stack.last().copied()
     }
 
     fn push_scope(&mut self, object: ObjectId) {
@@ -4581,11 +4711,9 @@ impl JsHost for Engine {
                     .get(&object)
                     .is_some_and(|obj| obj.signals.contains_key(name))
                 {
-                    self.pending_signals.push_back(PendingSignal {
-                        object,
-                        signal: name.to_string(),
-                        args: args.to_vec(),
-                    });
+                    if let Err(error) = self.emit_signal_now(object, name, args.to_vec()) {
+                        return Some(Err(JsError::new(error.to_string())));
+                    }
                     return Some(Ok(QmlValue::Undefined));
                 }
                 if name == "destroy" {
@@ -4671,6 +4799,73 @@ impl JsHost for Engine {
         };
         self.native_functions.insert(name.to_string(), handler);
         Some(result)
+    }
+
+    fn connect_signal(
+        &mut self,
+        object: ObjectId,
+        signal: &str,
+        callback: QmlValue,
+    ) -> Result<(), JsError> {
+        if !self.objects.contains_key(&object) {
+            return Err(JsError::new(format!("cannot connect signal on {object}")));
+        }
+        if !matches!(callback, QmlValue::Function(_)) {
+            return Err(JsError::new("signal callback is not a function"));
+        }
+        if self
+            .signal_connections
+            .iter()
+            .any(|connection| {
+                connection.object == object
+                    && connection.signal == signal
+                    && connection.callback == callback
+            })
+        {
+            return Ok(());
+        }
+        let scope = self
+            .scope_stack
+            .last()
+            .copied()
+            .filter(|id| self.objects.contains_key(id))
+            .unwrap_or(object);
+        self.signal_connections.push(SignalConnection {
+            object,
+            signal: signal.to_string(),
+            callback,
+            scope,
+        });
+        Ok(())
+    }
+
+    fn disconnect_signal(
+        &mut self,
+        object: ObjectId,
+        signal: &str,
+        callback: QmlValue,
+    ) -> Result<(), JsError> {
+        let remove_all = matches!(callback, QmlValue::Undefined | QmlValue::Null);
+        self.signal_connections.retain(|connection| {
+            if connection.object != object || connection.signal != signal {
+                return true;
+            }
+            if remove_all {
+                return false;
+            }
+            connection.callback != callback
+        });
+        Ok(())
+    }
+
+    fn emit_object_signal(
+        &mut self,
+        object: ObjectId,
+        signal: &str,
+        args: &[QmlValue],
+    ) -> Result<(), JsError> {
+        self.emit_signal(object, signal, args.to_vec())
+            .map_err(|error| JsError::new(error.to_string()))
     }
 
     fn now_ms(&mut self) -> f64 {

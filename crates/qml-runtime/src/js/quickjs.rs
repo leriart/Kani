@@ -490,9 +490,9 @@ fn qml_to_js<'js>(ctx: &Ctx<'js>, value: &QmlValue) -> rquickjs::Result<Value<'j
                 None => Value::new_undefined(ctx.clone()),
             }
         }
-        QmlValue::Function(FunctionRef::Builtin(_) | FunctionRef::Local(_)) => {
-            Value::new_undefined(ctx.clone())
-        }
+        QmlValue::Function(
+            FunctionRef::Builtin(_) | FunctionRef::Local(_) | FunctionRef::Signal { .. },
+        ) => Value::new_undefined(ctx.clone()),
     })
 }
 
