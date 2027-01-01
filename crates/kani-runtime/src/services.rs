@@ -2904,6 +2904,10 @@ pub fn poll_service_events(engine: &mut Engine, shared: &SharedState) {
                 }
                 GreetdWireEvent::Error(error) => {
                     state.services.errors.push(format!("greetd: {error}"));
+                    state
+                        .services
+                        .greetd_events
+                        .push(GreetdEvent::Error { error });
                 }
             }
         }
@@ -4821,8 +4825,19 @@ fn create_notification_object(
     shared: &SharedState,
     input: &NotificationInput,
     id: u32,
+    owner: Option<ObjectId>,
 ) -> ObjectId {
-    let object = engine.create_object("Notification", None);
+    let object = engine.create_object("Notification", owner);
+    {
+        let shared_cleanup = shared.clone();
+        engine.register_native_destroy_hook(object, move |_engine, object| {
+            shared_cleanup
+                .borrow_mut()
+                .services
+                .notifications
+                .retain(|_, value| *value != object);
+        });
+    }
     set_value(engine, object, "id", n(id as f64));
     set_value(engine, object, "appName", s(&input.app_name));
     set_value(engine, object, "appIcon", s(&input.app_icon));
@@ -4852,7 +4867,7 @@ fn create_notification_object(
         .actions
         .iter()
         .map(|(key, label)| {
-            let action = engine.create_object("NotificationAction", None);
+            let action = engine.create_object("NotificationAction", Some(object));
             set_value(engine, action, "identifier", s(key));
             set_value(engine, action, "id", s(key));
             set_value(engine, action, "text", s(label));
@@ -5013,6 +5028,14 @@ fn register_service_backend_factories(engine: &mut Engine, shared: SharedState) 
             }
             drop(state);
             register_greetd_methods(engine, object, shared.clone());
+            let shared_cleanup = shared.clone();
+            engine.register_native_destroy_hook(object, move |_engine, object| {
+                shared_cleanup
+                    .borrow_mut()
+                    .services
+                    .greetd_objects
+                    .retain(|id| *id != object);
+            });
         }
     });
     // PowerProfiles singleton type registration/instance is created lazily
@@ -5020,6 +5043,16 @@ fn register_service_backend_factories(engine: &mut Engine, shared: SharedState) 
     engine.register_native_factory("NotificationServer", {
         let shared = shared.clone();
         move |engine, object| {
+            {
+                let shared_cleanup = shared.clone();
+                engine.register_native_destroy_hook(object, move |_engine, object| {
+                    shared_cleanup
+                        .borrow_mut()
+                        .services
+                        .notification_servers
+                        .retain(|id| *id != object);
+                });
+            }
             {
                 let mut state = shared.borrow_mut();
                 if !state.services.notification_servers.contains(&object) {
@@ -5118,7 +5151,7 @@ fn register_service_backend_factories(engine: &mut Engine, shared: SharedState) 
                         id
                     };
                     let notification =
-                        create_notification_object(engine, &shared, &input, id);
+                        create_notification_object(engine, &shared, &input, id, Some(object));
                     shared
                         .borrow_mut()
                         .services
@@ -5375,7 +5408,8 @@ fn apply_notifications(engine: &mut Engine, shared: &SharedState, snapshot: kani
                         .actions
                         .iter()
                         .any(|(key, _)| key == "inline-reply" || key == "reply");
-                let notification = create_notification_object(engine, shared, &input, id);
+                let notification =
+                    create_notification_object(engine, shared, &input, id, servers.last().copied());
                 shared
                     .borrow_mut()
                     .services

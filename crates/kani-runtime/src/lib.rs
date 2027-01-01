@@ -246,19 +246,47 @@ impl Runtime {
 
     /// Detach the current IPC generation, destroy the loaded root (if any)
     /// and load `source` as a fresh instance generation.
+    ///
+    /// Loading is transactional: a parse or load error leaves the previous
+    /// root, bindings and IPC handlers untouched instead of leaving the
+    /// runtime without a document.
     pub fn reload_str(&mut self, source: &str) -> Result<ObjectId, LoadError> {
-        self.begin_reload();
         let root = self.engine.load_str(source)?;
-        self.root = Some(root);
+        self.finish_reload(root);
         Ok(root)
     }
 
     /// File counterpart of [`Runtime::reload_str`].
     pub fn reload_file(&mut self, path: impl AsRef<Path>) -> Result<ObjectId, LoadError> {
-        self.begin_reload();
         let root = self.engine.load_file(path)?;
-        self.root = Some(root);
+        self.finish_reload(root);
         Ok(root)
+    }
+
+    fn finish_reload(&mut self, root: ObjectId) {
+        let previous_root = self.root.replace(root);
+        let generation = {
+            let mut registry = ipc::lock_registry(&self.ipc);
+            registry.next_generation()
+        };
+        if let Some(server) = &self.ipc_server {
+            server.set_generation(generation);
+            server.notify_reload(generation);
+        }
+        if let Some(old_root) = previous_root {
+            self.engine.destroy_object(old_root);
+        }
+        self.engine.flush();
+        // `engine.load_*` flushes the new generation before the generation
+        // bump above clears the registry; re-register its IpcHandlers now so
+        // they carry the new generation and remain callable.
+        let ids = self.engine.object_ids();
+        let mut registry = ipc::lock_registry(&self.ipc);
+        for id in ids {
+            if self.engine.type_name(id) == Some("IpcHandler") {
+                registry.sync_handler(&self.engine, id);
+            }
+        }
     }
 
     fn begin_reload(&mut self) {

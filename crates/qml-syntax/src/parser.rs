@@ -33,6 +33,11 @@
 use crate::ast::*;
 use crate::error::{Error, Result};
 
+/// Maximum nesting depth accepted for objects, inline components, arrays and
+/// generic `list<...>` type names. Bounding recursion keeps corrupted or
+/// hostile input from overflowing the stack.
+const MAX_PARSE_DEPTH: usize = 32;
+
 /// Parse a QML document from source text.
 pub fn parse_str(source: &str) -> Result<Document> {
     // Strip an optional UTF-8 BOM so diagnostics start at the real first token.
@@ -65,6 +70,7 @@ struct Parser<'a> {
     pos: usize,
     line: usize,
     column: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -74,7 +80,20 @@ impl<'a> Parser<'a> {
             pos: 0,
             line: 1,
             column: 1,
+            depth: 0,
         }
+    }
+
+    fn enter_depth(&mut self) -> Result<()> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(self.error("maximum nesting depth exceeded"));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn mark(&self) -> Mark {
@@ -410,6 +429,13 @@ impl<'a> Parser<'a> {
     /// Parse a type name, including generic list syntax: `int`, `QtObject`,
     /// `list<QtObject>`, `list<list<int>>`.
     fn parse_type_name(&mut self) -> Result<String> {
+        self.enter_depth()?;
+        let result = self.parse_type_name_inner();
+        self.leave_depth();
+        result
+    }
+
+    fn parse_type_name_inner(&mut self) -> Result<String> {
         let mut name = self.parse_qualified_ident()?;
         loop {
             let mark = self.mark();
@@ -444,6 +470,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object_body(&mut self, type_name: String, line: usize) -> Result<ObjectDecl> {
+        self.enter_depth()?;
+        let result = self.parse_object_body_inner(type_name, line);
+        self.leave_depth();
+        result
+    }
+
+    fn parse_object_body_inner(&mut self, type_name: String, line: usize) -> Result<ObjectDecl> {
         self.expect_char('{')?;
         let mut object = ObjectDecl {
             type_name,
@@ -1018,6 +1051,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<ValueExpr> {
+        self.enter_depth()?;
+        let result = self.parse_array_inner();
+        self.leave_depth();
+        result
+    }
+
+    fn parse_array_inner(&mut self) -> Result<ValueExpr> {
         self.expect_char('[')?;
         let mut values = Vec::new();
         loop {

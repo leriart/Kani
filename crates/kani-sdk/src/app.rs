@@ -1233,6 +1233,17 @@ impl KaniApp {
     }
 
     fn fail_start(&mut self, err: SdkError, diagnostics: Vec<SdkDiagnostic>) -> SdkError {
+        // Roll back any host/session resources created before start failed so
+        // a failed start never leaves mapped surfaces, a Wayland connection or
+        // a renderer behind (and can be retried or dropped cleanly).
+        if let Some(mut host) = self.wayland.take() {
+            let _ = host.shutdown();
+        }
+        if let Some(mut session) = self.session.take() {
+            let _ = session.shutdown();
+        }
+        self.gpu_renderer = None;
+        self.gpu_stats = None;
         for diag in &diagnostics {
             self.push_diagnostic(diag.clone());
         }

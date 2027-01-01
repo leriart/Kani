@@ -95,12 +95,28 @@ pub fn parse_screens(input: &str) -> Vec<Screen> {
                         .get("height")
                         .and_then(|v| v.as_i64())
                         .unwrap_or(1080) as i32;
-                    let scale = item.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                    let raw_scale = item.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                    let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+                        raw_scale
+                    } else {
+                        1.0
+                    };
                     let primary = item
                         .get("primary")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(screens.is_empty());
-                    screens.push(Screen::new(name, width, height, scale, primary));
+                    let mut screen = Screen::new(name, width, height, scale, primary);
+                    screen.x = item
+                        .get("x")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|value| i32::try_from(value).ok())
+                        .unwrap_or(0);
+                    screen.y = item
+                        .get("y")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|value| i32::try_from(value).ok())
+                        .unwrap_or(0);
+                    screens.push(screen);
                 }
             }
             if !screens.is_empty() {
@@ -119,10 +135,10 @@ pub fn parse_screens(input: &str) -> Vec<Screen> {
             .map(|(a, b)| (a.trim(), b.trim()))
             .unwrap_or((entry, entry));
         let (dims, scale) = match rest.split_once('@') {
-            Some((dims, scale)) => (
-                dims,
-                scale.trim().parse::<f64>().unwrap_or(1.0),
-            ),
+            Some((dims, scale)) => {
+                let parsed = scale.trim().parse::<f64>().unwrap_or(1.0);
+                (dims, if parsed.is_finite() && parsed > 0.0 { parsed } else { 1.0 })
+            }
             None => (rest, 1.0),
         };
         let (width, height) = match dims.split_once(['x', 'X']) {
