@@ -3,12 +3,18 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Weak;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
+use kani_shell::io::datastream::{CollectorBuffer, SplitBuffer};
 use kani_shell::io::fileview::{FileError, FileSystem};
+use kani_shell::io::socket::{
+    AcceptedStream, ConnectTarget, ServerEvent, SocketConnection, SocketEvent, SocketServerHandle,
+};
 use qml_runtime::{Engine, ObjectId, QmlValue};
 use qml_syntax::PropertyKind;
 
@@ -97,7 +103,7 @@ pub fn install_io_types(engine: &mut Engine) {
         &[
             ("text", PropertyKind::String, QmlValue::String(String::new())),
             ("data", PropertyKind::String, QmlValue::String(String::new())),
-            ("waitForEnd", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("waitForEnd", PropertyKind::Bool, QmlValue::Bool(true)),
         ],
     );
     mutate_type(engine, "StdioCollector", |meta| {
@@ -120,7 +126,7 @@ pub fn install_io_types(engine: &mut Engine) {
         if !meta.signals.iter().any(|s| s.name == "read") {
             meta.signals.push(qml_runtime::SignalMeta {
                 name: "read".into(),
-                params: vec!["line".into()],
+                params: vec!["data".into()],
             });
         }
     });
@@ -136,7 +142,7 @@ pub fn install_io_types(engine: &mut Engine) {
         if !meta.signals.iter().any(|s| s.name == "read") {
             meta.signals.push(qml_runtime::SignalMeta {
                 name: "read".into(),
-                params: vec!["line".into()],
+                params: vec!["data".into()],
             });
         }
     });
@@ -151,7 +157,7 @@ pub fn install_io_types(engine: &mut Engine) {
         if !meta.signals.iter().any(|s| s.name == "read") {
             meta.signals.push(qml_runtime::SignalMeta {
                 name: "read".into(),
-                params: vec!["line".into()],
+                params: vec!["data".into()],
             });
         }
     });
@@ -974,8 +980,6 @@ struct ProcessNative {
     process: Option<kani_shell::io::Process>,
     stdout_bytes: Vec<u8>,
     stderr_bytes: Vec<u8>,
-    stdout_parser: String,
-    stderr_parser: String,
 }
 
 impl ProcessNative {
@@ -985,16 +989,12 @@ impl ProcessNative {
             process: None,
             stdout_bytes: Vec::new(),
             stderr_bytes: Vec::new(),
-            stdout_parser: String::new(),
-            stderr_parser: String::new(),
         }
     }
 
     fn reset_output(&mut self) {
         self.stdout_bytes.clear();
         self.stderr_bytes.clear();
-        self.stdout_parser.clear();
-        self.stderr_parser.clear();
     }
 
     fn stop_process(&mut self) {
@@ -1139,150 +1139,402 @@ fn process_allowed(shared: &SharedState, command: &[String]) -> bool {
             .any(|program| *program == command[0])
 }
 
-fn stream_target(engine: &Engine, object: ObjectId, prop: &str) -> Option<ObjectId> {
+#[derive(Debug)]
+enum StreamEntry {
+    DataStream {
+        pending: Vec<u8>,
+        last_parser: Option<ObjectId>,
+    },
+    Base,
+    Split(SplitBuffer),
+    Collector(CollectorBuffer),
+}
+
+type StreamRegistry = Rc<RefCell<HashMap<ObjectId, StreamEntry>>>;
+
+fn read_string_prop(engine: &Engine, object: ObjectId, name: &str) -> String {
+    match engine.get_property(object, name) {
+        Ok(QmlValue::String(value)) => value,
+        Ok(value) => value.to_js_string(),
+        _ => String::new(),
+    }
+}
+
+fn read_bool_prop(engine: &Engine, object: ObjectId, name: &str, default: bool) -> bool {
+    engine
+        .get_property(object, name)
+        .map(|value| value.is_truthy())
+        .unwrap_or(default)
+}
+
+fn update_collector_data(engine: &mut Engine, object: ObjectId, data: &[u8]) {
+    let text = String::from_utf8_lossy(data).into_owned();
+    let _ = engine.set_property(object, "text", QmlValue::String(text.clone()));
+    let _ = engine.set_property(object, "data", QmlValue::String(text));
+    let _ = engine.emit_signal_now(object, "dataChanged", Vec::new());
+}
+
+fn emit_parser_line(engine: &mut Engine, object: ObjectId, line: &[u8]) {
+    let text = String::from_utf8_lossy(line).into_owned();
+    let _ = engine.emit_signal_now(
+        object,
+        "read",
+        vec![QmlValue::String(text)],
+    );
+}
+
+fn active_parser(engine: &Engine, object: ObjectId) -> Option<ObjectId> {
+    let raw = engine
+        .get_property(object, "parser")
+        .ok()
+        .and_then(|value| value.as_object());
+    match raw {
+        Some(parser) if engine.object(parser).is_some() => Some(parser),
+        _ => None,
+    }
+}
+
+fn sync_datastream_parser(
+    engine: &mut Engine,
+    registry: &StreamRegistry,
+    object: ObjectId,
+) -> Option<ObjectId> {
+    let raw = engine
+        .get_property(object, "parser")
+        .ok()
+        .and_then(|value| value.as_object());
+    let current = raw.filter(|id| engine.object(*id).is_some());
+    if raw.is_some() && current.is_none() {
+        let _ = engine.set_property(object, "parser", QmlValue::Undefined);
+    }
+    let (changed, pending) = {
+        let mut reg = registry.borrow_mut();
+        match reg.get_mut(&object) {
+            Some(StreamEntry::DataStream { pending, last_parser }) => {
+                let changed = *last_parser != current;
+                if changed {
+                    *last_parser = current;
+                    let replay = if current.is_some() {
+                        std::mem::take(pending)
+                    } else {
+                        Vec::new()
+                    };
+                    (true, replay)
+                } else {
+                    (false, Vec::new())
+                }
+            }
+            _ => (false, Vec::new()),
+        }
+    };
+    if changed {
+        let _ = engine.emit_signal_now(object, "readerChanged", Vec::new());
+        if let Some(parser) = current {
+            if !pending.is_empty() {
+                feed_stream_target(engine, registry, parser, &pending);
+            }
+        }
+    }
+    current
+}
+
+fn feed_stream_target(
+    engine: &mut Engine,
+    registry: &StreamRegistry,
+    object: ObjectId,
+    bytes: &[u8],
+) {
+    if engine.object(object).is_none() {
+        return;
+    }
+    match engine.type_name(object) {
+        Some("DataStream") => {
+            if let Some(parser) = active_parser(engine, object) {
+                if let Some(StreamEntry::DataStream { last_parser, .. }) =
+                    registry.borrow_mut().get_mut(&object)
+                {
+                    *last_parser = Some(parser);
+                }
+                feed_stream_target(engine, registry, parser, bytes);
+            } else if let Some(StreamEntry::DataStream { pending, .. }) =
+                registry.borrow_mut().get_mut(&object)
+            {
+                pending.extend_from_slice(bytes);
+            }
+        }
+        Some("SplitParser") => {
+            let marker = read_string_prop(engine, object, "splitMarker");
+            let lines = {
+                let mut reg = registry.borrow_mut();
+                match reg.get_mut(&object) {
+                    Some(StreamEntry::Split(split)) => {
+                        let mut lines = Vec::new();
+                        if split.marker() != marker.as_bytes() {
+                            split.set_marker(marker.as_bytes());
+                            lines.extend(split.reparse());
+                        }
+                        lines.extend(split.push(bytes));
+                        lines
+                    }
+                    _ => return,
+                }
+            };
+            for line in lines {
+                emit_parser_line(engine, object, &line);
+            }
+        }
+        Some("StdioCollector") => {
+            let wait_for_end = read_bool_prop(engine, object, "waitForEnd", true);
+            let (data, changed) = {
+                let mut reg = registry.borrow_mut();
+                match reg.get_mut(&object) {
+                    Some(StreamEntry::Collector(collector)) => {
+                        collector.set_wait_for_end(wait_for_end);
+                        let changed = collector.push(bytes);
+                        (collector.data().to_vec(), changed)
+                    }
+                    _ => return,
+                }
+            };
+            if changed {
+                update_collector_data(engine, object, &data);
+            }
+        }
+        Some("DataStreamParser") | Some("Base") => {
+            emit_parser_line(engine, object, bytes);
+        }
+        _ => {}
+    }
+}
+
+fn finish_stream_target(
+    engine: &mut Engine,
+    registry: &StreamRegistry,
+    object: ObjectId,
+) {
+    if engine.object(object).is_none() {
+        return;
+    }
+    match engine.type_name(object) {
+        Some("DataStream") => {
+            let parser = active_parser(engine, object);
+            if let Some(StreamEntry::DataStream { pending, .. }) =
+                registry.borrow_mut().get_mut(&object)
+            {
+                pending.clear();
+            }
+            if let Some(parser) = parser {
+                finish_stream_target(engine, registry, parser);
+            }
+        }
+        Some("SplitParser") => {
+            let remaining = {
+                let mut reg = registry.borrow_mut();
+                match reg.get_mut(&object) {
+                    Some(StreamEntry::Split(split)) => split.finish(),
+                    _ => return,
+                }
+            };
+            if let Some(line) = remaining {
+                emit_parser_line(engine, object, &line);
+            }
+        }
+        Some("StdioCollector") => {
+            let wait_for_end = read_bool_prop(engine, object, "waitForEnd", true);
+            let (data, changed) = {
+                let mut reg = registry.borrow_mut();
+                match reg.get_mut(&object) {
+                    Some(StreamEntry::Collector(collector)) => {
+                        collector.set_wait_for_end(wait_for_end);
+                        let changed = collector.finish();
+                        (collector.data().to_vec(), changed)
+                    }
+                    _ => return,
+                }
+            };
+            if changed {
+                update_collector_data(engine, object, &data);
+            }
+            let _ = engine.emit_signal_now(object, "streamFinished", Vec::new());
+        }
+        _ => {}
+    }
+}
+
+fn clear_stream_target(registry: &StreamRegistry, object: ObjectId) {
+    let mut reg = registry.borrow_mut();
+    match reg.get_mut(&object) {
+        Some(StreamEntry::DataStream { pending, .. }) => pending.clear(),
+        Some(StreamEntry::Split(split)) => split.clear(),
+        _ => {}
+    }
+}
+
+fn stream_property_target(
+    engine: &Engine,
+    object: ObjectId,
+    prop: &str,
+) -> Option<ObjectId> {
     let target = engine
         .get_property(object, prop)
         .ok()
         .and_then(|value| value.as_object())?;
-    resolve_stream_parser(engine, target)
+    engine.object(target).is_some().then_some(target)
 }
 
-/// `DataStream { parser: SplitParser { ... } }` wraps a stream parser; forward
-/// output to the nested parser while also keeping the wrapper's `data` in sync.
-fn resolve_stream_parser(engine: &Engine, target: ObjectId) -> Option<ObjectId> {
-    if engine.type_name(target) == Some("DataStream") {
-        if let Some(parser) = engine
-            .get_property(target, "parser")
-            .ok()
-            .and_then(|value| value.as_object())
-        {
-            return Some(parser);
-        }
+fn feed_property_stream(
+    engine: &mut Engine,
+    registry: &StreamRegistry,
+    source: ObjectId,
+    prop: &str,
+    bytes: &[u8],
+) {
+    if let Some(target) = stream_property_target(engine, source, prop) {
+        feed_stream_target(engine, registry, target, bytes);
     }
-    Some(target)
 }
 
-fn split_marker(engine: &Engine, target: ObjectId) -> String {
-    match engine.get_property(target, "splitMarker") {
-        Ok(QmlValue::String(marker)) if !marker.is_empty() => marker,
-        _ => "\n".to_string(),
+fn finish_property_stream(
+    engine: &mut Engine,
+    registry: &StreamRegistry,
+    source: ObjectId,
+    prop: &str,
+) {
+    if let Some(target) = stream_property_target(engine, source, prop) {
+        finish_stream_target(engine, registry, target);
+    }
+}
+
+fn clear_object_parser(registry: &StreamRegistry, engine: &Engine, object: ObjectId) {
+    if let Some(parser) = active_parser(engine, object) {
+        clear_stream_target(registry, parser);
     }
 }
 
 fn deliver_process_output(
     engine: &mut Engine,
+    registry: &StreamRegistry,
     object: ObjectId,
     stdout: &str,
     stderr: &str,
 ) {
     for (prop, output) in [("stdout", stdout), ("stderr", stderr)] {
-        let target = stream_target(engine, object, prop);
-        let Some(target) = target else {
-            continue;
-        };
-        match engine.type_name(target) {
-            Some("StdioCollector") => {
-                let _ = engine.set_property(target, "text", QmlValue::String(output.to_string()));
-                let _ = engine.set_property(target, "data", QmlValue::String(output.to_string()));
-                let _ = engine.emit_signal(target, "streamFinished", vec![]);
-            }
-            Some("SplitParser") | Some("DataStreamParser") => {
-                let _ = engine.set_property(target, "data", QmlValue::String(output.to_string()));
-                let marker = split_marker(engine, target);
-                if marker == "\n" {
-                    for line in output.lines() {
-                        let _ = engine.emit_signal(
-                            target,
-                            "read",
-                            vec![QmlValue::String(line.to_string())],
-                        );
-                    }
-                } else {
-                    for line in output.split(&marker) {
-                        if line.is_empty() {
-                            continue;
+        if !output.is_empty() {
+            feed_property_stream(engine, registry, object, prop, output.as_bytes());
+        }
+        finish_property_stream(engine, registry, object, prop);
+    }
+}
+
+fn register_stream_factory(engine: &mut Engine, registry: StreamRegistry) {
+    {
+        let registry = registry.clone();
+        engine.register_native_factory("DataStream", move |engine, object| {
+            registry.borrow_mut().insert(
+                object,
+                StreamEntry::DataStream {
+                    pending: Vec::new(),
+                    last_parser: None,
+                },
+            );
+            let reg = registry.clone();
+            engine.register_native_property_listener(
+                object,
+                "parser",
+                move |engine, object, _name, _value| {
+                    let _ = sync_datastream_parser(engine, &reg, object);
+                },
+            );
+            let reg = registry.clone();
+            engine.register_native_method(object, "onBytesAvailable", move |engine, object, _args| {
+                let _ = sync_datastream_parser(engine, &reg, object);
+                Ok(QmlValue::Undefined)
+            });
+            let reg = registry.clone();
+            engine.register_native_method(object, "onReaderDestroyed", move |engine, object, _args| {
+                let _ = engine.set_property(object, "parser", QmlValue::Undefined);
+                let _ = sync_datastream_parser(engine, &reg, object);
+                Ok(QmlValue::Undefined)
+            });
+            let registry = registry.clone();
+            engine.register_native_destroy_hook(object, move |_engine, object| {
+                registry.borrow_mut().remove(&object);
+            });
+        });
+    }
+    {
+        let registry = registry.clone();
+        engine.register_native_factory("DataStreamParser", move |engine, object| {
+            registry.borrow_mut().insert(object, StreamEntry::Base);
+            let registry = registry.clone();
+            engine.register_native_destroy_hook(object, move |_engine, object| {
+                registry.borrow_mut().remove(&object);
+            });
+        });
+    }
+    {
+        let registry = registry.clone();
+        engine.register_native_factory("SplitParser", move |engine, object| {
+            let marker = read_string_prop(engine, object, "splitMarker");
+            let marker = if engine.get_property(object, "splitMarker").is_ok() {
+                marker
+            } else {
+                "\n".to_string()
+            };
+            registry
+                .borrow_mut()
+                .insert(object, StreamEntry::Split(SplitBuffer::new(marker.as_bytes())));
+            let reg = registry.clone();
+            engine.register_native_property_listener(
+                object,
+                "splitMarker",
+                move |engine, object, _name, value| {
+                    let marker = value.to_js_string();
+                    let lines = {
+                        let mut regs = reg.borrow_mut();
+                        match regs.get_mut(&object) {
+                            Some(StreamEntry::Split(split)) => {
+                                split.set_marker(marker.as_bytes());
+                                split.reparse()
+                            }
+                            _ => Vec::new(),
                         }
-                        let _ = engine.emit_signal(
-                            target,
-                            "read",
-                            vec![QmlValue::String(line.to_string())],
-                        );
+                    };
+                    for line in lines {
+                        emit_parser_line(engine, object, &line);
                     }
-                }
-            }
-            _ => {}
-        }
+                },
+            );
+            let registry = registry.clone();
+            engine.register_native_destroy_hook(object, move |_engine, object| {
+                registry.borrow_mut().remove(&object);
+            });
+        });
     }
-}
-
-fn deliver_stream_chunk(
-    engine: &mut Engine,
-    object: ObjectId,
-    prop: &str,
-    full: &str,
-    chunk: &str,
-    parser_buffer: &mut String,
-) {
-
-    let Some(target) = stream_target(engine, object, prop) else {
-        return;
-    };
-    match engine.type_name(target) {
-        Some("StdioCollector") => {
-            let _ = engine.set_property(target, "text", QmlValue::String(full.to_string()));
-            let _ = engine.set_property(target, "data", QmlValue::String(full.to_string()));
-        }
-        Some("SplitParser") | Some("DataStreamParser") => {
-            let _ = engine.set_property(target, "data", QmlValue::String(full.to_string()));
-            let marker = split_marker(engine, target);
-            parser_buffer.push_str(chunk);
-            let mut start = 0usize;
-            while let Some(relative) = parser_buffer[start..].find(&marker) {
-                let end = start + relative;
-                let line = parser_buffer[start..end].to_string();
-                start = end + marker.len();
-                let _ = engine.emit_signal_now(
-                    target,
-                    "read",
-                    vec![QmlValue::String(line)],
-                );
-            }
-            if start > 0 {
-                parser_buffer.drain(..start);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn finish_stream(
-    engine: &mut Engine,
-    object: ObjectId,
-    prop: &str,
-    full: &str,
-    parser_buffer: &mut String,
-) {
-    let Some(target) = stream_target(engine, object, prop) else {
-        return;
-    };
-    match engine.type_name(target) {
-        Some("StdioCollector") => {
-            let _ = engine.set_property(target, "text", QmlValue::String(full.to_string()));
-            let _ = engine.set_property(target, "data", QmlValue::String(full.to_string()));
-            let _ = engine.emit_signal(target, "streamFinished", vec![]);
-        }
-        Some("SplitParser") | Some("DataStreamParser") => {
-            let _ = engine.set_property(target, "data", QmlValue::String(full.to_string()));
-            if !parser_buffer.is_empty() {
-                let line = std::mem::take(parser_buffer);
-                let _ = engine.emit_signal_now(
-                    target,
-                    "read",
-                    vec![QmlValue::String(line)],
-                );
-            }
-        }
-        _ => {}
+    {
+        let registry = registry.clone();
+        engine.register_native_factory("StdioCollector", move |engine, object| {
+            let mut collector = CollectorBuffer::new();
+            collector.set_wait_for_end(read_bool_prop(engine, object, "waitForEnd", true));
+            registry
+                .borrow_mut()
+                .insert(object, StreamEntry::Collector(collector));
+            let reg = registry.clone();
+            engine.register_native_property_listener(
+                object,
+                "waitForEnd",
+                move |_engine, object, _name, value| {
+                    let mut regs = reg.borrow_mut();
+                    if let Some(StreamEntry::Collector(collector)) = regs.get_mut(&object) {
+                        collector.set_wait_for_end(value.is_truthy());
+                    }
+                },
+            );
+            let registry = registry.clone();
+            engine.register_native_destroy_hook(object, move |_engine, object| {
+                registry.borrow_mut().remove(&object);
+            });
+        });
     }
 }
 
@@ -1290,6 +1542,7 @@ fn poll_process(
     engine: &mut Engine,
     object: ObjectId,
     native: &Rc<RefCell<ProcessNative>>,
+    registry: &StreamRegistry,
 ) -> bool {
     if engine.object(object).is_none() {
         return false;
@@ -1309,33 +1562,13 @@ fn poll_process(
         match event {
             kani_shell::io::ProcessEvent::Started { .. } => {}
             kani_shell::io::ProcessEvent::Stdout(chunk) => {
-                let mut state = native.borrow_mut();
-                state.stdout_bytes.extend_from_slice(&chunk);
-                let full = String::from_utf8_lossy(&state.stdout_bytes).into_owned();
-                let delta = String::from_utf8_lossy(&chunk).into_owned();
-                deliver_stream_chunk(
-                    engine,
-                    object,
-                    "stdout",
-                    &full,
-                    &delta,
-                    &mut state.stdout_parser,
-                );
+                native.borrow_mut().stdout_bytes.extend_from_slice(&chunk);
+                feed_property_stream(engine, registry, object, "stdout", &chunk);
                 emitted = true;
             }
             kani_shell::io::ProcessEvent::Stderr(chunk) => {
-                let mut state = native.borrow_mut();
-                state.stderr_bytes.extend_from_slice(&chunk);
-                let full = String::from_utf8_lossy(&state.stderr_bytes).into_owned();
-                let delta = String::from_utf8_lossy(&chunk).into_owned();
-                deliver_stream_chunk(
-                    engine,
-                    object,
-                    "stderr",
-                    &full,
-                    &delta,
-                    &mut state.stderr_parser,
-                );
+                native.borrow_mut().stderr_bytes.extend_from_slice(&chunk);
+                feed_property_stream(engine, registry, object, "stderr", &chunk);
                 emitted = true;
             }
             kani_shell::io::ProcessEvent::Exited { code, crashed } => {
@@ -1346,17 +1579,8 @@ fn poll_process(
     if still_running {
         return emitted;
     }
-    let (stdout_full, stderr_full, mut stdout_parser, mut stderr_parser) = {
-        let mut state = native.borrow_mut();
-        (
-            String::from_utf8_lossy(&state.stdout_bytes).into_owned(),
-            String::from_utf8_lossy(&state.stderr_bytes).into_owned(),
-            std::mem::take(&mut state.stdout_parser),
-            std::mem::take(&mut state.stderr_parser),
-        )
-    };
-    finish_stream(engine, object, "stdout", &stdout_full, &mut stdout_parser);
-    finish_stream(engine, object, "stderr", &stderr_full, &mut stderr_parser);
+    finish_property_stream(engine, registry, object, "stdout");
+    finish_property_stream(engine, registry, object, "stderr");
     let exit_event = exit_event.or_else(|| {
         let state = native.borrow();
         state
@@ -1402,12 +1626,13 @@ fn run_dry_process(
     engine: &mut Engine,
     object: ObjectId,
     shared: &SharedState,
+    registry: &StreamRegistry,
     command: Vec<String>,
 ) {
     shared.borrow_mut().process_log.push(command);
     let _ = engine.set_property(object, "processId", QmlValue::Number(0.0));
     let _ = engine.emit_signal(object, "started", vec![]);
-    deliver_process_output(engine, object, "", "");
+    deliver_process_output(engine, registry, object, "", "");
     let _ = engine.set_property(object, "running", QmlValue::Bool(false));
     emit_process_exited(engine, object, 0, false);
 }
@@ -1417,6 +1642,7 @@ fn start_process(
     object: ObjectId,
     shared: &SharedState,
     native: &Rc<RefCell<ProcessNative>>,
+    registry: &StreamRegistry,
 ) {
     let command = read_command(engine, object);
     if command.is_empty() {
@@ -1430,7 +1656,7 @@ fn start_process(
     }
     if !process_allowed(shared, &command) {
         native.borrow_mut().reset_output();
-        run_dry_process(engine, object, shared, command);
+        run_dry_process(engine, object, shared, registry, command);
         return;
     }
     {
@@ -1467,6 +1693,7 @@ fn exec_process(
     object: ObjectId,
     shared: &SharedState,
     native: &Rc<RefCell<ProcessNative>>,
+    registry: &StreamRegistry,
 ) {
     let command = read_command(engine, object);
     if command.is_empty() {
@@ -1476,7 +1703,7 @@ fn exec_process(
     }
     if !process_allowed(shared, &command) {
         native.borrow_mut().reset_output();
-        run_dry_process(engine, object, shared, command);
+        run_dry_process(engine, object, shared, registry, command);
         return;
     }
     {
@@ -1495,7 +1722,7 @@ fn exec_process(
             let crashed = process.crashed();
             let stdout = process.stdout_text();
             let stderr = process.stderr_text();
-            deliver_process_output(engine, object, &stdout, &stderr);
+            deliver_process_output(engine, registry, object, &stdout, &stderr);
             {
                 let mut state = native.borrow_mut();
                 state.handling = true;
@@ -1520,6 +1747,7 @@ fn register_process_factory(
     engine: &mut Engine,
     shared: SharedState,
     registry: ProcessRegistry,
+    streams: StreamRegistry,
 ) {
     engine.register_native_factory("Process", move |engine, object| {
         let native = Rc::new(RefCell::new(ProcessNative::new()));
@@ -1527,6 +1755,7 @@ fn register_process_factory(
         {
             let native = native.clone();
             let shared = shared.clone();
+            let streams = streams.clone();
             engine.register_native_property_listener(
                 object,
                 "running",
@@ -1538,7 +1767,7 @@ fn register_process_factory(
                     if value.is_truthy() {
                         state.handling = true;
                         drop(state);
-                        start_process(engine, object, &shared, &native);
+                        start_process(engine, object, &shared, &native, &streams);
                         native.borrow_mut().handling = false;
                     } else {
                         if !state
@@ -1552,7 +1781,7 @@ fn register_process_factory(
                             process.terminate();
                         }
                         drop(state);
-                        poll_process(engine, object, &native);
+                        poll_process(engine, object, &native, &streams);
                     }
                 },
             );
@@ -1638,9 +1867,42 @@ fn register_process_factory(
                 Ok(QmlValue::Undefined)
             });
         }
+        for method in ["onStarted", "onErrorOccurred", "onGlobalWorkingDirectoryChanged"] {
+            engine.register_native_method(object, method, |_engine, _object, _args| {
+                Ok(QmlValue::Undefined)
+            });
+        }
+        {
+            let native = native.clone();
+            let streams = streams.clone();
+            engine.register_native_method(object, "onStdoutReadyRead", move |engine, object, _args| {
+                poll_process(engine, object, &native, &streams);
+                Ok(QmlValue::Undefined)
+            });
+        }
+        {
+            let native = native.clone();
+            let streams = streams.clone();
+            engine.register_native_method(object, "onStderrReadyRead", move |engine, object, _args| {
+                poll_process(engine, object, &native, &streams);
+                Ok(QmlValue::Undefined)
+            });
+        }
+        for (method, prop, signal) in [
+            ("onStdoutParserDestroyed", "stdout", "stdoutParserChanged"),
+            ("onStderrParserDestroyed", "stderr", "stderrParserChanged"),
+        ] {
+            let prop = prop.to_string();
+            engine.register_native_method(object, method, move |engine, object, _args| {
+                let _ = engine.set_property(object, &prop, QmlValue::Undefined);
+                let _ = engine.emit_signal_now(object, signal, Vec::new());
+                Ok(QmlValue::Undefined)
+            });
+        }
         {
             let native = native.clone();
             let shared = shared.clone();
+            let streams = streams.clone();
             engine.register_native_method(object, "exec", move |engine, object, _args| {
                 {
                     let mut state = native.borrow_mut();
@@ -1649,7 +1911,7 @@ fn register_process_factory(
                     }
                     state.handling = true;
                 }
-                exec_process(engine, object, &shared, &native);
+                exec_process(engine, object, &shared, &native, &streams);
                 native.borrow_mut().handling = false;
                 Ok(QmlValue::Undefined)
             });
@@ -1762,13 +2024,951 @@ fn register_raw_level_factory(engine: &mut Engine, shared: SharedState) {
     });
 }
 
+const SOCKET_STATE_UNCONNECTED: i32 = 0;
+const SOCKET_STATE_CONNECTING: i32 = 2;
+const SOCKET_STATE_CONNECTED: i32 = 3;
+const SOCKET_STATE_CLOSING: i32 = 6;
+
+struct SocketNative {
+    handling: bool,
+    connection: Option<SocketConnection>,
+    connected: bool,
+    state: i32,
+    target_connected: bool,
+    disconnecting: bool,
+    path: String,
+    host: String,
+    port: u16,
+    error: String,
+    error_code: i32,
+}
+
+impl SocketNative {
+    fn new() -> Self {
+        Self {
+            handling: false,
+            connection: None,
+            connected: false,
+            state: SOCKET_STATE_UNCONNECTED,
+            target_connected: false,
+            disconnecting: false,
+            path: String::new(),
+            host: String::new(),
+            port: 0,
+            error: String::new(),
+            error_code: -1,
+        }
+    }
+}
+
+type SocketRegistry = Rc<RefCell<HashMap<ObjectId, Weak<RefCell<SocketNative>>>>>;
+
+fn read_int_prop(engine: &Engine, object: ObjectId, name: &str) -> i32 {
+    match engine.get_property(object, name) {
+        Ok(QmlValue::Number(value)) => value as i32,
+        Ok(value) => value.to_js_string().trim().parse::<i32>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn refresh_socket_target(engine: &Engine, object: ObjectId, native: &Rc<RefCell<SocketNative>>) {
+    let path = read_string_prop(engine, object, "path");
+    let host = read_string_prop(engine, object, "host");
+    let port = read_int_prop(engine, object, "port").clamp(0, u16::MAX as i32) as u16;
+    let mut state = native.borrow_mut();
+    state.path = path;
+    state.host = host;
+    state.port = port;
+}
+
+fn socket_connect_target(
+    path: &str,
+    host: &str,
+    port: u16,
+) -> Option<ConnectTarget> {
+    if !path.is_empty() {
+        Some(ConnectTarget::Unix(path.into()))
+    } else if !host.is_empty() && port > 0 {
+        Some(ConnectTarget::Tcp {
+            host: host.to_string(),
+            port,
+        })
+    } else {
+        None
+    }
+}
+
+fn update_socket_props(
+    engine: &mut Engine,
+    object: ObjectId,
+    native: &Rc<RefCell<SocketNative>>,
+    connected: bool,
+    state: i32,
+) {
+    let old_state = match engine.get_property(object, "connectionState") {
+        Ok(QmlValue::Number(value)) => Some(value as i32),
+        _ => None,
+    };
+    let old_connected = engine
+        .get_property(object, "connected")
+        .map(|value| value.is_truthy())
+        .unwrap_or(false);
+    if let Ok(mut guard) = native.try_borrow_mut() {
+        guard.handling = true;
+    }
+    let state_changed = old_state != Some(state);
+    if state_changed {
+        let _ = engine.set_property(object, "connectionState", QmlValue::Number(state as f64));
+    }
+    if old_connected != connected {
+        let _ = engine.set_property(object, "connected", QmlValue::Bool(connected));
+    }
+    if let Ok(mut guard) = native.try_borrow_mut() {
+        guard.handling = false;
+        guard.connected = connected;
+        guard.state = state;
+    }
+    if !state_changed && old_connected != connected {
+        let _ = engine.emit_signal(object, "connectionStateChanged", Vec::new());
+    }
+}
+
+fn start_socket_connect(
+    engine: &mut Engine,
+    object: ObjectId,
+    native: &Rc<RefCell<SocketNative>>,
+) -> bool {
+    refresh_socket_target(engine, object, native);
+    let target = {
+        let state = native.borrow();
+        socket_connect_target(&state.path, &state.host, state.port)
+    };
+    let Some(target) = target else {
+        return false;
+    };
+    let connection = SocketConnection::connect_background(target);
+    {
+        let mut state = native.borrow_mut();
+        if let Some(old) = state.connection.replace(connection) {
+            old.shutdown();
+        }
+        state.target_connected = true;
+        state.disconnecting = false;
+        state.error.clear();
+        state.error_code = -1;
+    }
+    update_socket_props(engine, object, native, false, SOCKET_STATE_CONNECTING);
+    true
+}
+
+fn invoke_socket_method(
+    engine: &mut Engine,
+    object: ObjectId,
+    method: &str,
+    args: Vec<QmlValue>,
+) {
+    if engine.function_def(object, method).is_some() {
+        let _ = engine.invoke(object, method, args);
+    }
+}
+
+fn poll_socket(
+    engine: &mut Engine,
+    object: ObjectId,
+    native: &Rc<RefCell<SocketNative>>,
+    registry: &StreamRegistry,
+) -> bool {
+    if engine.object(object).is_none() {
+        return false;
+    }
+    let events = {
+        let state = native.borrow();
+        let mut events = Vec::new();
+        if let Some(connection) = state.connection.as_ref() {
+            while let Some(event) = connection.try_recv() {
+                events.push(event);
+            }
+        }
+        events
+    };
+    let mut changed = false;
+    for event in events {
+        match event {
+            SocketEvent::Connected => {
+                let cancelled = native.borrow().disconnecting;
+                if cancelled {
+                    if let Some(connection) = native.borrow().connection.as_ref() {
+                        connection.shutdown();
+                    }
+                    continue;
+                }
+                update_socket_props(
+                    engine,
+                    object,
+                    native,
+                    true,
+                    SOCKET_STATE_CONNECTED,
+                );
+                let _ = engine.emit_signal_now(object, "socketConnected", Vec::new());
+                invoke_socket_method(engine, object, "onSocketConnected", Vec::new());
+                changed = true;
+            }
+            SocketEvent::Data(bytes) => {
+                if let Some(parser) = active_parser(engine, object) {
+                    feed_stream_target(engine, registry, parser, &bytes);
+                }
+                changed = true;
+            }
+            SocketEvent::Error { kind, message } => {
+                let connected = {
+                    let mut state = native.borrow_mut();
+                    state.error = message.clone();
+                    state.error_code = kind.code();
+                    state.connected
+                };
+                let _ = engine.set_property(object, "error", QmlValue::String(message));
+                let _ = engine.set_property(
+                    object,
+                    "errorCode",
+                    QmlValue::Number(kind.code() as f64),
+                );
+                let _ = engine.emit_signal(
+                    object,
+                    "error",
+                    vec![QmlValue::Number(kind.code() as f64)],
+                );
+                invoke_socket_method(
+                    engine,
+                    object,
+                    "onSocketError",
+                    vec![QmlValue::Number(kind.code() as f64)],
+                );
+                if !connected {
+                    let old = {
+                        let mut state = native.borrow_mut();
+                        state.target_connected = false;
+                        state.disconnecting = false;
+                        state.connection.take()
+                    };
+                    if let Some(connection) = old {
+                        connection.shutdown();
+                        drop(connection);
+                    }
+                    update_socket_props(
+                        engine,
+                        object,
+                        native,
+                        false,
+                        SOCKET_STATE_UNCONNECTED,
+                    );
+                }
+                changed = true;
+            }
+            SocketEvent::Disconnected => {
+                let (old, was_connected, reconnect) = {
+                    let mut state = native.borrow_mut();
+                    let old = state.connection.take();
+                    let was_connected = state.connected;
+                    let reconnect = state.target_connected && !state.disconnecting;
+                    state.disconnecting = false;
+                    (old, was_connected, reconnect)
+                };
+                if let Some(connection) = old {
+                    drop(connection);
+                }
+                clear_object_parser(registry, engine, object);
+                update_socket_props(
+                    engine,
+                    object,
+                    native,
+                    false,
+                    SOCKET_STATE_UNCONNECTED,
+                );
+                if was_connected {
+                    let _ = engine.emit_signal_now(object, "socketDisconnected", Vec::new());
+                    invoke_socket_method(
+                        engine,
+                        object,
+                        "onSocketDisconnected",
+                        Vec::new(),
+                    );
+                }
+                changed = true;
+                if reconnect {
+                    start_socket_connect(engine, object, native);
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn qml_write_bytes(value: &QmlValue) -> Vec<u8> {
+    match value {
+        QmlValue::String(text) => text.as_bytes().to_vec(),
+        QmlValue::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                QmlValue::Number(value) => Some(*value as u8),
+                _ => None,
+            })
+            .collect(),
+        other => other.to_js_string().into_bytes(),
+    }
+}
+
+fn register_socket_factory(
+    engine: &mut Engine,
+    sockets: SocketRegistry,
+    streams: StreamRegistry,
+) {
+    engine.register_native_factory("Socket", move |engine, object| {
+        let native = Rc::new(RefCell::new(SocketNative::new()));
+        sockets.borrow_mut().insert(object, Rc::downgrade(&native));
+        for prop in ["path", "host", "port"] {
+            let native = native.clone();
+            engine.register_native_property_listener(
+                object,
+                prop,
+                move |engine, object, _name, _value| {
+                    let (handling, should_connect) = {
+                        let state = native.borrow();
+                        (
+                            state.handling,
+                            state.target_connected && state.connection.is_none(),
+                        )
+                    };
+                    if handling {
+                        return;
+                    }
+                    refresh_socket_target(engine, object, &native);
+                    if should_connect {
+                        start_socket_connect(engine, object, &native);
+                    }
+                },
+            );
+        }
+        {
+            let native = native.clone();
+            engine.register_native_property_listener(
+                object,
+                "connected",
+                move |engine, object, _name, value| {
+                    let want = value.is_truthy();
+                    let handling = native.borrow().handling;
+                    if handling {
+                        return;
+                    }
+                    if want {
+                        native.borrow_mut().target_connected = true;
+                        let has_connection = native.borrow().connection.is_some();
+                        if !has_connection {
+                            let started = start_socket_connect(engine, object, &native);
+                            if !started {
+                                if let Ok(mut state) = native.try_borrow_mut() {
+                                    state.handling = true;
+                                }
+                                let _ = engine.set_property(
+                                    object,
+                                    "connected",
+                                    QmlValue::Bool(false),
+                                );
+                                if let Ok(mut state) = native.try_borrow_mut() {
+                                    state.handling = false;
+                                }
+                            }
+                        } else if !native.borrow().connected {
+                            if let Ok(mut state) = native.try_borrow_mut() {
+                                state.handling = true;
+                            }
+                            let _ = engine.set_property(
+                                object,
+                                "connected",
+                                QmlValue::Bool(false),
+                            );
+                            if let Ok(mut state) = native.try_borrow_mut() {
+                                state.handling = false;
+                            }
+                        }
+                    } else {
+                        {
+                            let mut state = native.borrow_mut();
+                            state.target_connected = false;
+                        }
+                        let has_connection =
+                            native.borrow().connection.is_some();
+                        let was_connected = native.borrow().connected;
+                        if has_connection {
+                            if let Some(connection) = native.borrow().connection.as_ref() {
+                                connection.shutdown();
+                            }
+                            {
+                                let mut state = native.borrow_mut();
+                                state.disconnecting = true;
+                            }
+                            update_socket_props(
+                                engine,
+                                object,
+                                &native,
+                                was_connected,
+                                SOCKET_STATE_CLOSING,
+                            );
+                        } else {
+                            update_socket_props(
+                                engine,
+                                object,
+                                &native,
+                                false,
+                                SOCKET_STATE_UNCONNECTED,
+                            );
+                            if was_connected {
+                                invoke_socket_method(
+                                    engine,
+                                    object,
+                                    "onSocketDisconnected",
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                },
+            );
+        }
+        {
+            engine.register_native_property_listener(
+                object,
+                "parser",
+                move |engine, object, _name, _value| {
+                    let _ = engine.emit_signal_now(object, "readerChanged", Vec::new());
+                },
+            );
+        }
+        {
+            let native = native.clone();
+            engine.register_native_method(object, "write", move |_engine, _object, args| {
+                let data = args.first().map(qml_write_bytes).unwrap_or_default();
+                let state = native.borrow();
+                if state.connected {
+                    if let Some(connection) = state.connection.as_ref() {
+                        let _ = connection.write(&data);
+                    }
+                }
+                Ok(QmlValue::Undefined)
+            });
+        }
+        {
+            let native = native.clone();
+            engine.register_native_method(object, "flush", move |_engine, _object, _args| {
+                let state = native.borrow();
+                if state.connected {
+                    if let Some(connection) = state.connection.as_ref() {
+                        let _ = connection.flush();
+                    }
+                }
+                Ok(QmlValue::Undefined)
+            });
+        }
+        {
+            let native = native.clone();
+            let streams = streams.clone();
+            engine.register_native_method(
+                object,
+                "waitForConnected",
+                move |engine, object, args| {
+                    let timeout_ms = args
+                        .first()
+                        .and_then(|value| match value {
+                            QmlValue::Number(number) => Some(*number),
+                            _ => value.to_js_string().trim().parse::<f64>().ok(),
+                        })
+                        .unwrap_or(5000.0)
+                        .max(0.0);
+                    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+                    native.borrow_mut().target_connected = true;
+                    let already = native.borrow().connection.is_some();
+                    if !already {
+                        start_socket_connect(engine, object, &native);
+                    }
+                    loop {
+                        poll_socket(engine, object, &native, &streams);
+                        let (connected, has_connection, target) = {
+                            let state = native.borrow();
+                            (state.connected, state.connection.is_some(), state.target_connected)
+                        };
+                        if connected {
+                            return Ok(QmlValue::Bool(true));
+                        }
+                        if !has_connection && !target {
+                            return Ok(QmlValue::Bool(false));
+                        }
+                        if Instant::now() >= deadline {
+                            return Ok(QmlValue::Bool(false));
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                },
+            );
+        }
+        for method in ["onSocketConnected", "onSocketDisconnected", "onSocketError"] {
+            engine.register_native_method(object, method, |_engine, _object, _args| {
+                Ok(QmlValue::Undefined)
+            });
+        }
+        {
+            let native = native.clone();
+            let sockets = sockets.clone();
+            engine.register_native_destroy_hook(object, move |_engine, object| {
+                let connection = native.borrow_mut().connection.take();
+                if let Some(connection) = connection {
+                    connection.shutdown();
+                    drop(connection);
+                }
+                sockets.borrow_mut().remove(&object);
+            });
+        }
+    });
+}
+
+struct ServerNative {
+    handling: bool,
+    active_target: bool,
+    path: String,
+    handler: Option<ObjectId>,
+    server: Option<SocketServerHandle>,
+    sockets: Vec<ObjectId>,
+    bind_failed: bool,
+    last_bind_attempt: Option<Instant>,
+}
+
+impl ServerNative {
+    fn new() -> Self {
+        Self {
+            handling: false,
+            active_target: false,
+            path: String::new(),
+            handler: None,
+            server: None,
+            sockets: Vec::new(),
+            bind_failed: false,
+            last_bind_attempt: None,
+        }
+    }
+}
+
+type ServerRegistry = Rc<RefCell<HashMap<ObjectId, Weak<RefCell<ServerNative>>>>>;
+
+fn set_server_active_prop(
+    engine: &mut Engine,
+    object: ObjectId,
+    native: &Rc<RefCell<ServerNative>>,
+    active: bool,
+    emit_status: bool,
+) {
+    let current = engine
+        .get_property(object, "active")
+        .map(|value| value.is_truthy())
+        .unwrap_or(false);
+    if let Ok(mut state) = native.try_borrow_mut() {
+        state.handling = true;
+    }
+    if current != active {
+        let _ = engine.set_property(object, "active", QmlValue::Bool(active));
+    }
+    if let Ok(mut state) = native.try_borrow_mut() {
+        state.handling = false;
+    }
+    if emit_status {
+        let _ = engine.emit_signal(object, "activeStatusChanged", Vec::new());
+    }
+}
+
+fn stop_server_native(
+    engine: &mut Engine,
+    object: ObjectId,
+    native: &Rc<RefCell<ServerNative>>,
+) {
+    let (was_active, server, sockets) = {
+        let mut state = native.borrow_mut();
+        let was_active = state.server.is_some();
+        let sockets = std::mem::take(&mut state.sockets);
+        let server = state.server.take();
+        state.bind_failed = false;
+        state.last_bind_attempt = None;
+        (was_active, server, sockets)
+    };
+    drop(server);
+    for socket in sockets {
+        if engine.object(socket).is_some() {
+            engine.destroy_object(socket);
+        }
+    }
+    if was_active {
+        set_server_active_prop(engine, object, native, false, true);
+    } else {
+        set_server_active_prop(engine, object, native, false, false);
+    }
+}
+
+fn try_start_server(
+    engine: &mut Engine,
+    object: ObjectId,
+    native: &Rc<RefCell<ServerNative>>,
+) -> bool {
+    let (path, handler) = {
+        let state = native.borrow();
+        (state.path.clone(), state.handler)
+    };
+    if path.is_empty() || handler.map(|id| engine.object(id).is_some()) != Some(true) {
+        return false;
+    }
+    match SocketServerHandle::bind(&path) {
+        Ok(server) => {
+            {
+                let mut state = native.borrow_mut();
+                state.server = Some(server);
+                state.bind_failed = false;
+                state.last_bind_attempt = None;
+            }
+            set_server_active_prop(engine, object, native, true, true);
+            true
+        }
+        Err(_) => {
+            let mut state = native.borrow_mut();
+            state.bind_failed = true;
+            state.last_bind_attempt = Some(Instant::now());
+            drop(state);
+            set_server_active_prop(engine, object, native, false, true);
+            false
+        }
+    }
+}
+
+fn sync_server(
+    engine: &mut Engine,
+    object: ObjectId,
+    native: &Rc<RefCell<ServerNative>>,
+    sockets: &SocketRegistry,
+    streams: &StreamRegistry,
+) {
+    if engine.object(object).is_none() {
+        return;
+    }
+    if native.borrow().handling {
+        return;
+    }
+    let path = read_string_prop(engine, object, "path");
+    let handler = engine
+        .get_property(object, "handler")
+        .ok()
+        .and_then(|value| value.as_object())
+        .filter(|id| engine.object(*id).is_some());
+    {
+        let mut state = native.borrow_mut();
+        state.path = path;
+        if state.handler != handler {
+            state.handler = handler;
+        }
+        if !state.active_target && state.server.is_some() {
+            drop(state);
+            stop_server_native(engine, object, native);
+            return;
+        }
+        if state.active_target && state.server.is_none() {
+            let ready = !state.path.is_empty() && state.handler.is_some();
+            if !ready {
+                drop(state);
+                set_server_active_prop(engine, object, native, false, false);
+                return;
+            }
+            let retry = state
+                .last_bind_attempt
+                .map(|at| at.elapsed() >= Duration::from_millis(10))
+                .unwrap_or(true);
+            if !state.bind_failed || retry {
+                drop(state);
+                try_start_server(engine, object, native);
+            }
+        }
+    }
+    poll_server(engine, object, native, sockets, streams);
+}
+
+fn poll_server(
+    engine: &mut Engine,
+    object: ObjectId,
+    native: &Rc<RefCell<ServerNative>>,
+    sockets: &SocketRegistry,
+    streams: &StreamRegistry,
+) {
+    if engine.object(object).is_none() {
+        return;
+    }
+    let events = {
+        let state = native.borrow();
+        let mut events = Vec::new();
+        if let Some(server) = state.server.as_ref() {
+            while let Some(event) = server.try_recv() {
+                events.push(event);
+            }
+        }
+        events
+    };
+    for event in events {
+        match event {
+            ServerEvent::Connection(accepted) => {
+                handle_server_connection(engine, object, native, accepted, sockets, streams);
+            }
+            ServerEvent::Error(_) => {}
+        }
+    }
+    let mut state = native.borrow_mut();
+    state.sockets.retain(|id| engine.object(*id).is_some());
+}
+
+fn attach_server_socket(
+    engine: &mut Engine,
+    socket_object: ObjectId,
+    native: &Rc<RefCell<SocketNative>>,
+    accepted: AcceptedStream,
+) {
+    let connection = SocketConnection::from_accepted(accepted);
+    let old = {
+        let mut state = native.borrow_mut();
+        state.target_connected = true;
+        state.disconnecting = false;
+        state.error.clear();
+        state.error_code = -1;
+        state.connection.replace(connection)
+    };
+    if let Some(old) = old {
+        old.shutdown();
+        drop(old);
+    }
+    update_socket_props(
+        engine,
+        socket_object,
+        native,
+        true,
+        SOCKET_STATE_CONNECTED,
+    );
+    let _ = engine.emit_signal_now(socket_object, "socketConnected", Vec::new());
+    invoke_socket_method(engine, socket_object, "onSocketConnected", Vec::new());
+}
+
+fn handle_server_connection(
+    engine: &mut Engine,
+    server_object: ObjectId,
+    native: &Rc<RefCell<ServerNative>>,
+    accepted: AcceptedStream,
+    sockets: &SocketRegistry,
+    _streams: &StreamRegistry,
+) {
+    let handler = engine
+        .get_property(server_object, "handler")
+        .ok()
+        .and_then(|value| value.as_object())
+        .filter(|id| engine.object(*id).is_some())
+        .or_else(|| native.borrow().handler);
+    let Some(handler) = handler else {
+        drop(accepted);
+        return;
+    };
+    let socket_object = match engine.type_name(handler) {
+        Some("Component") => {
+            match engine.create_object_from_component(handler, Some(server_object), None) {
+                Ok(created) if engine.type_name(created) == Some("Socket") => created,
+                Ok(created) => {
+                    engine.destroy_object(created);
+                    drop(accepted);
+                    return;
+                }
+                Err(_error) => {
+                    drop(accepted);
+                    return;
+                }
+            }
+        }
+        Some("Socket") => {
+            let weak = sockets.borrow().get(&handler).cloned();
+            let available = weak
+                .and_then(|weak| weak.upgrade())
+                .map(|native| {
+                    let state = native.borrow();
+                    state.connection.is_none() && !state.connected
+                })
+                .unwrap_or(false);
+            if available {
+                handler
+            } else {
+                engine.create_object("Socket", Some(server_object))
+            }
+        }
+        _ => {
+            drop(accepted);
+            return;
+        }
+    };
+    let socket_native = sockets
+        .borrow()
+        .get(&socket_object)
+        .and_then(|weak| weak.upgrade());
+    let Some(socket_native) = socket_native else {
+        engine.destroy_object(socket_object);
+        drop(accepted);
+        return;
+    };
+    {
+        let mut state = native.borrow_mut();
+        if !state.sockets.contains(&socket_object) {
+            state.sockets.push(socket_object);
+        }
+    }
+    attach_server_socket(engine, socket_object, &socket_native, accepted);
+    let _ = engine.emit_signal_now(
+        server_object,
+        "newConnection",
+        vec![QmlValue::Object(socket_object)],
+    );
+    if engine.function_def(server_object, "onNewConnection").is_some() {
+        let _ = engine.invoke(server_object, "onNewConnection", Vec::new());
+    }
+}
+
+fn register_socket_server_factory(
+    engine: &mut Engine,
+    servers: ServerRegistry,
+    sockets: SocketRegistry,
+    streams: StreamRegistry,
+) {
+    engine.register_native_factory("SocketServer", move |engine, object| {
+        let native = Rc::new(RefCell::new(ServerNative::new()));
+        servers.borrow_mut().insert(object, Rc::downgrade(&native));
+        for prop in ["active", "path", "handler"] {
+            let native = native.clone();
+            let sockets = sockets.clone();
+            let streams = streams.clone();
+            engine.register_native_property_listener(
+                object,
+                prop,
+                move |engine, object, name, value| {
+                    if native.borrow().handling {
+                        return;
+                    }
+                    if name == "active" {
+                        native.borrow_mut().active_target = value.is_truthy();
+                    }
+                    sync_server(engine, object, &native, &sockets, &streams);
+                },
+            );
+        }
+        {
+            let native = native.clone();
+            let sockets = sockets.clone();
+            let streams = streams.clone();
+            engine.register_native_method(object, "listen", move |engine, object, _args| {
+                native.borrow_mut().active_target = true;
+                sync_server(engine, object, &native, &sockets, &streams);
+                let active = engine
+                    .get_property(object, "active")
+                    .map(|value| value.is_truthy())
+                    .unwrap_or(false);
+                Ok(QmlValue::Bool(active))
+            });
+        }
+        {
+            let native = native.clone();
+            let sockets = sockets.clone();
+            let streams = streams.clone();
+            engine.register_native_method(object, "onNewConnection", move |engine, object, _args| {
+                poll_server(engine, object, &native, &sockets, &streams);
+                Ok(QmlValue::Undefined)
+            });
+        }
+        {
+            let native = native.clone();
+            let servers = servers.clone();
+            engine.register_native_destroy_hook(object, move |engine, object| {
+                stop_server_native(engine, object, &native);
+                let mut state = native.borrow_mut();
+                state.handler = None;
+                drop(state);
+                servers.borrow_mut().remove(&object);
+            });
+        }
+    });
+}
+
+fn sync_datastream_parsers(engine: &mut Engine, registry: &StreamRegistry) {
+    let ids: Vec<ObjectId> = registry
+        .borrow()
+        .iter()
+        .filter_map(|(id, entry)| {
+            matches!(entry, StreamEntry::DataStream { .. }).then_some(*id)
+        })
+        .collect();
+    for id in ids {
+        if engine.object(id).is_some() {
+            let _ = sync_datastream_parser(engine, registry, id);
+        }
+    }
+}
+
 pub(crate) fn register_io_hooks(engine: &mut Engine, shared: SharedState) {
     let files: FileViewRegistry = Rc::new(RefCell::new(Vec::new()));
     let watch_hub = Rc::new(FileWatchHub::new());
     register_fileview_factory(engine, shared.clone(), files.clone(), watch_hub.clone());
+    let streams: StreamRegistry = Rc::new(RefCell::new(HashMap::new()));
+    register_stream_factory(engine, streams.clone());
+    let sockets: SocketRegistry = Rc::new(RefCell::new(HashMap::new()));
+    register_socket_factory(engine, sockets.clone(), streams.clone());
+    let servers: ServerRegistry = Rc::new(RefCell::new(HashMap::new()));
+    register_socket_server_factory(
+        engine,
+        servers.clone(),
+        sockets.clone(),
+        streams.clone(),
+    );
+    {
+        let registry = streams.clone();
+        engine.register_native_global_destroy_hook(move |_engine, object| {
+            registry.borrow_mut().remove(&object);
+        });
+    }
     let processes: ProcessRegistry = Rc::new(RefCell::new(Vec::new()));
-    register_process_factory(engine, shared.clone(), processes.clone());
+    register_process_factory(engine, shared.clone(), processes.clone(), streams.clone());
+    let flush_streams = streams.clone();
+    let flush_sockets = sockets.clone();
+    let flush_servers = servers.clone();
     engine.register_native_flush_hook(move |engine| {
+        sync_datastream_parsers(engine, &flush_streams);
+        let socket_entries: Vec<(ObjectId, Rc<RefCell<SocketNative>>)> = {
+            let mut registry = flush_sockets.borrow_mut();
+            registry.retain(|_, weak| weak.upgrade().is_some());
+            registry
+                .iter()
+                .filter_map(|(object, weak)| weak.upgrade().map(|native| (*object, native)))
+                .collect()
+        };
+        for (object, native) in socket_entries {
+            poll_socket(engine, object, &native, &flush_streams);
+        }
+        let server_entries: Vec<(ObjectId, Rc<RefCell<ServerNative>>)> = {
+            let mut registry = flush_servers.borrow_mut();
+            registry.retain(|_, weak| weak.upgrade().is_some());
+            registry
+                .iter()
+                .filter_map(|(object, weak)| weak.upgrade().map(|native| (*object, native)))
+                .collect()
+        };
+        for (object, native) in server_entries {
+            sync_server(
+                engine,
+                object,
+                &native,
+                &flush_sockets,
+                &flush_streams,
+            );
+        }
         let file_entries: Vec<(ObjectId, Rc<RefCell<FileNative>>)> = {
             let mut registry = files.borrow_mut();
             registry.retain(|(_, weak)| weak.upgrade().is_some());
@@ -1811,7 +3011,7 @@ pub(crate) fn register_io_hooks(engine: &mut Engine, shared: SharedState) {
                 .collect()
         };
         for (object, native) in entries {
-            poll_process(engine, object, &native);
+            poll_process(engine, object, &native, &flush_streams);
         }
     });
     register_raw_level_factory(engine, shared);

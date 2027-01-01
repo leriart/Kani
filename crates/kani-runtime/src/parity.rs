@@ -1914,23 +1914,52 @@ fn parity_io_hooks(engine: &mut Engine, _shared: SharedState) {
         add_prop(meta, "objectName", PropertyKind::String, QmlValue::String(String::new()), false);
     });
     mutate_type(engine, "Socket", |meta| {
-        add_prop(meta, "connected", PropertyKind::Bool, QmlValue::Bool(false), true);
+        add_prop(meta, "connected", PropertyKind::Bool, QmlValue::Bool(false), false);
         add_prop(meta, "path", PropertyKind::String, QmlValue::String(String::new()), false);
-        for s in ["connectionStateChanged", "error", "pathChanged"] {
+        add_prop(meta, "host", PropertyKind::String, QmlValue::String(String::new()), false);
+        add_prop(meta, "port", PropertyKind::Int, QmlValue::Number(0.0), false);
+        add_prop(meta, "connectionState", PropertyKind::Int, QmlValue::Number(0.0), true);
+        add_prop(meta, "error", PropertyKind::String, QmlValue::String(String::new()), true);
+        add_prop(meta, "errorCode", PropertyKind::Int, QmlValue::Number(-1.0), true);
+        add_prop(meta, "parser", PropertyKind::Var, QmlValue::Undefined, false);
+        for s in [
+            "connectionStateChanged",
+            "error",
+            "pathChanged",
+            "readerChanged",
+            "socketConnected",
+            "socketDisconnected",
+        ] {
             ensure_signal(meta, s);
         }
-        for m in ["flush", "onSocketConnected", "onSocketDisconnected", "write"] {
+        ensure_signal_param(meta, "error", "error");
+        for m in [
+            "flush",
+            "onSocketConnected",
+            "onSocketDisconnected",
+            "onSocketError",
+            "waitForConnected",
+            "write",
+        ] {
             ensure_method(meta, m);
         }
     });
     mutate_type(engine, "SocketServer", |meta| {
-        add_prop(meta, "active", PropertyKind::Bool, QmlValue::Bool(false), true);
+        add_prop(meta, "active", PropertyKind::Bool, QmlValue::Bool(false), false);
         add_prop(meta, "handler", PropertyKind::Var, QmlValue::Null, false);
         add_prop(meta, "path", PropertyKind::String, QmlValue::String(String::new()), false);
-        for s in ["activeStatusChanged", "handlerChanged", "pathChanged"] {
+        for s in [
+            "activeStatusChanged",
+            "handlerChanged",
+            "pathChanged",
+            "newConnection",
+        ] {
             ensure_signal(meta, s);
         }
-        ensure_method(meta, "onNewConnection");
+        ensure_signal_param(meta, "newConnection", "socket");
+        for m in ["listen", "onNewConnection"] {
+            ensure_method(meta, m);
+        }
     });
     mutate_type(engine, "processContext", |meta| {
         add_prop(meta, "clearEnvironment", PropertyKind::Bool, QmlValue::Bool(false), false);
@@ -1974,40 +2003,11 @@ fn parity_io_hooks(engine: &mut Engine, _shared: SharedState) {
     mutate_type(engine, "JsonAdapter", |meta| ensure_method(meta, "onPropertyChanged"));
     mutate_type(engine, "DataStreamParser", |meta| ensure_signal(meta, "read"));
 
-    engine.register_native_factory("DataStream", |engine, object| {
-        for m in ["onBytesAvailable", "onReaderDestroyed"] {
-            engine.register_native_method(object, m, |_e, _o, _a| Ok(QmlValue::Undefined));
-        }
-    });
     engine.register_native_factory("FileViewAdapter", |engine, object| {
         engine.register_native_method(object, "onDataChanged", |_e, _o, _a| Ok(QmlValue::Undefined));
     });
     engine.register_native_factory("JsonAdapter", |engine, object| {
         engine.register_native_method(object, "onPropertyChanged", |_e, _o, _a| Ok(QmlValue::Undefined));
-    });
-    engine.register_native_factory("Process", |engine, object| {
-        for m in [
-            "onErrorOccurred", "onGlobalWorkingDirectoryChanged", "onStarted",
-            "onStderrParserDestroyed", "onStderrReadyRead", "onStdoutParserDestroyed",
-            "onStdoutReadyRead",
-        ] {
-            engine.register_native_method(object, m, |_e, _o, _a| Ok(QmlValue::Undefined));
-        }
-    });
-    engine.register_native_factory("Socket", |engine, object| {
-        for m in ["flush", "write", "onSocketConnected", "onSocketDisconnected"] {
-            let method_name = m.to_string();
-            engine.register_native_method(object, m, move |engine, object, _args| {
-                if method_name == "write" {
-                    let _ = engine.set_property(object, "connected", QmlValue::Bool(true));
-                    let _ = engine.emit_signal(object, "connectionStateChanged", Vec::new());
-                }
-                Ok(QmlValue::Undefined)
-            });
-        }
-    });
-    engine.register_native_factory("SocketServer", |engine, object| {
-        engine.register_native_method(object, "onNewConnection", |_e, _o, _a| Ok(QmlValue::Undefined));
     });
     engine.register_native_factory("FileViewInternal", |engine, object| {
         for m in [
@@ -2052,6 +2052,19 @@ fn ensure_signal(meta: &mut qml_runtime::TypeMetadata, name: &str) {
         meta.signals.push(qml_runtime::SignalMeta {
             name: name.to_string(),
             params: Vec::new(),
+        });
+    }
+}
+
+fn ensure_signal_param(meta: &mut qml_runtime::TypeMetadata, name: &str, param: &str) {
+    if let Some(signal) = meta.signals.iter_mut().find(|s| s.name == name) {
+        if signal.params.is_empty() {
+            signal.params.push(param.to_string());
+        }
+    } else {
+        meta.signals.push(qml_runtime::SignalMeta {
+            name: name.to_string(),
+            params: vec![param.to_string()],
         });
     }
 }
