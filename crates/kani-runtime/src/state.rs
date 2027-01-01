@@ -2,11 +2,13 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 use kani_shell::media::MediaBackend;
 
@@ -533,13 +535,42 @@ struct MeasuredMediaInfo {
     height: u32,
     has_video: bool,
     has_audio: bool,
+    frame_ms: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
+struct FileDecoder {
+    child: Child,
+    stdout: ChildStdout,
+    stderr: Arc<Mutex<String>>,
+    stderr_join: Option<JoinHandle<()>>,
+    next_pos_ms: f64,
+}
+
+impl std::fmt::Debug for FileDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileDecoder")
+            .field("next_pos_ms", &self.next_pos_ms)
+            .finish()
+    }
+}
+
+impl Drop for FileDecoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(join) = self.stderr_join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[derive(Debug)]
 struct FileMedia {
     input: String,
     info: MeasuredMediaInfo,
     static_media: bool,
+    decoder: Option<FileDecoder>,
+    static_frame: Option<LiveVideoFrame>,
 }
 
 #[derive(Debug)]
@@ -612,6 +643,23 @@ fn parse_probe_seconds_ms(raw: &str) -> Option<u64> {
 }
 
 fn parse_probe_flat(text: &str) -> Option<MeasuredMediaInfo> {
+    fn parse_rate(raw: &str) -> Option<f64> {
+        let raw = raw.trim().trim_matches('"');
+        if raw.is_empty() {
+            return None;
+        }
+        let value = if let Some((num, den)) = raw.split_once('/') {
+            let num: f64 = num.parse().ok()?;
+            let den: f64 = den.parse().ok()?;
+            if den <= 0.0 {
+                return None;
+            }
+            num / den
+        } else {
+            raw.parse().ok()?
+        };
+        (value.is_finite() && value > 0.0).then_some(value)
+    }
     #[derive(Default)]
     struct Stream {
         codec_type: String,
@@ -620,6 +668,7 @@ fn parse_probe_flat(text: &str) -> Option<MeasuredMediaInfo> {
         duration_ms: Option<u64>,
         attached_pic: bool,
         title: Option<String>,
+        fps: Option<f64>,
     }
     let mut streams: BTreeMap<u32, Stream> = BTreeMap::new();
     let mut format_duration = None;
@@ -645,6 +694,11 @@ fn parse_probe_flat(text: &str) -> Option<MeasuredMediaInfo> {
                 "height" => stream.height = value.parse().unwrap_or(0),
                 "duration" => stream.duration_ms = parse_probe_seconds_ms(&value),
                 "disposition.attached_pic" => stream.attached_pic = value.trim() == "1",
+                "avg_frame_rate" | "r_frame_rate" => {
+                    if stream.fps.is_none() {
+                        stream.fps = parse_rate(&value);
+                    }
+                }
                 "tags.title" => {
                     if !value.is_empty() {
                         stream.title = Some(value);
@@ -684,12 +738,17 @@ fn parse_probe_flat(text: &str) -> Option<MeasuredMediaInfo> {
         .or_else(|| video.and_then(|s| s.duration_ms))
         .or_else(|| streams.values().find_map(|s| s.duration_ms));
     let _ = format_title;
+    let frame_ms = video
+        .and_then(|stream| stream.fps)
+        .filter(|fps| fps.is_finite() && *fps > 0.0)
+        .map(|fps| 1000.0 / fps);
     Some(MeasuredMediaInfo {
         duration_ms,
         width,
         height,
         has_video,
         has_audio,
+        frame_ms,
     })
 }
 
@@ -728,6 +787,7 @@ fn load_media_source(
             height: info.height,
             has_video: info.has_video,
             has_audio: info.has_audio,
+            frame_ms: None,
         };
         return Ok((LoadedMedia::Test(backend), measured));
     }
@@ -737,6 +797,8 @@ fn load_media_source(
         input,
         info: info.clone(),
         static_media,
+        decoder: None,
+        static_frame: None,
     };
     Ok((LoadedMedia::File(media), info))
 }
@@ -798,6 +860,163 @@ fn decode_ffmpeg_frame(
     })
 }
 
+fn drain_file_stderr(stderr: &mut std::process::ChildStderr, buf: Arc<Mutex<String>>) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Ok(mut text) = buf.lock() {
+                    if text.len() < 16 * 1024 {
+                        text.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+impl FileMedia {
+    fn spawn_decoder(&self, start_ms: u64) -> Result<FileDecoder, String> {
+        let mut command = Command::new("ffmpeg");
+        command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        if start_ms > 0 {
+            let secs = start_ms / 1000;
+            let ms = start_ms % 1000;
+            command.args(["-ss", &format!("{secs}.{ms:03}")]);
+        }
+        command.args(["-noautorotate", "-i", &self.input]);
+        command.args([
+            "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "rgba",
+            "-flush_packets", "1", "pipe:1",
+        ]);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|err| format!("failed to spawn ffmpeg: {err}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ffmpeg stdout pipe unavailable".to_string())?;
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_join = child.stderr.take().and_then(|mut stderr| {
+            let buf = Arc::clone(&stderr_buf);
+            std::thread::Builder::new()
+                .name("kani-runtime-ffmpeg-stderr".into())
+                .spawn(move || drain_file_stderr(&mut stderr, buf))
+                .ok()
+        });
+        Ok(FileDecoder {
+            child,
+            stdout,
+            stderr: stderr_buf,
+            stderr_join,
+            next_pos_ms: start_ms as f64,
+        })
+    }
+
+    fn decode_persistent(&mut self, position_ms: u64) -> Result<LiveVideoFrame, String> {
+        if self.static_media {
+            if let Some(frame) = &self.static_frame {
+                return Ok(frame.clone());
+            }
+            let frame = decode_ffmpeg_frame(self, 0, None)?;
+            self.static_frame = Some(frame.clone());
+            return Ok(frame);
+        }
+        let frame_ms = self.info.frame_ms.unwrap_or(0.0);
+        if !(frame_ms > 0.0) {
+            return decode_ffmpeg_frame(self, position_ms, None);
+        }
+        let expected = (self.info.width as usize)
+            .checked_mul(self.info.height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| "frame dimensions overflow".to_string())?;
+        if expected == 0 || expected > 512 * 1024 * 1024 {
+            return Err("invalid frame dimensions".into());
+        }
+        let read = |decoder: &mut FileDecoder| -> std::io::Result<Vec<u8>> {
+            let mut pixels = vec![0u8; expected];
+            decoder.stdout.read_exact(&mut pixels)?;
+            Ok(pixels)
+        };
+        let exited = self
+            .decoder
+            .as_mut()
+            .and_then(|d| d.child.try_wait().ok())
+            .map(|status| status.is_some())
+            .unwrap_or(false);
+        if exited {
+            self.decoder = None;
+        }
+        if let Some(decoder) = self.decoder.as_mut() {
+            let delta = position_ms as f64 - decoder.next_pos_ms;
+            if delta >= -1.0 && delta <= frame_ms * 120.0 {
+                let steps = if delta <= 0.0 {
+                    0usize
+                } else {
+                    (delta / frame_ms).floor() as usize
+                };
+                let mut failed = false;
+                for _ in 0..steps {
+                    if read(decoder).is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                if !failed {
+                    match read(decoder) {
+                        Ok(pixels) => {
+                            decoder.next_pos_ms += (steps as f64 + 1.0) * frame_ms;
+                            return Ok(LiveVideoFrame {
+                                width: self.info.width,
+                                height: self.info.height,
+                                rgba: pixels,
+                                sequence: 0,
+                            });
+                        }
+                        Err(_) => failed = true,
+                    }
+                }
+                let _ = failed;
+            }
+        }
+        self.decoder = None;
+        let mut decoder = self.spawn_decoder(position_ms)?;
+        let pixels = match read(&mut decoder) {
+            Ok(pixels) => pixels,
+            Err(err) => {
+                let stderr = decoder
+                    .stderr
+                    .lock()
+                    .map(|text| text.clone())
+                    .unwrap_or_default();
+                self.decoder = None;
+                return Err(format!(
+                    "failed to read ffmpeg frame: {err}{}",
+                    if stderr.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", stderr.trim())
+                    }
+                ));
+            }
+        };
+        decoder.next_pos_ms = position_ms as f64 + frame_ms;
+        self.decoder = Some(decoder);
+        Ok(LiveVideoFrame {
+            width: self.info.width,
+            height: self.info.height,
+            rgba: pixels,
+            sequence: 0,
+        })
+    }
+}
+
 impl LoadedMedia {
     fn decode_at(&mut self, position_ms: u64) -> Result<LiveVideoFrame, String> {
         match self {
@@ -811,7 +1030,7 @@ impl LoadedMedia {
                     sequence: 0,
                 })
             }
-            LoadedMedia::File(file) => decode_ffmpeg_frame(file, position_ms, None),
+            LoadedMedia::File(file) => file.decode_persistent(position_ms),
         }
     }
 
@@ -946,6 +1165,7 @@ pub(crate) struct PlayerState {
     pub(crate) frame_seq: u64,
     pub(crate) frame_width: u32,
     pub(crate) frame_height: u32,
+    frame_ms: Option<f64>,
     last_decoded_position: Option<u64>,
     pub(crate) video_output: Option<ObjectId>,
 }
@@ -974,6 +1194,7 @@ impl PlayerState {
             frame_seq: 0,
             frame_width: 0,
             frame_height: 0,
+            frame_ms: None,
             last_decoded_position: None,
             video_output: None,
         }
@@ -992,6 +1213,7 @@ impl PlayerState {
         self.error_string.clear();
         self.frame_width = 0;
         self.frame_height = 0;
+        self.frame_ms = None;
         self.last_decoded_position = None;
         clear_live_frame_slot(self.frame_slot);
         self.media_status = 1; // LoadingMedia
@@ -1023,6 +1245,7 @@ impl PlayerState {
                 self.has_audio = info.has_audio;
                 self.frame_width = info.width;
                 self.frame_height = info.height;
+                self.frame_ms = info.frame_ms;
                 self.media = Some(media);
                 self.media_status = 2; // LoadedMedia
                 self.status = 2;
@@ -1069,6 +1292,14 @@ impl PlayerState {
             return None;
         }
         let pos = self.position_ms;
+        if let (Some(last), Some(frame_ms)) = (self.last_decoded_position, self.frame_ms) {
+            if frame_ms > 0.0
+                && (last as f64 / frame_ms).floor() == (pos as f64 / frame_ms).floor()
+            {
+                self.last_decoded_position = Some(pos);
+                return None;
+            }
+        }
         let frame = match self.media.as_mut() {
             Some(media) => match media.decode_at(pos) {
                 Ok(frame) => frame,

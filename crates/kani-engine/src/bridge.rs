@@ -2423,8 +2423,6 @@ fn is_non_visual_type(type_name: &str) -> bool {
             | "PathQuad"
             | "layer"
             | "MediaPlayer"
-            | "VideoOutput"
-            | "VideoFrameRelay"
             | "AudioOutput"
             | "AudioInput"
             | "SoundEffect"

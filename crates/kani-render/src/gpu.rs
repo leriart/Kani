@@ -353,30 +353,116 @@ enum Pending {
 
 enum Command {
     Rects {
-        buffer: wgpu::Buffer,
+        offset: u64,
+        size: u64,
         count: u32,
     },
     Shapes {
-        buffer: wgpu::Buffer,
+        offset: u64,
+        size: u64,
         count: u32,
     },
     Textured {
-        buffer: wgpu::Buffer,
+        offset: u64,
+        size: u64,
         count: u32,
         bind_group: wgpu::BindGroup,
     },
     User {
         pipeline: wgpu::RenderPipeline,
-        #[allow(dead_code)]
-        uniform: wgpu::Buffer,
         bind_group: wgpu::BindGroup,
     },
     Overlay {
         pipeline: wgpu::RenderPipeline,
-        #[allow(dead_code)]
-        buffers: Vec<wgpu::Buffer>,
         bind_groups: Vec<wgpu::BindGroup>,
     },
+}
+
+struct VertexArena {
+    buffer: Option<wgpu::Buffer>,
+    capacity: u64,
+}
+
+impl VertexArena {
+    fn new() -> Self {
+        Self {
+            buffer: None,
+            capacity: 0,
+        }
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8]) -> wgpu::Buffer {
+        let len = data.len() as u64;
+        if self.buffer.is_none() || self.capacity < len {
+            let capacity = len.next_power_of_two().max(4096);
+            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kani-render frame vertices"),
+                size: capacity,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.capacity = capacity;
+        }
+        let buffer = self.buffer.as_ref().expect("arena buffer allocated");
+        queue.write_buffer(buffer, 0, data);
+        buffer.clone()
+    }
+
+    fn clear(&mut self) {
+        self.buffer = None;
+        self.capacity = 0;
+    }
+}
+
+struct UniformSlot {
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LayoutCacheKey {
+    text: String,
+    family: String,
+    font_size_bits: u32,
+    weight: u16,
+    italic: bool,
+    letter_spacing_bits: u32,
+    line_height_bits: Option<u32>,
+    subpixel: bool,
+    rich_text: bool,
+    horizontal: u8,
+    vertical: u8,
+    wrap: u8,
+    elide: u8,
+    max_lines: Option<usize>,
+    max_width_bits: Option<u32>,
+}
+
+const LAYOUT_CACHE_MAX: usize = 512;
+
+fn layout_cache_key(
+    style: &crate::text::TextStyle,
+    text: &str,
+    max_width: Option<f32>,
+    max_lines: Option<usize>,
+) -> LayoutCacheKey {
+    LayoutCacheKey {
+        text: text.to_string(),
+        family: style.font_family.clone(),
+        font_size_bits: style.font_size.to_bits(),
+        weight: style.weight,
+        italic: style.italic,
+        letter_spacing_bits: style.letter_spacing.to_bits(),
+        line_height_bits: style.line_height.map(f32::to_bits),
+        subpixel: style.subpixel,
+        rich_text: style.rich_text,
+        horizontal: style.horizontal_alignment as u8,
+        vertical: style.vertical_alignment as u8,
+        wrap: style.wrap_mode as u8,
+        elide: style.elide as u8,
+        max_lines,
+        max_width_bits: max_width.map(f32::to_bits),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -388,6 +474,8 @@ enum PassTarget {
 struct PassPlan {
     target: PassTarget,
     commands: Vec<Command>,
+    vertex_data: Vec<u8>,
+    vertex_base: u64,
 }
 
 struct PreparedFrame {
@@ -399,6 +487,7 @@ struct PreparedFrame {
 struct PassBuilder {
     commands: Vec<Command>,
     pending: Pending,
+    vertex_data: Vec<u8>,
     buffer_bytes: u64,
 }
 
@@ -407,6 +496,7 @@ impl PassBuilder {
         Self {
             commands: Vec::new(),
             pending: Pending::None,
+            vertex_data: Vec::new(),
             buffer_bytes: 0,
         }
     }
@@ -1092,6 +1182,14 @@ pub struct Renderer {
 
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
+    vertex_arena: VertexArena,
+    vertex_staging: Vec<u8>,
+    effect_uniform_slots: Vec<UniformSlot>,
+    effect_uniform_cursor: usize,
+    user_uniform_slots: Vec<UniformSlot>,
+    user_uniform_cursor: usize,
+    layout_cache: HashMap<LayoutCacheKey, (Arc<crate::text::TextLayout>, u64)>,
+    layout_order: VecDeque<LayoutCacheKey>,
     base: Arc<GpuPipelines>,
     user_pipelines: HashMap<u64, CachedUserPipeline>,
     user_pipeline_order: VecDeque<u64>,
@@ -1122,6 +1220,7 @@ pub struct Renderer {
     skipped_frames: u64,
 
     layers_active: HashMap<u64, LayerTexture>,
+    layer_bind_groups: HashMap<u64, wgpu::BindGroup>,
     layer_pool_max_layers: usize,
     layer_pool_max_bytes: u64,
     max_layer_dimension: u32,
@@ -1286,6 +1385,14 @@ impl Renderer {
             format,
             frame_buffer,
             frame_bind_group,
+            vertex_arena: VertexArena::new(),
+            vertex_staging: Vec::new(),
+            effect_uniform_slots: Vec::new(),
+            effect_uniform_cursor: 0,
+            user_uniform_slots: Vec::new(),
+            user_uniform_cursor: 0,
+            layout_cache: HashMap::new(),
+            layout_order: VecDeque::new(),
             base,
             user_pipelines: HashMap::new(),
             user_pipeline_order: VecDeque::new(),
@@ -1313,6 +1420,7 @@ impl Renderer {
             frame_dirty: true,
             skipped_frames: 0,
             layers_active: HashMap::new(),
+            layer_bind_groups: HashMap::new(),
             layer_pool_max_layers: DEFAULT_LAYER_POOL_MAX_LAYERS,
             layer_pool_max_bytes: DEFAULT_LAYER_POOL_MAX_BYTES,
             max_layer_dimension: DEFAULT_MAX_LAYER_DIMENSION,
@@ -1386,6 +1494,8 @@ impl Renderer {
 
     /// Registers font bytes in the renderer's font store. Returns the face id.
     pub fn register_font_data(&mut self, data: Vec<u8>) -> Option<fontdb::ID> {
+        self.layout_cache.clear();
+        self.layout_order.clear();
         self.fonts.register_font_data(data)
     }
 
@@ -1415,6 +1525,89 @@ impl Renderer {
             .bind_groups
             .insert(self.shared_atlas_format, bg.clone());
         bg
+    }
+
+    /// Returns a bind group for an acquired layer, caching it for the layer's
+    /// lifetime so effect chains do not allocate bind groups every frame.
+    fn layer_bind_group(&mut self, id: LayerId) -> Result<wgpu::BindGroup, RenderError> {
+        if let Some(bg) = self.layer_bind_groups.get(&id.0) {
+            return Ok(bg.clone());
+        }
+        let view = self.layer_view(id)?;
+        let bg = create_texture_bind_group(
+            &self.device,
+            &self.base.texture_layout,
+            &self.base.sampler,
+            &view,
+            "kani-render layer bind group",
+        );
+        self.layer_bind_groups.insert(id.0, bg.clone());
+        Ok(bg)
+    }
+
+    /// Writes one effect uniform block into a persistent per-pass slot and
+    /// returns its bind group. Slots are reused across frames; the cursor is
+    /// reset at each frame boundary so slots referenced by a frame are never
+    /// overwritten before submission.
+    fn effect_uniform_bind_group(&mut self, bytes: &[u8]) -> wgpu::BindGroup {
+        let index = self.effect_uniform_cursor;
+        self.effect_uniform_cursor += 1;
+        if index >= self.effect_uniform_slots.len() {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kani-render effect uniform"),
+                size: 256,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("kani-render effect uniform bind group"),
+                layout: &self.base.effect_uniform_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            self.effect_uniform_slots.push(UniformSlot { buffer, bind_group });
+        }
+        let slot = &self.effect_uniform_slots[index];
+        self.queue.write_buffer(&slot.buffer, 0, bytes);
+        slot.bind_group.clone()
+    }
+
+    /// Owns one reusable uniform buffer + bind group per user shader draw.
+    fn user_uniform_bind_group(&mut self, bytes: &[u8]) -> wgpu::BindGroup {
+        let index = self.user_uniform_cursor;
+        self.user_uniform_cursor += 1;
+        if index >= self.user_uniform_slots.len() {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kani-render user shader uniform"),
+                size: std::mem::size_of::<UserUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("kani-render user shader bind group"),
+                layout: &self.base.user_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.base.user_default_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.base.user_default_sampler),
+                    },
+                ],
+            });
+            self.user_uniform_slots.push(UniformSlot { buffer, bind_group });
+        }
+        let slot = &self.user_uniform_slots[index];
+        self.queue.write_buffer(&slot.buffer, 0, bytes);
+        slot.bind_group.clone()
     }
 
     /// Clears the CPU glyph cache and the shared glyph atlas. Existing atlas
@@ -1682,6 +1875,13 @@ impl Renderer {
         if mode == ReclaimMode::Hidden {
             self.clear_image_cache();
             self.clear_layer_pool();
+            self.vertex_arena.clear();
+            self.vertex_staging = Vec::new();
+            self.effect_uniform_slots.clear();
+            self.user_uniform_slots.clear();
+            self.layer_bind_groups.clear();
+            self.layout_cache.clear();
+            self.layout_order.clear();
         }
         before.saturating_sub(self.cached_bytes())
     }
@@ -2002,6 +2202,7 @@ impl Renderer {
         let Some(layer) = self.layers_active.remove(&id.0) else {
             return false;
         };
+        self.layer_bind_groups.remove(&id.0);
         let mut pool = self
             .shared
             .inner
@@ -2181,8 +2382,27 @@ impl Renderer {
             }
         }
         let _ = self.poll_shader_reloads();
+        self.effect_uniform_cursor = 0;
+        self.user_uniform_cursor = 0;
         let resolved = scene.resolve();
-        let prepared = self.prepare_frame(&resolved, width, height)?;
+        let mut prepared = self.prepare_frame(&resolved, width, height)?;
+
+        // Pack every pass's vertex batches into one reusable GPU buffer and
+        // upload it with a single write_buffer call per frame.
+        let mut vertex_data = std::mem::take(&mut self.vertex_staging);
+        vertex_data.clear();
+        for pass in &mut prepared.passes {
+            align4(&mut vertex_data);
+            pass.vertex_base = vertex_data.len() as u64;
+            vertex_data.extend_from_slice(&pass.vertex_data);
+            pass.vertex_data.clear();
+        }
+        let vertex_buffer = if vertex_data.is_empty() {
+            None
+        } else {
+            Some(self.vertex_arena.upload(&self.device, &self.queue, &vertex_data))
+        };
+        self.vertex_staging = vertex_data;
 
         // Upload shared glyph atlas if any new glyphs were packed.
         {
@@ -2265,35 +2485,42 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            let vertex_base = pass_plan.vertex_base;
             for command in &pass_plan.commands {
+                let slice = |offset: u64, size: u64| {
+                    let b = vertex_buffer
+                        .as_ref()
+                        .expect("vertex commands require arena buffer");
+                    b.slice((vertex_base + offset)..(vertex_base + offset + size))
+                };
                 match command {
-                    Command::Rects { buffer, count } => {
+                    Command::Rects { offset, size, count } => {
                         pass.set_pipeline(&self.base.rect_pipeline);
                         pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.set_vertex_buffer(0, slice(*offset, *size));
                         pass.draw(0..4, 0..*count);
                     }
-                    Command::Shapes { buffer, count } => {
+                    Command::Shapes { offset, size, count } => {
                         pass.set_pipeline(&self.base.shape_pipeline);
                         pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.set_vertex_buffer(0, slice(*offset, *size));
                         pass.draw(0..*count, 0..1);
                     }
                     Command::Textured {
-                        buffer,
+                        offset,
+                        size,
                         count,
                         bind_group,
                     } => {
                         pass.set_pipeline(&self.base.quad_pipeline);
                         pass.set_bind_group(0, &self.frame_bind_group, &[]);
                         pass.set_bind_group(1, bind_group, &[]);
-                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.set_vertex_buffer(0, slice(*offset, *size));
                         pass.draw(0..4, 0..*count);
                     }
                     Command::User {
                         pipeline,
                         bind_group,
-                        ..
                     } => {
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(0, bind_group, &[]);
@@ -2302,7 +2529,6 @@ impl Renderer {
                     Command::Overlay {
                         pipeline,
                         bind_groups,
-                        ..
                     } => {
                         pass.set_pipeline(pipeline);
                         for (slot, group) in bind_groups.iter().enumerate() {
@@ -2431,15 +2657,17 @@ impl Renderer {
             index = end;
         }
         flush_pending(
-            &self.device,
-            &mut builder.pending,
-            &mut builder.commands,
-            &mut builder.buffer_bytes,
-        );
+                &mut builder.pending,
+                &mut builder.commands,
+                &mut builder.buffer_bytes,
+                &mut builder.vertex_data,
+            );
         frame.buffer_bytes += builder.buffer_bytes;
         frame.passes.push(PassPlan {
             target: PassTarget::Main,
             commands: builder.commands,
+            vertex_data: builder.vertex_data,
+            vertex_base: 0,
         });
         Ok(frame)
     }
@@ -2515,15 +2743,17 @@ impl Renderer {
                 child = child_end;
             }
             flush_pending(
-                &self.device,
                 &mut content_builder.pending,
                 &mut content_builder.commands,
                 &mut content_builder.buffer_bytes,
+                &mut content_builder.vertex_data,
             );
             frame.buffer_bytes += content_builder.buffer_bytes;
             frame.passes.push(PassPlan {
                 target: PassTarget::Layer(content_id.0),
                 commands: content_builder.commands,
+                vertex_data: content_builder.vertex_data,
+                vertex_base: 0,
             });
             let mut final_id = content_id;
             if own_rounded_clip {
@@ -2621,15 +2851,17 @@ impl Renderer {
             child = child_end;
         }
         flush_pending(
-            &self.device,
-            &mut content_builder.pending,
-            &mut content_builder.commands,
-            &mut content_builder.buffer_bytes,
-        );
+                &mut content_builder.pending,
+                &mut content_builder.commands,
+                &mut content_builder.buffer_bytes,
+                &mut content_builder.vertex_data,
+            );
         frame.buffer_bytes += content_builder.buffer_bytes;
         frame.passes.push(PassPlan {
             target: PassTarget::Layer(content_id.0),
             commands: content_builder.commands,
+            vertex_data: content_builder.vertex_data,
+            vertex_base: 0,
         });
 
         let mut current_id = content_id;
@@ -2660,53 +2892,37 @@ impl Renderer {
                 mask_index = mask_end;
             }
             flush_pending(
-                &self.device,
                 &mut mask_builder.pending,
                 &mut mask_builder.commands,
                 &mut mask_builder.buffer_bytes,
+                &mut mask_builder.vertex_data,
             );
             frame.buffer_bytes += mask_builder.buffer_bytes;
             frame.passes.push(PassPlan {
                 target: PassTarget::Layer(mask_layer.0),
                 commands: mask_builder.commands,
+                vertex_data: mask_builder.vertex_data,
+                vertex_base: 0,
             });
             let masked_layer = self.acquire_offscreen_layer(width, height)?;
             frame.effect_layers.push(masked_layer);
-            let content_view = self.layer_view(current_id)?;
-            let content_bg = create_texture_bind_group(
-                &self.device,
-                &self.base.texture_layout,
-                &self.base.sampler,
-                &content_view,
-                "kani-render mask content",
-            );
-            let mask_view = self.layer_view(mask_layer)?;
-            let mask_bg = create_texture_bind_group(
-                &self.device,
-                &self.base.texture_layout,
-                &self.base.sampler,
-                &mask_view,
-                "kani-render mask layer",
-            );
+            let content_bg = self.layer_bind_group(current_id)?;
+            let mask_bg = self.layer_bind_group(mask_layer)?;
             let params = CompositeParams {
                 adjust: [0.0, 0.0, 1.0, 0.0],
                 colorization: [1.0, 1.0, 1.0, 1.0],
                 flags: [0.0, 1.0, if mask_invert { 1.0 } else { 0.0 }, 0.0],
             };
-            let (uniform, uniform_bg) = make_uniform_bind_group(
-                &self.device,
-                &self.base.effect_uniform_layout,
-                bytemuck::bytes_of(&params),
-                "kani-render mask params",
-            );
+            let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&params));
             frame.buffer_bytes += std::mem::size_of::<CompositeParams>() as u64;
             frame.passes.push(PassPlan {
                 target: PassTarget::Layer(masked_layer.0),
                 commands: vec![Command::Overlay {
                     pipeline: self.base.composite_pipeline.clone(),
-                    buffers: vec![uniform],
                     bind_groups: vec![uniform_bg, content_bg.clone(), content_bg.clone(), mask_bg],
                 }],
+                vertex_data: Vec::new(),
+                vertex_base: 0,
             });
             current_id = masked_layer;
         }
@@ -2735,14 +2951,7 @@ impl Renderer {
         if shadow_active {
             let shadow_layer = self.acquire_offscreen_layer(width, height)?;
             frame.effect_layers.push(shadow_layer);
-            let input_view = self.layer_view(current_id)?;
-            let input_bg = create_texture_bind_group(
-                &self.device,
-                &self.base.texture_layout,
-                &self.base.sampler,
-                &input_view,
-                "kani-render shadow input",
-            );
+            let input_bg = self.layer_bind_group(current_id)?;
             let params = ShadowParams {
                 offset_opacity: [
                     effect.shadow_offset[0] / width as f32,
@@ -2752,21 +2961,16 @@ impl Renderer {
                 ],
                 color: effect.shadow_color.to_array(),
             };
-            let (uniform, uniform_bg) =
-                make_uniform_bind_group(
-                    &self.device,
-                    &self.base.effect_uniform_layout,
-                    bytemuck::bytes_of(&params),
-                    "kani-render shadow params",
-                );
+            let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&params));
             frame.buffer_bytes += std::mem::size_of::<ShadowParams>() as u64;
             frame.passes.push(PassPlan {
                 target: PassTarget::Layer(shadow_layer.0),
                 commands: vec![Command::Overlay {
                     pipeline: self.base.shadow_pipeline.clone(),
-                    buffers: vec![uniform],
                     bind_groups: vec![uniform_bg, input_bg],
                 }],
+                vertex_data: Vec::new(),
+                vertex_base: 0,
             });
             let shadow_radius = effect.shadow_blur_radius_px();
             if shadow_radius > 0.05 {
@@ -2792,23 +2996,9 @@ impl Renderer {
         let mut final_id = if needs_composite {
             let final_layer = self.acquire_offscreen_layer(width, height)?;
             frame.effect_layers.push(final_layer);
-            let content_view = self.layer_view(current_id)?;
-            let content_bg = create_texture_bind_group(
-                &self.device,
-                &self.base.texture_layout,
-                &self.base.sampler,
-                &content_view,
-                "kani-render composite content",
-            );
+            let content_bg = self.layer_bind_group(current_id)?;
             let shadow_bg = if let Some(shadow_id) = shadow_id {
-                let shadow_view = self.layer_view(shadow_id)?;
-                create_texture_bind_group(
-                    &self.device,
-                    &self.base.texture_layout,
-                    &self.base.sampler,
-                    &shadow_view,
-                    "kani-render composite shadow",
-                )
+                self.layer_bind_group(shadow_id)?
             } else {
                 content_bg.clone()
             };
@@ -2823,20 +3013,16 @@ impl Renderer {
                 colorization: effect.colorization_color.to_array(),
                 flags: [if shadow_id.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             };
-            let (uniform, uniform_bg) = make_uniform_bind_group(
-                &self.device,
-                &self.base.effect_uniform_layout,
-                bytemuck::bytes_of(&params),
-                "kani-render composite params",
-            );
+            let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&params));
             frame.buffer_bytes += std::mem::size_of::<CompositeParams>() as u64;
             frame.passes.push(PassPlan {
                 target: PassTarget::Layer(final_layer.0),
                 commands: vec![Command::Overlay {
                     pipeline: self.base.composite_pipeline.clone(),
-                    buffers: vec![uniform],
                     bind_groups: vec![uniform_bg, content_bg, shadow_bg, mask_bg],
                 }],
+                vertex_data: Vec::new(),
+                vertex_base: 0,
             });
             final_layer
         } else {
@@ -2893,59 +3079,43 @@ impl Renderer {
         let mut mask_builder = PassBuilder::new();
         mask_builder.pending = Pending::Rects(vec![mask_instance]);
         flush_pending(
-            &self.device,
-            &mut mask_builder.pending,
-            &mut mask_builder.commands,
-            &mut mask_builder.buffer_bytes,
-        );
+                &mut mask_builder.pending,
+                &mut mask_builder.commands,
+                &mut mask_builder.buffer_bytes,
+                &mut mask_builder.vertex_data,
+            );
         frame.buffer_bytes += mask_builder.buffer_bytes;
         frame.passes.push(PassPlan {
             target: PassTarget::Layer(mask_layer.0),
             commands: mask_builder.commands,
+            vertex_data: mask_builder.vertex_data,
+            vertex_base: 0,
         });
         let masked_layer = self.acquire_offscreen_layer(width, height)?;
         frame.effect_layers.push(masked_layer);
-        let content_view = self.layer_view(content_id)?;
-        let content_bg = create_texture_bind_group(
-            &self.device,
-            &self.base.texture_layout,
-            &self.base.sampler,
-            &content_view,
-            "kani-render rounded clip content",
-        );
-        let mask_view = self.layer_view(mask_layer)?;
-        let mask_bg = create_texture_bind_group(
-            &self.device,
-            &self.base.texture_layout,
-            &self.base.sampler,
-            &mask_view,
-            "kani-render rounded clip mask",
-        );
+        let content_bg = self.layer_bind_group(content_id)?;
+        let mask_bg = self.layer_bind_group(mask_layer)?;
         let params = CompositeParams {
             adjust: [0.0, 0.0, 1.0, 0.0],
             colorization: [1.0, 1.0, 1.0, 1.0],
             flags: [0.0, 1.0, 0.0, 0.0],
         };
-        let (uniform, uniform_bg) = make_uniform_bind_group(
-            &self.device,
-            &self.base.effect_uniform_layout,
-            bytemuck::bytes_of(&params),
-            "kani-render rounded clip params",
-        );
+        let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&params));
         frame.buffer_bytes += std::mem::size_of::<CompositeParams>() as u64;
         frame.passes.push(PassPlan {
             target: PassTarget::Layer(masked_layer.0),
             commands: vec![Command::Overlay {
                 pipeline: self.base.composite_pipeline.clone(),
-                buffers: vec![uniform],
                 bind_groups: vec![uniform_bg, content_bg.clone(), content_bg, mask_bg],
             }],
+            vertex_data: Vec::new(),
+            vertex_base: 0,
         });
         Ok(masked_layer)
     }
 
     fn push_layer_quad(
-        &self,
+        &mut self,
         resolved: &[ResolvedNode<'_>],
         index: usize,
         layer: LayerId,
@@ -2954,14 +3124,7 @@ impl Renderer {
         opacity: f32,
         builder: &mut PassBuilder,
     ) -> Result<(), RenderError> {
-        let final_view = self.layer_view(layer)?;
-        let final_bg = create_texture_bind_group(
-            &self.device,
-            &self.base.texture_layout,
-            &self.base.sampler,
-            &final_view,
-            "kani-render layer output",
-        );
+        let final_bg = self.layer_bind_group(layer)?;
         let r = &resolved[index];
         let quad = QuadInstance {
             matrix: [1.0, 0.0, 0.0, 1.0],
@@ -2973,10 +3136,10 @@ impl Renderer {
             flags: [0.0, 1.0, 1.0, 1.0],
         };
         push_quad(
-            &self.device,
-            &mut builder.pending,
-            &mut builder.commands,
-            &mut builder.buffer_bytes,
+                            &mut builder.pending,
+                            &mut builder.commands,
+                            &mut builder.buffer_bytes,
+                            &mut builder.vertex_data,
             &format!("layer:{}", layer.0),
             &final_bg,
             quad,
@@ -2992,35 +3155,24 @@ impl Renderer {
     }
 
     fn push_blur_pass(
-        &self,
+        &mut self,
         frame: &mut PreparedFrame,
         input: LayerId,
         target: LayerId,
         step: [f32; 4],
     ) -> Result<(), RenderError> {
-        let input_view = self.layer_view(input)?;
-        let input_bg = create_texture_bind_group(
-            &self.device,
-            &self.base.texture_layout,
-            &self.base.sampler,
-            &input_view,
-            "kani-render blur input",
-        );
+        let input_bg = self.layer_bind_group(input)?;
         let params = BlurParams { step };
-        let (uniform, uniform_bg) = make_uniform_bind_group(
-            &self.device,
-            &self.base.effect_uniform_layout,
-            bytemuck::bytes_of(&params),
-            "kani-render blur params",
-        );
+        let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&params));
         frame.buffer_bytes += std::mem::size_of::<BlurParams>() as u64;
         frame.passes.push(PassPlan {
             target: PassTarget::Layer(target.0),
             commands: vec![Command::Overlay {
                 pipeline: self.base.blur_pipeline.clone(),
-                buffers: vec![uniform],
                 bind_groups: vec![uniform_bg, input_bg],
             }],
+            vertex_data: Vec::new(),
+            vertex_base: 0,
         });
         Ok(())
     }
@@ -3059,11 +3211,11 @@ impl Renderer {
                     Pending::Rects(v) => v.push(instance),
                     _ => {
                         flush_pending(
-                            &self.device,
-                            &mut builder.pending,
-                            &mut builder.commands,
-                            &mut builder.buffer_bytes,
-                        );
+                &mut builder.pending,
+                &mut builder.commands,
+                &mut builder.buffer_bytes,
+                &mut builder.vertex_data,
+            );
                         builder.pending = Pending::Rects(vec![instance]);
                     }
                 }
@@ -3079,9 +3231,27 @@ impl Renderer {
                 } else {
                     None
                 };
-                let layout = self
-                    .fonts
-                    .layout_with_options(style, text, max_width, style.max_lines);
+                let layout_key = layout_cache_key(style, text, max_width, style.max_lines);
+                let layout = if let Some((layout, used)) = self.layout_cache.get_mut(&layout_key) {
+                    *used = self.frame_counter;
+                    Arc::clone(layout)
+                } else {
+                    let shaped = Arc::new(self.fonts.layout_with_options(
+                        style,
+                        text,
+                        max_width,
+                        style.max_lines,
+                    ));
+                    if self.layout_cache.len() >= LAYOUT_CACHE_MAX {
+                        if let Some(old) = self.layout_order.pop_front() {
+                            self.layout_cache.remove(&old);
+                        }
+                    }
+                    self.layout_cache
+                        .insert(layout_key.clone(), (Arc::clone(&shaped), self.frame_counter));
+                    self.layout_order.push_back(layout_key);
+                    shaped
+                };
                 if layout.glyphs.is_empty() {
                     return Ok(());
                 }
@@ -3167,10 +3337,10 @@ impl Renderer {
                             flags: [0.0, 1.0, 1.0, 0.0],
                         };
                         push_quad(
-                            &self.device,
                             &mut builder.pending,
                             &mut builder.commands,
                             &mut builder.buffer_bytes,
+                            &mut builder.vertex_data,
                             ATLAS_KEY,
                             &atlas_bg,
                             quad,
@@ -3231,10 +3401,10 @@ impl Renderer {
                             flags: [0.0, 1.0, 1.0, 0.0],
                         };
                         push_quad(
-                            &self.device,
                             &mut builder.pending,
                             &mut builder.commands,
                             &mut builder.buffer_bytes,
+                            &mut builder.vertex_data,
                             ATLAS_KEY,
                             &atlas_bg,
                             quad,
@@ -3264,11 +3434,11 @@ impl Renderer {
                         Pending::Rects(existing) => existing.extend(underlines),
                         _ => {
                             flush_pending(
-                                &self.device,
-                                &mut builder.pending,
-                                &mut builder.commands,
-                                &mut builder.buffer_bytes,
-                            );
+                &mut builder.pending,
+                &mut builder.commands,
+                &mut builder.buffer_bytes,
+                &mut builder.vertex_data,
+            );
                             builder.pending = Pending::Rects(underlines);
                         }
                     }
@@ -3295,10 +3465,10 @@ impl Renderer {
                     flags: [if tile { 1.0 } else { 0.0 }, 1.0, 1.0, 0.0],
                 };
                 push_quad(
-                    &self.device,
-                    &mut builder.pending,
-                    &mut builder.commands,
-                    &mut builder.buffer_bytes,
+                            &mut builder.pending,
+                            &mut builder.commands,
+                            &mut builder.buffer_bytes,
+                            &mut builder.vertex_data,
                     &key,
                     &bind_group,
                     quad,
@@ -3333,10 +3503,10 @@ impl Renderer {
                     flags: [if tile { 1.0 } else { 0.0 }, 1.0, 1.0, 0.0],
                 };
                 push_quad(
-                    &self.device,
-                    &mut builder.pending,
-                    &mut builder.commands,
-                    &mut builder.buffer_bytes,
+                            &mut builder.pending,
+                            &mut builder.commands,
+                            &mut builder.buffer_bytes,
+                            &mut builder.vertex_data,
                     &bind_key,
                     &bind_group,
                     quad,
@@ -3362,11 +3532,11 @@ impl Renderer {
                     Pending::Shapes(existing) => existing.extend(vertices),
                     _ => {
                         flush_pending(
-                            &self.device,
-                            &mut builder.pending,
-                            &mut builder.commands,
-                            &mut builder.buffer_bytes,
-                        );
+                &mut builder.pending,
+                &mut builder.commands,
+                &mut builder.buffer_bytes,
+                &mut builder.vertex_data,
+            );
                         builder.pending = Pending::Shapes(vertices);
                     }
                 }
@@ -3388,11 +3558,11 @@ impl Renderer {
                     return Ok(());
                 };
                 flush_pending(
-                    &self.device,
-                    &mut builder.pending,
-                    &mut builder.commands,
-                    &mut builder.buffer_bytes,
-                );
+                &mut builder.pending,
+                &mut builder.commands,
+                &mut builder.buffer_bytes,
+                &mut builder.vertex_data,
+            );
                 let mut params = [[0.0f32; 4]; MAX_USER_UNIFORM_VECTORS];
                 let max = MAX_USER_UNIFORMS.min(uniforms.len());
                 for (i, value) in uniforms[..max].iter().enumerate() {
@@ -3411,39 +3581,10 @@ impl Renderer {
                     clip,
                     params,
                 };
-                let uniform = self.device.create_buffer_init(
-                    &wgpu::util::BufferInitDescriptor {
-                        label: Some("kani-render user shader uniforms"),
-                        contents: bytemuck::bytes_of(&u),
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    },
-                );
                 builder.buffer_bytes += std::mem::size_of::<UserUniforms>() as u64;
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("kani-render user shader bind group"),
-                    layout: &self.base.user_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniform.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.base.user_default_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(
-                                &self.base.user_default_sampler,
-                            ),
-                        },
-                    ],
-                });
+                let bind_group = self.user_uniform_bind_group(bytemuck::bytes_of(&u));
                 builder.commands.push(Command::User {
                     pipeline,
-                    uniform,
                     bind_group,
                 });
             }
@@ -3854,28 +3995,6 @@ fn compute_subtree_ends(resolved: &[ResolvedNode<'_>]) -> Vec<usize> {
     subtree_end
 }
 
-fn make_uniform_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    contents: &[u8],
-    label: &str,
-) -> (wgpu::Buffer, wgpu::BindGroup) {
-    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
-        layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: buffer.as_entire_binding(),
-        }],
-    });
-    (buffer, bind_group)
-}
-
 fn create_surface<T>(
     instance: &wgpu::Instance,
     target: Arc<T>,
@@ -4160,11 +4279,17 @@ fn compute_image_quad(
     })
 }
 
+fn align4(arena: &mut Vec<u8>) {
+    while arena.len() % 4 != 0 {
+        arena.push(0);
+    }
+}
+
 fn flush_pending(
-    device: &wgpu::Device,
     pending: &mut Pending,
     commands: &mut Vec<Command>,
     buffer_bytes: &mut u64,
+    arena: &mut Vec<u8>,
 ) {
     match std::mem::replace(pending, Pending::None) {
         Pending::None => {}
@@ -4173,14 +4298,13 @@ fn flush_pending(
                 return;
             }
             let bytes: &[u8] = bytemuck::cast_slice(&instances);
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kani-render rect instances"),
-                contents: bytes,
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+            align4(arena);
+            let offset = arena.len() as u64;
+            arena.extend_from_slice(bytes);
             *buffer_bytes += bytes.len() as u64;
             commands.push(Command::Rects {
-                buffer,
+                offset,
+                size: bytes.len() as u64,
                 count: instances.len() as u32,
             });
         }
@@ -4189,14 +4313,13 @@ fn flush_pending(
                 return;
             }
             let bytes: &[u8] = bytemuck::cast_slice(&vertices);
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kani-render shape vertices"),
-                contents: bytes,
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+            align4(arena);
+            let offset = arena.len() as u64;
+            arena.extend_from_slice(bytes);
             *buffer_bytes += bytes.len() as u64;
             commands.push(Command::Shapes {
-                buffer,
+                offset,
+                size: bytes.len() as u64,
                 count: vertices.len() as u32,
             });
         }
@@ -4209,14 +4332,13 @@ fn flush_pending(
                 return;
             }
             let bytes: &[u8] = bytemuck::cast_slice(&instances);
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kani-render quad instances"),
-                contents: bytes,
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+            align4(arena);
+            let offset = arena.len() as u64;
+            arena.extend_from_slice(bytes);
             *buffer_bytes += bytes.len() as u64;
             commands.push(Command::Textured {
-                buffer,
+                offset,
+                size: bytes.len() as u64,
                 count: instances.len() as u32,
                 bind_group,
             });
@@ -4226,10 +4348,10 @@ fn flush_pending(
 
 #[allow(clippy::too_many_arguments)]
 fn push_quad(
-    device: &wgpu::Device,
     pending: &mut Pending,
     commands: &mut Vec<Command>,
     buffer_bytes: &mut u64,
+    arena: &mut Vec<u8>,
     key: &str,
     bind_group: &wgpu::BindGroup,
     quad: QuadInstance,
@@ -4243,7 +4365,7 @@ fn push_quad(
             instances.push(quad);
         }
         _ => {
-            flush_pending(device, pending, commands, buffer_bytes);
+            flush_pending(pending, commands, buffer_bytes, arena);
             *pending = Pending::Quads {
                 key: key.to_string(),
                 bind_group: bind_group.clone(),

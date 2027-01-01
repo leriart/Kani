@@ -2,14 +2,15 @@
 //! Renderer memory/cache stress, bounds and reclamation benchmark.
 
 use kani_render::{
-    Border, CacheBudget, Color, Effect, Gradient, GradientStop, NodeKind, ReclaimMode, Renderer,
-    Scene, TextStyle,
+    current_rss_bytes, Border, CacheBudget, Color, Effect, Gradient, GradientStop, ImageData,
+    ImageFit, ImageSource, NodeKind, ReclaimMode, Renderer, Scene, TextStyle,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::env::AdapterInfoReport;
 use crate::render::{
-    adapter_report, cache_report, push_image, push_text, RenderCacheReport, RenderStatsReport,
+    adapter_report, cache_report, push_image, push_text, tile_png, RenderCacheReport,
+    RenderStatsReport,
 };
 
 /// Renderer stats plus cache totals at one point in time.
@@ -65,6 +66,43 @@ pub struct MemoryBoundsReport {
     pub within_limits: bool,
 }
 
+/// Repeated video-frame/effect/image churn with periodic trim. Counts and
+/// GPU estimates must stay stable across cycles; RSS is reported as a delta
+/// without a wall-clock threshold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySoakReport {
+    pub width: u32,
+    pub height: u32,
+    pub cycles: usize,
+    pub frames_per_cycle: usize,
+    pub nodes: usize,
+    pub baseline_textures: usize,
+    pub max_textures: usize,
+    pub baseline_texture_bytes: u64,
+    pub max_texture_bytes: u64,
+    pub baseline_vram_estimate_bytes: u64,
+    pub max_vram_estimate_bytes: u64,
+    pub texture_growth: usize,
+    pub texture_bytes_growth: u64,
+    pub vram_estimate_growth: u64,
+    pub video_textures: usize,
+    pub video_texture_max: usize,
+    pub video_frames_uploaded: u64,
+    pub video_frames_skipped: u64,
+    pub layer_pool_bytes: u64,
+    pub glyph_cache_within: bool,
+    pub glyph_atlas_within: bool,
+    pub image_cache_within: bool,
+    pub texture_cache_within: bool,
+    pub layer_pool_within: bool,
+    pub video_within: bool,
+    pub stable_counts: bool,
+    pub rss_before_bytes: u64,
+    pub rss_after_bytes: u64,
+    pub rss_growth_bytes: u64,
+    pub within_bounds: bool,
+}
+
 /// Memory/cache benchmark section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemorySection {
@@ -73,6 +111,8 @@ pub struct MemorySection {
     pub adapter: Option<AdapterInfoReport>,
     pub stress: Option<MemoryStressReport>,
     pub bounds: Option<MemoryBoundsReport>,
+    #[serde(default)]
+    pub soak: Option<MemorySoakReport>,
 }
 
 impl MemorySection {
@@ -83,6 +123,7 @@ impl MemorySection {
             adapter: None,
             stress: None,
             bounds: None,
+            soak: None,
         }
     }
 }
@@ -180,6 +221,48 @@ fn build_stress_scene(width: u32, height: u32, quick: bool) -> Scene {
         }),
     );
     scene
+}
+
+fn soak_video_frame(cycle: usize) -> ImageData {
+    let mut rgba = Vec::with_capacity(32 * 24 * 4);
+    for y in 0..24u32 {
+        for x in 0..32u32 {
+            rgba.push(((x * 7 + cycle as u32 * 13) & 0xff) as u8);
+            rgba.push(((y * 11 + cycle as u32 * 5) & 0xff) as u8);
+            rgba.push(((x + y + cycle as u32 * 17) & 0xff) as u8);
+            rgba.push(255);
+        }
+    }
+    ImageData {
+        width: 32,
+        height: 24,
+        rgba,
+    }
+}
+
+fn build_soak_scene(width: u32, height: u32, quick: bool) -> (Scene, kani_render::NodeId, kani_render::NodeId) {
+    let mut scene = build_stress_scene(width, height, quick);
+    let video = scene.push_node(
+        None,
+        NodeKind::Video {
+            key: "soak-video".into(),
+            frame: Some(soak_video_frame(0)),
+            sequence: 1,
+            fit: ImageFit::Fill,
+        },
+    );
+    scene.set_size(video, 160.0, 120.0);
+    scene.set_translation(video, 16.0, 16.0);
+    let churn = scene.push_node(
+        None,
+        NodeKind::Image {
+            source: ImageSource::from_bytes("soak-tile-0", tile_png(0, 64)),
+            fit: ImageFit::Cover,
+        },
+    );
+    scene.set_size(churn, 64.0, 64.0);
+    scene.set_translation(churn, width.saturating_sub(84) as f32, 16.0);
+    (scene, video, churn)
 }
 
 fn snapshot(renderer: &Renderer) -> MemorySnapshot {
@@ -302,11 +385,131 @@ pub fn run_memory(width: u32, height: u32, quick: bool) -> Result<MemorySection,
         within_limits,
     };
 
+    // Phase 3: repeated video/image/effect churn with bounded caches.
+    let mut soak_renderer = match Renderer::new_headless(width, height) {
+        Ok(renderer) => renderer,
+        Err(error) => return Ok(MemorySection::unavailable(error.to_string())),
+    };
+    let soak_config = soak_renderer.cache_config();
+    let cycles = if quick { 3 } else { 6 };
+    let frames_per_cycle = if quick { 2 } else { 3 };
+    let (mut soak_scene, soak_video, soak_churn) =
+        build_soak_scene(width, height, quick);
+    let soak_nodes = soak_scene.len();
+    let rss_before_bytes = current_rss_bytes();
+    let mut baseline_textures = 0usize;
+    let mut baseline_texture_bytes = 0u64;
+    let mut baseline_vram_estimate_bytes = 0u64;
+    let mut max_textures = 0usize;
+    let mut max_texture_bytes = 0u64;
+    let mut max_vram_estimate_bytes = 0u64;
+    let mut final_stats = None;
+    for cycle in 0..cycles {
+        let source = ImageSource::from_bytes(
+            format!("soak-tile-{}", cycle + 1),
+            tile_png(cycle + 1, 64),
+        );
+        soak_scene.set_image_source(soak_churn, source);
+        for frame in 0..frames_per_cycle {
+            let sequence = (cycle * frames_per_cycle + frame + 2) as u64;
+            soak_scene.set_video_frame(
+                soak_video,
+                Some(soak_video_frame(cycle * frames_per_cycle + frame)),
+                sequence,
+            );
+            if let Err(error) = soak_renderer.render(&soak_scene) {
+                return Ok(MemorySection::unavailable(format!(
+                    "soak render failed: {error}"
+                )));
+            }
+        }
+        soak_renderer.reclaim(ReclaimMode::Trim);
+        // Refresh the public stats snapshot after reclaim (render an empty
+        // frame so the snapshot reflects only retained resources).
+        let stats = match soak_renderer.render(&Scene::new()) {
+            Ok(stats) => stats,
+            Err(error) => {
+                return Ok(MemorySection::unavailable(format!(
+                    "soak trim render failed: {error}"
+                )));
+            }
+        };
+        if cycle == 0 {
+            baseline_textures = stats.textures;
+            baseline_texture_bytes = stats.texture_bytes;
+            baseline_vram_estimate_bytes = stats.vram_estimate_bytes;
+        }
+        max_textures = max_textures.max(stats.textures);
+        max_texture_bytes = max_texture_bytes.max(stats.texture_bytes);
+        max_vram_estimate_bytes = max_vram_estimate_bytes.max(stats.vram_estimate_bytes);
+        final_stats = Some(stats);
+    }
+    let rss_after_bytes = current_rss_bytes();
+    let final_stats = final_stats.unwrap_or_default();
+    let texture_growth = max_textures.saturating_sub(baseline_textures);
+    let texture_bytes_growth = max_texture_bytes.saturating_sub(baseline_texture_bytes);
+    let vram_estimate_growth =
+        max_vram_estimate_bytes.saturating_sub(baseline_vram_estimate_bytes);
+    let glyph_cache_within =
+        final_stats.glyph_cache_bytes <= soak_config.glyph_cache_max_bytes as u64;
+    let glyph_atlas_within =
+        final_stats.glyph_atlas_bytes <= soak_config.atlas_max_bytes as u64;
+    let image_cache_within =
+        final_stats.image_cache_bytes <= soak_config.image_budget.max_bytes as u64;
+    let texture_cache_within =
+        final_stats.texture_cache_bytes <= soak_config.image_budget.max_texture_bytes;
+    let layer_pool_within =
+        final_stats.layer_pool_bytes <= soak_config.layer_pool_max_bytes;
+    let video_textures = soak_renderer.video_texture_count();
+    let video_within = video_textures <= soak_config.video_texture_max;
+    let stable_counts =
+        texture_growth == 0 && texture_bytes_growth == 0 && vram_estimate_growth == 0;
+    let within_bounds = glyph_cache_within
+        && glyph_atlas_within
+        && image_cache_within
+        && texture_cache_within
+        && layer_pool_within
+        && video_within
+        && stable_counts;
+    let soak = MemorySoakReport {
+        width,
+        height,
+        cycles,
+        frames_per_cycle,
+        nodes: soak_nodes,
+        baseline_textures,
+        max_textures,
+        baseline_texture_bytes,
+        max_texture_bytes,
+        baseline_vram_estimate_bytes,
+        max_vram_estimate_bytes,
+        texture_growth,
+        texture_bytes_growth,
+        vram_estimate_growth,
+        video_textures,
+        video_texture_max: soak_config.video_texture_max,
+        video_frames_uploaded: final_stats.video_frames_uploaded,
+        video_frames_skipped: final_stats.video_frames_skipped,
+        layer_pool_bytes: final_stats.layer_pool_bytes,
+        glyph_cache_within,
+        glyph_atlas_within,
+        image_cache_within,
+        texture_cache_within,
+        layer_pool_within,
+        video_within,
+        stable_counts,
+        rss_before_bytes,
+        rss_after_bytes,
+        rss_growth_bytes: rss_after_bytes.saturating_sub(rss_before_bytes),
+        within_bounds,
+    };
+
     Ok(MemorySection {
         available: true,
         skip_reason: None,
         adapter: Some(adapter),
         stress: Some(stress),
         bounds: Some(bounds),
+        soak: Some(soak),
     })
 }

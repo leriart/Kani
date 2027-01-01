@@ -252,6 +252,9 @@ impl HeadlessShell {
             }
         }
         self.plan = plan;
+        let live_ids: std::collections::HashSet<WindowId> =
+            self.session.windows().map(|record| record.id).collect();
+        self.renderers.retain(|id, _| live_ids.contains(id));
         self.frame_dirty = true;
         Ok(())
     }
@@ -344,27 +347,24 @@ impl HeadlessShell {
     }
 
     /// Tick using dirty/present scheduling: only dirty visible windows get a
-    /// frame callback request in this pass. If no window is dirty, a regular
-    /// tick still presents visible windows to match the continuous demo loop.
+    /// frame callback request in this pass. Clean idle ticks do no present work.
     pub fn tick_dirty(&mut self, dt_ms: f64) {
         self.runtime.tick(dt_ms);
         self.runtime.flush();
         self.ticks += 1;
-        let mut targets = self.session.dirty_windows();
-        if targets.is_empty() {
-            targets = self
+        if self.runtime.take_frame_dirty() {
+            self.frame_dirty = true;
+            let visible: Vec<WindowId> = self
                 .session
                 .windows()
-                .filter(|record| record.visible)
-                .filter_map(|record| {
-                    if record.surface.is_some() {
-                        Some(record.id)
-                    } else {
-                        None
-                    }
-                })
+                .filter(|record| record.visible && record.surface.is_some())
+                .map(|record| record.id)
                 .collect();
+            for window in visible {
+                let _ = self.session.mark_dirty(window);
+            }
         }
+        let targets = self.session.dirty_windows();
         for window in targets {
             let _ = self.session.present_window(window);
             if let Some(surface) = self.session.window(window).and_then(|r| r.surface) {
@@ -558,6 +558,9 @@ impl HeadlessShell {
     pub fn shutdown(&mut self) -> Result<(), HostError> {
         self.session.shutdown()?;
         self.renderers.clear();
+        if let Some(gpu) = &self.gpu {
+            gpu.set_layer_pool_limits(0, 0);
+        }
         Ok(())
     }
 }

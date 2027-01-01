@@ -387,6 +387,42 @@ pub fn render_human(report: &BenchReport) -> String {
                     format_bytes(bounds.after_reclaim.caches.cached_bytes)
                 );
             }
+            if let Some(soak) = &memory.soak {
+                let _ = writeln!(
+                    out,
+                    "soak: {} cycle(s) x {} frame(s), {} nodes, within_bounds={} (stable={}, video={}/{})",
+                    soak.cycles,
+                    soak.frames_per_cycle,
+                    soak.nodes,
+                    soak.within_bounds,
+                    soak.stable_counts,
+                    soak.video_textures,
+                    soak.video_texture_max
+                );
+                let _ = writeln!(
+                    out,
+                    "  textures {} -> max {} (+{}), texture bytes {} -> max {} (+{}), vram {} -> max {} (+{}), layer pool {}, video uploads {} skipped {}",
+                    soak.baseline_textures,
+                    soak.max_textures,
+                    soak.texture_growth,
+                    format_bytes(soak.baseline_texture_bytes),
+                    format_bytes(soak.max_texture_bytes),
+                    format_bytes(soak.texture_bytes_growth),
+                    format_bytes(soak.baseline_vram_estimate_bytes),
+                    format_bytes(soak.max_vram_estimate_bytes),
+                    format_bytes(soak.vram_estimate_growth),
+                    format_bytes(soak.layer_pool_bytes),
+                    soak.video_frames_uploaded,
+                    soak.video_frames_skipped
+                );
+                let _ = writeln!(
+                    out,
+                    "  RSS {} -> {} (delta {})",
+                    format_bytes(soak.rss_before_bytes),
+                    format_bytes(soak.rss_after_bytes),
+                    format_bytes(soak.rss_growth_bytes)
+                );
+            }
         }
     }
 

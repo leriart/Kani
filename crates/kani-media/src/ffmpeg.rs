@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -123,11 +123,31 @@ struct ProbeStream {
     duration_ms: Option<u64>,
     attached_pic: bool,
     title: Option<String>,
+    fps: Option<f64>,
 }
 
-/// Parses `ffprobe -show_format -show_streams -of flat` output into a
-/// [`MediaInfo`]. Kept public so the parser can be tested without FFmpeg.
-pub fn parse_ffprobe_flat(source: &str, text: &str) -> Result<MediaInfo, MediaError> {
+fn parse_rate(raw: &str) -> Option<f64> {
+    let raw = raw.trim().trim_matches('"');
+    if raw.is_empty() {
+        return None;
+    }
+    let value = if let Some((num, den)) = raw.split_once('/') {
+        let num: f64 = num.parse().ok()?;
+        let den: f64 = den.parse().ok()?;
+        if den <= 0.0 {
+            return None;
+        }
+        num / den
+    } else {
+        raw.parse().ok()?
+    };
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+fn parse_ffprobe_flat_details(
+    source: &str,
+    text: &str,
+) -> Result<(MediaInfo, Option<f64>), MediaError> {
     let mut streams: BTreeMap<u32, ProbeStream> = BTreeMap::new();
     let mut format_duration = None;
     let mut format_title: Option<String> = None;
@@ -157,6 +177,16 @@ pub fn parse_ffprobe_flat(source: &str, text: &str) -> Result<MediaInfo, MediaEr
                 "height" => stream.height = value.parse().unwrap_or(0),
                 "duration" => stream.duration_ms = parse_seconds_ms(&value),
                 "disposition.attached_pic" => stream.attached_pic = value.trim() == "1",
+                "avg_frame_rate" => {
+                    if stream.fps.is_none() {
+                        stream.fps = parse_rate(&value);
+                    }
+                }
+                "r_frame_rate" => {
+                    if stream.fps.is_none() {
+                        stream.fps = parse_rate(&value);
+                    }
+                }
                 "tags.title" => {
                     if !value.is_empty() {
                         stream.title = Some(value);
@@ -209,18 +239,28 @@ pub fn parse_ffprobe_flat(source: &str, text: &str) -> Result<MediaInfo, MediaEr
         .or_else(|| streams.values().find_map(|s| s.title.clone()))
         .filter(|title| !title.is_empty());
 
-    Ok(MediaInfo {
-        source: source.to_string(),
-        duration_ms,
-        width,
-        height,
-        has_video,
-        has_audio,
-        title,
-    })
+    let frame_rate = video.and_then(|stream| stream.fps);
+    Ok((
+        MediaInfo {
+            source: source.to_string(),
+            duration_ms,
+            width,
+            height,
+            has_video,
+            has_audio,
+            title,
+        },
+        frame_rate,
+    ))
 }
 
-fn run_probe(ffprobe: &str, source: &str) -> Result<MediaInfo, MediaError> {
+/// Parses `ffprobe -show_format -show_streams -of flat` output into a
+/// [`MediaInfo`]. Kept public so the parser can be tested without FFmpeg.
+pub fn parse_ffprobe_flat(source: &str, text: &str) -> Result<MediaInfo, MediaError> {
+    parse_ffprobe_flat_details(source, text).map(|(info, _)| info)
+}
+
+fn run_probe(ffprobe: &str, source: &str) -> Result<(MediaInfo, Option<f64>), MediaError> {
     if source.is_empty() {
         return Err(MediaError::Backend("empty source".into()));
     }
@@ -242,7 +282,7 @@ fn run_probe(ffprobe: &str, source: &str) -> Result<MediaInfo, MediaError> {
         return Err(MediaError::Backend(detail));
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    parse_ffprobe_flat(source, &text)
+    parse_ffprobe_flat_details(source, &text)
 }
 
 #[derive(Debug, Clone)]
@@ -252,9 +292,10 @@ struct WorkerConfig {
     width: u32,
     height: u32,
     static_media: bool,
+    frame_ms: Option<f64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RawFrame {
     width: u32,
     height: u32,
@@ -270,6 +311,7 @@ struct WorkerState {
     completed: Option<Result<RawFrame, MediaError>>,
     alive: bool,
     shutting_down: bool,
+    spawn_count: u64,
 }
 
 #[derive(Debug)]
@@ -320,6 +362,7 @@ impl FfmpegWorker {
                 completed: None,
                 alive: true,
                 shutting_down: false,
+                spawn_count: 0,
             }),
             cv: Condvar::new(),
         });
@@ -333,6 +376,10 @@ impl FfmpegWorker {
             shared,
             join: Some(join),
         })
+    }
+
+    fn spawn_count(&self) -> u64 {
+        self.shared.lock().spawn_count
     }
 
     fn cancel_active(&self) {
@@ -349,8 +396,15 @@ impl FfmpegWorker {
         self.shared.cv.notify_all();
     }
 
-    fn begin_request(&self, token: u64, position_ms: u64) -> Result<(), MediaError> {
-        self.cancel_active();
+    fn begin_request(
+        &self,
+        token: u64,
+        position_ms: u64,
+        cancel_pending: bool,
+    ) -> Result<(), MediaError> {
+        if cancel_pending {
+            self.cancel_active();
+        }
         {
             let mut state = self.shared.lock();
             if !state.alive || state.shutting_down {
@@ -425,6 +479,279 @@ impl Drop for FfmpegWorker {
     }
 }
 
+struct StreamDecoder {
+    shared: Arc<SharedState>,
+    stdout: ChildStdout,
+    stderr: Arc<Mutex<String>>,
+    stderr_join: Option<JoinHandle<()>>,
+    /// Timestamp of the next unread frame from the persistent pipe.
+    next_pos_ms: f64,
+}
+
+impl StreamDecoder {
+    fn stderr_text(&self) -> String {
+        self.stderr
+            .lock()
+            .map(|text| text.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for StreamDecoder {
+    fn drop(&mut self) {
+        let child = self.shared.lock().active_child.take();
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(join) = self.stderr_join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn is_cancelled(shared: &Arc<SharedState>, token: u64) -> bool {
+    let state = shared.lock();
+    state.shutting_down || state.current_token != token
+}
+
+fn spawn_decoder(
+    shared: &Arc<SharedState>,
+    config: &WorkerConfig,
+    start_ms: u64,
+) -> Result<StreamDecoder, MediaError> {
+    let mut command = Command::new(&config.ffmpeg);
+    command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if !config.static_media && start_ms > 0 {
+        command.args(["-ss", &format_seconds(start_ms)]);
+    }
+    command.args(["-noautorotate", "-i", &config.input]);
+    command.args([
+        "-an",
+        "-sn",
+        "-dn",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-flush_packets",
+        "1",
+        "pipe:1",
+    ]);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|err| MediaError::Backend(format!("failed to run ffmpeg: {err}")))?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(MediaError::Backend("ffmpeg stdout pipe unavailable".into()));
+    };
+    let stderr = child.stderr.take();
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_join = stderr.and_then(|mut stderr| {
+        let buf = Arc::clone(&stderr_buf);
+        thread::Builder::new()
+            .name("kani-media-ffmpeg-stderr".into())
+            .spawn(move || drain_stderr(&mut stderr, buf))
+            .ok()
+    });
+    {
+        let mut state = shared.lock();
+        if state.shutting_down {
+            drop(state);
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(join) = stderr_join {
+                let _ = join.join();
+            }
+            return Err(MediaError::Backend("decode cancelled".into()));
+        }
+        state.active_child = Some(child);
+        state.spawn_count += 1;
+    }
+    Ok(StreamDecoder {
+        shared: Arc::clone(shared),
+        stdout,
+        stderr: stderr_buf,
+        stderr_join,
+        next_pos_ms: start_ms as f64,
+    })
+}
+
+fn drain_stderr(stderr: &mut ChildStderr, buf: Arc<Mutex<String>>) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Ok(mut text) = buf.lock() {
+                    if text.len() < 16 * 1024 {
+                        text.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn read_raw_frame(stdout: &mut ChildStdout, expected: usize) -> std::io::Result<Vec<u8>> {
+    let mut pixels = vec![0u8; expected];
+    stdout.read_exact(&mut pixels)?;
+    Ok(pixels)
+}
+
+fn failed_frame_error(err: &str, stderr: &str) -> MediaError {
+    MediaError::Backend(format!(
+        "failed to read ffmpeg frame: {err}{}",
+        if stderr.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", stderr.trim())
+        }
+    ))
+}
+
+fn decode_request(
+    shared: &Arc<SharedState>,
+    config: &WorkerConfig,
+    token: u64,
+    position_ms: u64,
+    stream: &mut Option<StreamDecoder>,
+    static_frame: &mut Option<RawFrame>,
+) -> Result<RawFrame, MediaError> {
+    let expected_bytes = (config.width as u64)
+        .checked_mul(config.height as u64)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| MediaError::Backend("frame dimensions overflow".into()))?;
+    if expected_bytes == 0 {
+        return Err(MediaError::Backend("invalid zero frame dimensions".into()));
+    }
+    if expected_bytes > MAX_FRAME_BYTES {
+        return Err(MediaError::Backend(format!(
+            "decoded frame of {expected_bytes} bytes exceeds limit"
+        )));
+    }
+    let expected = expected_bytes as usize;
+    if is_cancelled(shared, token) {
+        return Err(MediaError::Backend("decode cancelled".into()));
+    }
+
+    if config.static_media {
+        if let Some(frame) = static_frame {
+            return Ok(frame.clone());
+        }
+        *stream = None;
+        let mut decoder = spawn_decoder(shared, config, 0)?;
+        let pixels = match read_raw_frame(&mut decoder.stdout, expected) {
+            Ok(pixels) => pixels,
+            Err(err) => {
+                let stderr = decoder.stderr_text();
+                *stream = None;
+                return Err(failed_frame_error(&err.to_string(), &stderr));
+            }
+        };
+        *stream = None;
+        let frame = RawFrame {
+            width: config.width,
+            height: config.height,
+            pixels,
+            pts_ms: 0,
+        };
+        *static_frame = Some(frame.clone());
+        return Ok(frame);
+    }
+
+    let frame_ms = config.frame_ms.unwrap_or(0.0);
+    // Drop a decoder whose child was killed externally (cancel/seek).
+    if stream.is_some() && shared.lock().active_child.is_none() {
+        *stream = None;
+    }
+    if frame_ms <= 0.0 {
+        *stream = None;
+    } else if let Some(decoder) = stream.as_mut() {
+        let delta = position_ms as f64 - decoder.next_pos_ms;
+        let tolerance = 1.0;
+        let max_skip_ms = frame_ms * 120.0;
+        if delta >= -tolerance && delta <= max_skip_ms {
+            let steps = if delta <= 0.0 {
+                0usize
+            } else {
+                (delta / frame_ms).floor() as usize
+            };
+            let mut failed = false;
+            for _ in 0..steps {
+                if is_cancelled(shared, token) {
+                    *stream = None;
+                    return Err(MediaError::Backend("decode cancelled".into()));
+                }
+                if read_raw_frame(&mut decoder.stdout, expected).is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            if !failed {
+                if is_cancelled(shared, token) {
+                    *stream = None;
+                    return Err(MediaError::Backend("decode cancelled".into()));
+                }
+                match read_raw_frame(&mut decoder.stdout, expected) {
+                    Ok(pixels) => {
+                        decoder.next_pos_ms += (steps as f64 + 1.0) * frame_ms;
+                        return Ok(RawFrame {
+                            width: config.width,
+                            height: config.height,
+                            pixels,
+                            pts_ms: position_ms,
+                        });
+                    }
+                    Err(_) => {
+                        failed = true;
+                    }
+                }
+            }
+            if failed && is_cancelled(shared, token) {
+                *stream = None;
+                return Err(MediaError::Backend("decode cancelled".into()));
+            }
+        }
+    }
+
+    // Start (or restart) the stream at the requested position.
+    *stream = None;
+    if is_cancelled(shared, token) {
+        return Err(MediaError::Backend("decode cancelled".into()));
+    }
+    let mut decoder = spawn_decoder(shared, config, position_ms)?;
+    let pixels = match read_raw_frame(&mut decoder.stdout, expected) {
+        Ok(pixels) => pixels,
+        Err(err) => {
+            let stderr = decoder.stderr_text();
+            *stream = None;
+            if is_cancelled(shared, token) {
+                return Err(MediaError::Backend("decode cancelled".into()));
+            }
+            return Err(failed_frame_error(&err.to_string(), &stderr));
+        }
+    };
+    decoder.next_pos_ms = position_ms as f64 + frame_ms;
+    if is_cancelled(shared, token) {
+        *stream = None;
+        return Err(MediaError::Backend("decode cancelled".into()));
+    }
+    *stream = Some(decoder);
+    Ok(RawFrame {
+        width: config.width,
+        height: config.height,
+        pixels,
+        pts_ms: position_ms,
+    })
+}
+
 fn worker_main(
     rx: mpsc::Receiver<WorkerCommand>,
     shared: Arc<SharedState>,
@@ -433,6 +760,8 @@ fn worker_main(
     let _alive = AliveGuard {
         shared: Arc::clone(&shared),
     };
+    let mut stream: Option<StreamDecoder> = None;
+    let mut static_frame: Option<RawFrame> = None;
     loop {
         let command = match rx.recv() {
             Ok(command) => command,
@@ -473,185 +802,20 @@ fn worker_main(
                 continue;
             }
         }
-        let result = decode_one(&shared, &config, token, position_ms);
+        let result = decode_request(
+            &shared,
+            &config,
+            token,
+            position_ms,
+            &mut stream,
+            &mut static_frame,
+        );
         let mut state = shared.lock();
         if state.current_token == token && !state.shutting_down {
             state.completed_token = token;
             state.completed = Some(result);
             shared.cv.notify_all();
         }
-    }
-}
-
-fn spawn_ffmpeg(config: &WorkerConfig, position_ms: u64) -> Result<Child, MediaError> {
-    let mut command = Command::new(&config.ffmpeg);
-    command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-    if !config.static_media && position_ms > 0 {
-        command.args(["-ss", &format_seconds(position_ms)]);
-    }
-    command.args(["-noautorotate", "-i", &config.input]);
-    command.args([
-        "-frames:v",
-        "1",
-        "-an",
-        "-sn",
-        "-dn",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgba",
-        "pipe:1",
-    ]);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    command
-        .spawn()
-        .map_err(|err| MediaError::Backend(format!("failed to run ffmpeg: {err}")))
-}
-
-fn decode_one(
-    shared: &Arc<SharedState>,
-    config: &WorkerConfig,
-    token: u64,
-    position_ms: u64,
-) -> Result<RawFrame, MediaError> {
-    let expected_bytes = (config.width as u64)
-        .checked_mul(config.height as u64)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| MediaError::Backend("frame dimensions overflow".into()))?;
-    if expected_bytes == 0 {
-        return Err(MediaError::Backend("invalid zero frame dimensions".into()));
-    }
-    if expected_bytes > MAX_FRAME_BYTES {
-        return Err(MediaError::Backend(format!(
-            "decoded frame of {expected_bytes} bytes exceeds limit"
-        )));
-    }
-
-    let mut child = spawn_ffmpeg(config, position_ms)?;
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(MediaError::Backend("ffmpeg stdout pipe unavailable".into()));
-    };
-    let stderr = child.stderr.take();
-
-    {
-        let mut state = shared.lock();
-        if state.shutting_down || state.current_token != token {
-            drop(state);
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(MediaError::Backend("decode cancelled".into()));
-        }
-        state.active_child = Some(child);
-    }
-
-    let stderr_reader: Option<JoinHandle<String>> = stderr.and_then(|mut stderr| {
-        thread::Builder::new()
-            .name("kani-media-ffmpeg-stderr".into())
-            .spawn(move || {
-                let mut text = String::new();
-                let mut buf = [0u8; 4096];
-                loop {
-                    match stderr.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if text.len() < 16 * 1024 {
-                                text.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                text
-            })
-            .ok()
-    });
-
-    let mut pixels = Vec::with_capacity(expected_bytes as usize);
-    let mut limited = stdout.take(expected_bytes.saturating_add(1));
-    let read_result = limited.read_to_end(&mut pixels);
-
-    let child = {
-        let mut state = shared.lock();
-        state.active_child.take()
-    };
-
-    let cancelled = {
-        let state = shared.lock();
-        state.shutting_down || state.current_token != token
-    };
-
-    let finish_stderr = || -> String {
-        match stderr_reader {
-            Some(handle) => handle.join().unwrap_or_default(),
-            None => String::new(),
-        }
-    };
-
-    if cancelled || child.is_none() {
-        // Cancellation already killed and reaped the child.
-        if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let _ = finish_stderr();
-        return Err(MediaError::Backend("decode cancelled".into()));
-    }
-    let mut child = child.expect("checked above");
-
-    if let Err(err) = read_result {
-        let _ = child.kill();
-        let _ = child.wait();
-        let stderr = finish_stderr();
-        return Err(MediaError::Backend(format!(
-            "failed to read ffmpeg frame: {err}{}",
-            if stderr.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", stderr.trim())
-            }
-        )));
-    }
-
-    if pixels.len() as u64 != expected_bytes {
-        let _ = child.kill();
-        let _ = child.wait();
-        let stderr = finish_stderr();
-        return Err(MediaError::Backend(format!(
-            "ffmpeg produced {} bytes, expected {expected_bytes}{}",
-            pixels.len(),
-            if stderr.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", stderr.trim())
-            }
-        )));
-    }
-
-    let status = child.wait();
-    let stderr = finish_stderr();
-    match status {
-        Ok(status) if status.success() => Ok(RawFrame {
-            width: config.width,
-            height: config.height,
-            pixels,
-            pts_ms: if config.static_media { 0 } else { position_ms },
-        }),
-        Ok(status) => Err(MediaError::Backend(format!(
-            "ffmpeg exited with {status}{}",
-            if stderr.trim().is_empty() {
-                String::new()
-            } else {
-                format!(": {}", stderr.trim())
-            }
-        ))),
-        Err(err) => Err(MediaError::Backend(format!(
-            "failed to wait for ffmpeg: {err}"
-        ))),
     }
 }
 
@@ -724,14 +888,23 @@ impl FfmpegCliBackend {
         let position = self.clamp_position(position_ms);
         let token = self.next_token;
         self.next_token = self.next_token.wrapping_add(1).max(1);
-        self.pending_token = None;
+        let had_pending = self.pending_token.take().is_some();
         let worker = self
             .worker
             .as_ref()
             .ok_or_else(|| MediaError::Backend("ffmpeg worker unavailable".into()))?;
-        worker.begin_request(token, position)?;
+        worker.begin_request(token, position, had_pending)?;
         self.pending_token = Some(token);
         Ok(())
+    }
+
+    /// Number of FFmpeg decoder processes spawned so far. Sequential frame
+    /// requests reuse one persistent streaming process, so this stays small.
+    pub fn decode_process_spawns(&self) -> u64 {
+        self.worker
+            .as_ref()
+            .map(|worker| worker.spawn_count())
+            .unwrap_or(0)
     }
 
     /// Non-blocking poll for the frame requested by
@@ -773,8 +946,11 @@ impl MediaBackend for FfmpegCliBackend {
         if source.is_empty() {
             return Err(MediaError::Backend("empty source".into()));
         }
-        let info = run_probe(&self.ffprobe, source)?;
+        let (info, frame_rate) = run_probe(&self.ffprobe, source)?;
         let has_video = info.has_video && info.width > 0 && info.height > 0;
+        let frame_ms = frame_rate
+            .filter(|fps| fps.is_finite() && *fps > 0.0)
+            .map(|fps| 1000.0 / fps);
         let worker = if has_video {
             Some(FfmpegWorker::spawn(WorkerConfig {
                 ffmpeg: self.ffmpeg.clone(),
@@ -782,6 +958,7 @@ impl MediaBackend for FfmpegCliBackend {
                 width: info.width,
                 height: info.height,
                 static_media: info.duration_ms.is_none(),
+                frame_ms,
             })?)
         } else {
             None

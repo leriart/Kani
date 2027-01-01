@@ -286,3 +286,52 @@ fn invalid_source_returns_error_and_preserves_previous_state() {
     assert_eq!(backend.snapshot().source, None);
     assert_eq!(backend.frame_at(0), Err(MediaError::NotLoaded));
 }
+
+#[test]
+fn sequential_decode_reuses_one_ffmpeg_process_and_releases_fds() {
+    if skip_without_ffmpeg("sequential_decode_reuses_one_ffmpeg_process_and_releases_fds") {
+        return;
+    }
+    let dir = TempDir::new("persistent");
+    let video = dir.path("clip.mp4");
+    if !make_test_video(&video) {
+        return;
+    }
+    let source = video.to_string_lossy().to_string();
+    let fd_count = || {
+        std::fs::read_dir("/proc/self/fd")
+            .ok()
+            .map(|entries| entries.count())
+    };
+    let before = fd_count();
+    let mut previous_pixels: Option<Vec<u8>> = None;
+    for _ in 0..4 {
+        let mut backend = FfmpegCliBackend::new();
+        backend.load(&source).unwrap();
+        let first = backend.frame_at(0).unwrap();
+        let mut last = first.pixels.clone();
+        for position in [100u64, 200, 300, 400] {
+            let frame = backend.frame_at(position).unwrap();
+            assert_eq!(frame.pts_ms, position);
+            assert_eq!(frame.len_bytes(), 64 * 48 * 4);
+            assert_ne!(frame.pixels, last, "frame at {position} should advance");
+            last = frame.pixels;
+        }
+        assert_eq!(
+            backend.decode_process_spawns(),
+            1,
+            "sequential frames should reuse one persistent ffmpeg process"
+        );
+        if let Some(previous) = &previous_pixels {
+            assert_eq!(&last, previous, "decoded output must stay deterministic");
+        }
+        previous_pixels = Some(last);
+        drop(backend);
+    }
+    if let (Some(before), Some(after)) = (before, fd_count()) {
+        assert!(
+            after <= before + 2,
+            "persistent decoder churn leaked fds: {before} -> {after}"
+        );
+    }
+}

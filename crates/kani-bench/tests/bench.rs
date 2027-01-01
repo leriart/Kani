@@ -236,6 +236,12 @@ fn memory_bounds_and_reclaim_hold_or_skip_cleanly() {
     assert!(bounds.before_reclaim.stats.texture_cache_bytes <= bounds.limits.image_max_texture_bytes);
     assert!(bounds.before_reclaim.stats.layer_pool_bytes <= bounds.limits.layer_pool_max_bytes);
     assert!(bounds.after_reclaim.caches.cached_bytes <= bounds.before_reclaim.caches.cached_bytes);
+    let soak = section.soak.as_ref().expect("soak report");
+    assert!(soak.within_bounds, "soak bounds exceeded: {soak:?}");
+    assert!(soak.stable_counts, "steady-state counts grew: {soak:?}");
+    assert!(soak.video_within);
+    assert!(soak.video_frames_uploaded > 0);
+    assert!(soak.max_textures >= soak.baseline_textures);
 }
 
 #[test]
