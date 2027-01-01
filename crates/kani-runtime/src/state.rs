@@ -234,6 +234,11 @@ pub struct RuntimeConfig {
     pub greetd_socket: Option<PathBuf>,
     /// Injectable deterministic backend for QtQuick.Dialogs / Qt.labs.platform.
     pub dialog_backend: DialogBackend,
+    /// When true, `Quickshell.reload()` only queues a reload request and the
+    /// embedding host/runtime emits `reloadCompleted`/`reloadFailed` after it
+    /// has loaded the new generation. Headless standalone runtimes default to
+    /// false and complete the request in place.
+    pub managed_reload: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -265,6 +270,7 @@ impl Default for RuntimeConfig {
             pipewire_dump: None,
             greetd_socket: None,
             dialog_backend: DialogBackend::default(),
+            managed_reload: false,
         }
     }
 }
@@ -409,6 +415,12 @@ impl RuntimeConfig {
 
     pub fn with_dialog_color_selection(mut self, color: impl Into<String>) -> Self {
         self.dialog_backend = self.dialog_backend.with_color_selection(color);
+        self
+    }
+
+    /// Mark this runtime as host-managed for reload completion.
+    pub fn with_managed_reload(mut self, managed: bool) -> Self {
+        self.managed_reload = managed;
         self
     }
 }
@@ -741,6 +753,16 @@ pub(crate) struct RuntimeState {
     pub services: crate::services::ServiceRuntimeState,
     pub dialogs: DialogState,
     pub wayland_protocol: WaylandProtocolBackend,
+    /// Reload lifecycle shared with the QML `Quickshell` singleton.
+    pub managed_reload: bool,
+    pub reload_pending: bool,
+    pub reload_request_count: u64,
+    pub reload_completed_count: u64,
+    pub reload_failed_count: u64,
+    pub last_reload_error: String,
+    pub inhibit_reload_popup: bool,
+    pub watch_files: bool,
+    pub watch_files_explicit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -769,6 +791,7 @@ impl RuntimeState {
             .map(|(path, text)| (path.clone(), text.as_bytes().to_vec()))
             .collect();
         let dialogs = DialogState::from_backend(&config.dialog_backend);
+        let managed_reload = config.managed_reload;
         Self {
             config,
             screens,
@@ -786,6 +809,15 @@ impl RuntimeState {
             services: crate::services::ServiceRuntimeState::default(),
             dialogs,
             wayland_protocol: WaylandProtocolBackend::default(),
+            managed_reload,
+            reload_pending: false,
+            reload_request_count: 0,
+            reload_completed_count: 0,
+            reload_failed_count: 0,
+            last_reload_error: String::new(),
+            inhibit_reload_popup: false,
+            watch_files: true,
+            watch_files_explicit: false,
         }
     }
 

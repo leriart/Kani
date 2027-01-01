@@ -29,7 +29,7 @@ pub fn install_quickshell_types(engine: &mut Engine) {
             ("shellId", PropertyKind::String, QmlValue::String("kani".into())),
             ("processId", PropertyKind::Int, QmlValue::Number(0.0)),
             ("workingDirectory", PropertyKind::String, QmlValue::String(String::new())),
-            ("watchFiles", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("watchFiles", PropertyKind::Bool, QmlValue::Bool(true)),
         ] {
             add_prop(meta, name, kind, default, false);
         }

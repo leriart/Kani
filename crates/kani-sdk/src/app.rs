@@ -1093,6 +1093,11 @@ impl KaniApp {
         let mut diagnostics = Vec::new();
         let mut document = QmlDocument::new();
         register_engine_types(document.engine_mut());
+        kani_engine::install_sdk_runtime_hooks(
+            document.engine_mut(),
+            &self.screens,
+            &self.env,
+        );
 
         for hook in &self.type_hooks {
             let mut registry = document.engine().types().clone();
@@ -1766,6 +1771,12 @@ impl KaniApp {
                 }
                 self.set_state(previous_state);
                 self.last_reload_error = Some(err.to_string());
+                if let Some(document) = self.document.as_mut() {
+                    kani_engine::runtime_notify_reload_failed(
+                        document.engine_mut(),
+                        &err.to_string(),
+                    );
+                }
                 self.emit(KaniEvent::ReloadFailed {
                     generation: attempted,
                     diagnostics: build.diagnostics,
@@ -1823,6 +1834,9 @@ impl KaniApp {
                     generation: attempted,
                     windows: snapshots,
                 });
+                if let Some(document) = self.document.as_mut() {
+                    kani_engine::runtime_notify_reload_completed(document.engine_mut());
+                }
                 self.emit(KaniEvent::Reloaded {
                     generation: attempted,
                     diagnostics: build.diagnostics,
@@ -1884,16 +1898,31 @@ impl KaniApp {
         self.sync_document_diagnostics();
         self.tick_services(dt);
 
+        let mut reloaded = false;
+        let requested = self
+            .document
+            .as_mut()
+            .is_some_and(|document| kani_engine::runtime_take_reload_request(document.engine_mut()));
+        if requested && self.state == LifecycleState::Running {
+            if let Ok(did_reload) = self.reload_with_reason(ReloadReason::Manual) {
+                reloaded = did_reload;
+            }
+        }
+        let (watch_value, watch_explicit) = self
+            .document
+            .as_ref()
+            .map(|document| kani_engine::runtime_watch_files(document.engine()))
+            .unwrap_or((false, false));
+        let watcher_enabled = !watch_explicit || watch_value;
         let now_ms = self.clock.now_ms();
         let changed = self.watcher.poll(now_ms);
-        let mut reloaded = false;
         if !changed.is_empty() {
             let qml_changes = self.handle_shader_changes(&changed);
-            if !qml_changes.is_empty() {
+            if !qml_changes.is_empty() && watcher_enabled && self.state == LifecycleState::Running {
                 if let Ok(did_reload) =
                     self.reload_with_reason(ReloadReason::Watcher(qml_changes))
                 {
-                    reloaded = did_reload;
+                    reloaded = reloaded || did_reload;
                 }
             }
         }
@@ -2060,9 +2089,45 @@ impl KaniApp {
         Ok(pixels)
     }
 
+    /// Programmatically queue a host reload request (handled by the next
+    /// `step()`/`pump()`), mirroring `Quickshell.reload()`.
+    pub fn request_reload(&mut self) -> bool {
+        self.document
+            .as_mut()
+            .is_some_and(|document| kani_engine::runtime_request_reload(document.engine_mut()))
+    }
+
+    /// Inhibit the reload popup for this shell.
+    pub fn inhibit_reload_popup(&mut self) -> bool {
+        self.document.as_mut().is_some_and(|document| {
+            kani_engine::runtime_inhibit_reload_popup(document.engine_mut())
+        })
+    }
+
+    /// Whether the reload popup has been inhibited.
+    pub fn reload_popup_inhibited(&self) -> bool {
+        self.document
+            .as_ref()
+            .is_some_and(|document| kani_engine::runtime_reload_popup_inhibited(document.engine()))
+    }
+
+    /// `(watchFiles, explicitly-set)` for the loaded QML root.
+    pub fn watch_files(&self) -> (bool, bool) {
+        self.document
+            .as_ref()
+            .map(|document| kani_engine::runtime_watch_files(document.engine()))
+            .unwrap_or((false, false))
+    }
+
     /// Convenience access to `qml_runtime::Engine` of the loaded document.
     pub fn engine(&self) -> Option<&qml_runtime::Engine> {
         self.document.as_ref().map(|document| document.engine())
+    }
+
+    /// Mutable access to the loaded document's engine (for host-injected
+    /// signals/functions). The scene is re-synced on the next tick/step.
+    pub fn engine_mut(&mut self) -> Option<&mut qml_runtime::Engine> {
+        self.document.as_mut().map(|document| document.engine_mut())
     }
 
     /// Compile-only check that the SDK's Wayland host path resolves.

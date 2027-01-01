@@ -159,6 +159,7 @@ impl HeadlessShell {
         self.apply_manifest()?;
         self.runtime.flush();
         let _ = self.pump_protocol_actions()?;
+        let _ = self.runtime.take_manifest_changed();
         self.frame_dirty = true;
         Ok(())
     }
@@ -173,6 +174,7 @@ impl HeadlessShell {
         self.apply_manifest()?;
         self.runtime.flush();
         let _ = self.pump_protocol_actions()?;
+        let _ = self.runtime.take_manifest_changed();
         self.frame_dirty = true;
         Ok(())
     }
@@ -1146,6 +1148,10 @@ impl HeadlessShell {
     pub fn tick(&mut self, dt_ms: f64) {
         self.runtime.tick(dt_ms);
         self.runtime.flush();
+        if self.runtime.take_manifest_changed() {
+            self.refresh_metadata();
+            let _ = self.apply_manifest();
+        }
         let _ = self.pump_protocol_actions();
         self.ticks += 1;
         if self.runtime.take_frame_dirty() {
@@ -1159,6 +1165,10 @@ impl HeadlessShell {
     pub fn tick_dirty(&mut self, dt_ms: f64) {
         self.runtime.tick(dt_ms);
         self.runtime.flush();
+        if self.runtime.take_manifest_changed() {
+            self.refresh_metadata();
+            let _ = self.apply_manifest();
+        }
         let _ = self.pump_protocol_actions();
         self.ticks += 1;
         if self.runtime.take_frame_dirty() {

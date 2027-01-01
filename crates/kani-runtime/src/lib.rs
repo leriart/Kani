@@ -88,6 +88,117 @@ pub struct Runtime {
     x11: Rc<RefCell<x11::X11HeadlessBackend>>,
 }
 
+pub(crate) struct InstalledRuntime {
+    pub shared: SharedState,
+    pub quickshell: ObjectId,
+    pub hyprland: ObjectId,
+    pub service_singletons: BTreeMap<&'static str, ObjectId>,
+    pub ipc: Arc<Mutex<IpcRegistry>>,
+    pub x11: Rc<RefCell<x11::X11HeadlessBackend>>,
+}
+
+pub(crate) fn install_runtime_into(
+    engine: &mut Engine,
+    config: RuntimeConfig,
+) -> InstalledRuntime {
+    let shared = Rc::new(RefCell::new(RuntimeState::new(config)));
+    let x11_backend = Rc::new(RefCell::new(x11::X11HeadlessBackend::new()));
+    {
+        let screens = shared
+            .borrow()
+            .screens
+            .iter()
+            .map(|screen| x11::X11HeadlessScreen {
+                name: screen.name.clone(),
+                x: screen.x,
+                y: screen.y,
+                width: screen.width.max(0) as u32,
+                height: screen.height.max(0) as u32,
+                scale: screen.scale,
+                primary: screen.primary,
+            })
+            .collect::<Vec<_>>();
+        x11_backend.borrow_mut().set_screens(screens);
+    }
+    // kani-shell first provides the complete base metadata (signals,
+    // methods, defaults); kani-runtime extends it and adds native hooks.
+    kani_shell::register_engine_types(engine);
+    types::register_qtquick_types(engine);
+    types::register_qtquick_native_hooks(engine);
+    types::register_qtquick_metric_hooks(engine, shared.clone());
+    quickshell::install_quickshell_types(engine);
+    io::install_io_types(engine);
+    services::install_service_types(engine);
+    qt::install_qt_singleton(engine);
+    qt_controls::install_controls(engine);
+    qt_dialogs::install_dialogs(engine, shared.clone());
+    qt_effects::install_effect_types(engine);
+    qt_multimedia::install_multimedia(engine);
+    qt_kirigami::install_kirigami(engine);
+    advanced::install_advanced_types(engine);
+    x11::install_x11_types(engine);
+    parity::install_parity_types(engine);
+    quickshell_advanced::install_quickshell_advanced_types(engine);
+    qsmenu::install_qsmenu_types(engine);
+    widgets::install_widget_types(engine);
+    greetd::install_greetd_types(engine);
+    platform::install_platform_types(engine);
+
+    quickshell::register_variants_hooks(engine, shared.clone());
+    io::register_io_hooks(engine, shared.clone());
+    services::register_service_factories(engine);
+    x11::register_x11_hooks(engine, x11_backend.clone());
+
+    let (quickshell, hyprland) =
+        quickshell::install_quickshell_singleton(engine, shared.clone());
+    let service_singletons =
+        services::install_service_singletons(engine, shared.clone());
+    services::register_service_runtime_hooks(engine, shared.clone());
+
+    let ipc = Arc::new(Mutex::new(IpcRegistry::new()));
+    let ipc_pending = Rc::new(RefCell::new(HashSet::new()));
+    ipc::install_ipc_hooks(engine, ipc.clone(), ipc_pending.clone());
+    advanced::register_advanced_hooks(engine, shared.clone());
+    parity::register_parity_hooks(engine, shared.clone());
+    qsmenu::install_desktop_bridge(engine, &shared);
+    qsmenu::register_qsmenu_hooks(engine, shared.clone());
+    quickshell_advanced::register_quickshell_advanced_hooks(engine, shared.clone());
+    platform::register_platform_hooks(engine, shared.clone());
+    widgets::register_widget_hooks(engine, shared.clone());
+    greetd::register_greetd_hooks(engine, shared.clone());
+
+    {
+        let destroy_shared = shared.clone();
+        let destroy_ipc = ipc.clone();
+        let destroy_pending = ipc_pending.clone();
+        engine.register_native_global_destroy_hook(move |_engine, object| {
+            {
+                let mut state = destroy_shared.borrow_mut();
+                state.raw_levels.remove(&object);
+                state.variants.remove(&object);
+            }
+            destroy_pending.borrow_mut().remove(&object);
+            let mut registry = ipc::lock_registry(&destroy_ipc);
+            registry.unregister_object(object);
+        });
+    }
+
+    InstalledRuntime {
+        shared,
+        quickshell,
+        hyprland,
+        service_singletons,
+        ipc,
+        x11: x11_backend,
+    }
+}
+
+/// Install the complete Quickshell/Kabuto runtime layer into an engine owned
+/// by an embedder (for example the SDK `QmlDocument` bridge).
+pub fn install_into_engine(engine: &mut Engine, config: RuntimeConfig) {
+    let _ = install_runtime_into(engine, config);
+}
+
 impl Default for Runtime {
     fn default() -> Self {
         Self::new()
@@ -115,97 +226,15 @@ impl Runtime {
 
     /// Attach the runtime layer to an existing engine.
     pub fn from_engine(mut engine: Engine, config: RuntimeConfig) -> Self {
-        let shared = Rc::new(RefCell::new(RuntimeState::new(config)));
-        let x11_backend = Rc::new(RefCell::new(x11::X11HeadlessBackend::new()));
-        {
-            let screens = shared
-                .borrow()
-                .screens
-                .iter()
-                .map(|screen| x11::X11HeadlessScreen {
-                    name: screen.name.clone(),
-                    x: screen.x,
-                    y: screen.y,
-                    width: screen.width.max(0) as u32,
-                    height: screen.height.max(0) as u32,
-                    scale: screen.scale,
-                    primary: screen.primary,
-                })
-                .collect::<Vec<_>>();
-            x11_backend.borrow_mut().set_screens(screens);
-        }
-        // kani-shell first provides the complete base metadata (signals,
-        // methods, defaults); kani-runtime extends it and adds native hooks.
-        kani_shell::register_engine_types(&mut engine);
-        types::register_qtquick_types(&mut engine);
-        types::register_qtquick_native_hooks(&mut engine);
-        types::register_qtquick_metric_hooks(&mut engine, shared.clone());
-        quickshell::install_quickshell_types(&mut engine);
-        io::install_io_types(&mut engine);
-        services::install_service_types(&mut engine);
-        qt::install_qt_singleton(&mut engine);
-        qt_controls::install_controls(&mut engine);
-        qt_dialogs::install_dialogs(&mut engine, shared.clone());
-        qt_effects::install_effect_types(&mut engine);
-        qt_multimedia::install_multimedia(&mut engine);
-        qt_kirigami::install_kirigami(&mut engine);
-        advanced::install_advanced_types(&mut engine);
-        x11::install_x11_types(&mut engine);
-        parity::install_parity_types(&mut engine);
-        quickshell_advanced::install_quickshell_advanced_types(&mut engine);
-        qsmenu::install_qsmenu_types(&mut engine);
-        widgets::install_widget_types(&mut engine);
-        greetd::install_greetd_types(&mut engine);
-        platform::install_platform_types(&mut engine);
-
-        quickshell::register_variants_hooks(&mut engine, shared.clone());
-        io::register_io_hooks(&mut engine, shared.clone());
-        services::register_service_factories(&mut engine);
-        x11::register_x11_hooks(&mut engine, x11_backend.clone());
-
-        let (quickshell, hyprland) =
-            quickshell::install_quickshell_singleton(&mut engine, shared.clone());
-        let service_singletons =
-            services::install_service_singletons(&mut engine, shared.clone());
-        services::register_service_runtime_hooks(&mut engine, shared.clone());
-
-        let ipc = Arc::new(Mutex::new(IpcRegistry::new()));
-        let ipc_pending = Rc::new(RefCell::new(HashSet::new()));
-        ipc::install_ipc_hooks(&mut engine, ipc.clone(), ipc_pending.clone());
-        advanced::register_advanced_hooks(&mut engine, shared.clone());
-        parity::register_parity_hooks(&mut engine, shared.clone());
-        qsmenu::install_desktop_bridge(&mut engine, &shared);
-        qsmenu::register_qsmenu_hooks(&mut engine, shared.clone());
-        quickshell_advanced::register_quickshell_advanced_hooks(&mut engine, shared.clone());
-        widgets::register_widget_hooks(&mut engine, shared.clone());
-        greetd::register_greetd_hooks(&mut engine, shared.clone());
-        platform::register_platform_hooks(&mut engine, shared.clone());
-
-        // Object destruction must clean every engine-keyed map so repeated
-        // create/destroy/reload cycles return to their baseline size.
-        {
-            let destroy_shared = shared.clone();
-            let destroy_ipc = ipc.clone();
-            let destroy_pending = ipc_pending.clone();
-            engine.register_native_global_destroy_hook(move |_engine, object| {
-                {
-                    let mut state = destroy_shared.borrow_mut();
-                    state.raw_levels.remove(&object);
-                    state.variants.remove(&object);
-                }
-                destroy_pending.borrow_mut().remove(&object);
-                let mut registry = ipc::lock_registry(&destroy_ipc);
-                registry.unregister_object(object);
-            });
-        }
+        let installed = install_runtime_into(&mut engine, config);
 
         Self {
             engine,
-            shared,
-            quickshell,
-            hyprland,
-            service_singletons,
-            ipc,
+            shared: installed.shared,
+            quickshell: installed.quickshell,
+            hyprland: installed.hyprland,
+            service_singletons: installed.service_singletons,
+            ipc: installed.ipc,
             ipc_server: None,
             root: None,
             ticks: 0,
@@ -214,7 +243,7 @@ impl Runtime {
             frame_meter_count: 0,
             frame_meter_last_ms: 0.0,
             frame_meter_total_ms: 0.0,
-            x11: x11_backend,
+            x11: installed.x11,
         }
     }
 
@@ -1778,6 +1807,156 @@ impl Runtime {
         names.sort();
         names.dedup();
         names
+    }
+
+    /// Set the shell root directory used for relative imports/assets.
+    pub fn set_shell_root(&mut self, dir: impl AsRef<Path>) {
+        self.engine.set_shell_root(dir);
+    }
+
+    // ------------------------------------------------------------------
+    // Quickshell reload lifecycle
+    // ------------------------------------------------------------------
+
+    /// Whether reload completion is driven by an embedding host.
+    pub fn managed_reload(&self) -> bool {
+        self.shared.borrow().managed_reload
+    }
+
+    /// Toggle host-managed reload completion.
+    pub fn set_managed_reload(&mut self, managed: bool) {
+        self.shared.borrow_mut().managed_reload = managed;
+        let _ = self
+            .engine
+            .set_property(self.quickshell, "__reloadManaged", QmlValue::Bool(managed));
+    }
+
+    /// Programmatic reload request (`Quickshell.reload()` or host API).
+    /// In host-managed mode this only queues the request; standalone headless
+    /// runtimes complete it immediately for backwards-compatible tests.
+    pub fn request_reload(&mut self) {
+        let managed = self.shared.borrow().managed_reload;
+        {
+            let mut state = self.shared.borrow_mut();
+            state.reload_request_count += 1;
+            state.reload_pending = true;
+        }
+        let count = self.shared.borrow().reload_request_count;
+        let _ = self
+            .engine
+            .set_property(self.quickshell, "__reloadRequested", QmlValue::Bool(true));
+        let _ = self
+            .engine
+            .set_property(self.quickshell, "__reloadCount", QmlValue::Number(count as f64));
+        if !managed {
+            self.notify_reload_completed();
+        }
+    }
+
+    /// Whether a host-managed reload request is waiting to be consumed.
+    pub fn reload_requested(&self) -> bool {
+        self.shared.borrow().reload_pending
+    }
+
+    /// Consume a pending reload request.
+    pub fn take_reload_request(&mut self) -> bool {
+        let pending = {
+            let mut state = self.shared.borrow_mut();
+            let pending = state.reload_pending;
+            state.reload_pending = false;
+            pending
+        };
+        if pending {
+            let _ = self
+                .engine
+                .set_property(self.quickshell, "__reloadRequested", QmlValue::Bool(false));
+        }
+        pending
+    }
+
+    /// Emit `Quickshell.reloadCompleted` after a successful host reload.
+    pub fn notify_reload_completed(&mut self) {
+        let completed = {
+            let mut state = self.shared.borrow_mut();
+            state.reload_pending = false;
+            state.reload_completed_count += 1;
+            state.last_reload_error.clear();
+            state.reload_completed_count
+        };
+        let _ = self
+            .engine
+            .set_property(self.quickshell, "__reloadRequested", QmlValue::Bool(false));
+        let _ = self.engine.set_property(
+            self.quickshell,
+            "__reloadCompletedCount",
+            QmlValue::Number(completed as f64),
+        );
+        let _ = self
+            .engine
+            .set_property(self.quickshell, "__lastReloadError", QmlValue::String(String::new()));
+        let _ = self.engine.emit_signal(self.quickshell, "reloadCompleted", Vec::new());
+    }
+
+    /// Emit `Quickshell.reloadFailed` while keeping the previous root.
+    pub fn notify_reload_failed(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        let failed = {
+            let mut state = self.shared.borrow_mut();
+            state.reload_pending = false;
+            state.reload_failed_count += 1;
+            state.last_reload_error = message.clone();
+            state.reload_failed_count
+        };
+        let _ = self
+            .engine
+            .set_property(self.quickshell, "__reloadRequested", QmlValue::Bool(false));
+        let _ = self.engine.set_property(
+            self.quickshell,
+            "__reloadFailedCount",
+            QmlValue::Number(failed as f64),
+        );
+        let _ = self.engine.set_property(
+            self.quickshell,
+            "__lastReloadError",
+            QmlValue::String(message.clone()),
+        );
+        let _ = self
+            .engine
+            .emit_signal(self.quickshell, "reloadFailed", vec![QmlValue::String(message)]);
+    }
+
+    /// Inhibit the reload popup for subsequent reloads.
+    pub fn inhibit_reload_popup(&mut self) {
+        self.shared.borrow_mut().inhibit_reload_popup = true;
+        let _ = self.engine.set_property(
+            self.quickshell,
+            "__reloadPopupInhibited",
+            QmlValue::Bool(true),
+        );
+    }
+
+    /// Whether the reload popup has been inhibited.
+    pub fn reload_popup_inhibited(&self) -> bool {
+        self.shared.borrow().inhibit_reload_popup
+    }
+
+    /// Configured `watchFiles` value and whether the shell set it explicitly.
+    pub fn watch_files_setting(&self) -> (bool, bool) {
+        let value = self
+            .engine
+            .get_property(self.quickshell, "watchFiles")
+            .ok()
+            .map(|v| v.is_truthy())
+            .unwrap_or_else(|| self.shared.borrow().watch_files);
+        let explicit = self.shared.borrow().watch_files_explicit;
+        (value, explicit)
+    }
+
+    /// Effective watcher enablement: explicit setting wins, otherwise the
+    /// historical live-shell default (enabled) is preserved.
+    pub fn watch_files_enabled(&self) -> bool {
+        let (value, explicit) = self.watch_files_setting();
+        !explicit || value
     }
 
     /// Inspect an injected FileView virtual file (after reload/writes).

@@ -26,10 +26,13 @@ pub use bridge::{
     build_object_scene, build_window_scene, is_window_type, video_frame_revision, QmlDocument,
 };
 pub use shell::{
-    default_screens, manifest_session_plan, manifest_session_plan_pure, read_popup_anchor,
-    read_region_from_value, read_region_value, role_from_manifest, runtime_screen_from_info,
-    screen_info_from_runtime, screens_from_env, window_config_from_manifest, ManifestSessionPlan,
-    PlannedWindow, PopupAnchorData, ShellRuntime,
+    default_screens, install_runtime_hooks, manifest_session_plan, manifest_session_plan_pure,
+    read_popup_anchor, read_region_from_value, read_region_value, role_from_manifest,
+    runtime_inhibit_reload_popup, runtime_notify_reload_completed, runtime_notify_reload_failed,
+    runtime_reload_popup_inhibited, runtime_request_reload, runtime_screen_from_info,
+    runtime_take_reload_request, runtime_watch_files, screen_info_from_runtime, screens_from_env, install_sdk_runtime_hooks,
+    window_config_from_manifest, ManifestSessionPlan, PlannedWindow, PopupAnchorData,
+    ShellRuntime,
 };
 pub use kani_render::{
     Border, Color, Effect, Gradient, GradientStop, HorizontalAlignment, ImageData, ImageFit,

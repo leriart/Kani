@@ -79,6 +79,9 @@ pub struct ShellRuntime {
     base_dir: Option<PathBuf>,
     frame_dirty: bool,
     last_video_revision: u64,
+    source_file: Option<PathBuf>,
+    source_str: Option<String>,
+    manifest_changed: bool,
 }
 
 fn clear_runtime_frame_slots(runtime: &Runtime) {
@@ -104,12 +107,17 @@ impl ShellRuntime {
     /// QML come from the config (`KANI_SCREENS` or one headless screen unless
     /// overridden with [`ShellRuntime::with_screens`]).
     pub fn new(config: RuntimeConfig) -> Self {
+        let mut config = config;
+        config.managed_reload = true;
         Self {
             runtime: Runtime::with_config(config.clone()),
             config,
             base_dir: None,
             frame_dirty: true,
             last_video_revision: 0,
+            source_file: None,
+            source_str: None,
+            manifest_changed: false,
         }
     }
 
@@ -125,21 +133,31 @@ impl ShellRuntime {
     }
 
     /// Load QML source text, applying the namespace enum preprocessor.
+    ///
+    /// Each generation is loaded into a fresh runtime and swapped in only on
+    /// success, so a parse/load error leaves the previous root and services
+    /// untouched.
     pub fn load_str(&mut self, source: &str) -> Result<ObjectId, qml_runtime::LoadError> {
-        // Loading a new generation starts from a fresh runtime so old window
-        // objects do not leak into the manifest on reload. Release any live
-        // media frame slots owned by the previous generation first.
         clear_runtime_frame_slots(&self.runtime);
-        self.runtime = Runtime::with_config(self.config.clone());
-        self.base_dir = None;
-        self.runtime.engine_mut().set_flush_hooks_enabled(false);
+        let mut new_runtime = Runtime::with_config(self.config.clone());
+        new_runtime.engine_mut().set_flush_hooks_enabled(false);
         let rewritten = rewrite_qml_enums(source);
-        let root = self.runtime.engine_mut().load_str(&rewritten)?;
-        self.runtime.engine_mut().flush();
-        self.runtime.engine_mut().set_flush_hooks_enabled(true);
-        self.frame_dirty = true;
-        self.last_video_revision = crate::bridge::video_frame_revision(self.runtime.engine());
-        Ok(root)
+        let result = new_runtime.reload_str(&rewritten);
+        new_runtime.engine_mut().set_flush_hooks_enabled(true);
+        match result {
+            Ok(root) => {
+                self.runtime = new_runtime;
+                self.base_dir = None;
+                self.source_file = None;
+                self.source_str = Some(source.to_string());
+                self.frame_dirty = true;
+                self.manifest_changed = true;
+                self.last_video_revision =
+                    crate::bridge::video_frame_revision(self.runtime.engine());
+                Ok(root)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Load a QML file, rewriting enum constants and tracking its directory
@@ -148,24 +166,99 @@ impl ShellRuntime {
         let path = path.as_ref();
         let parent = path.parent().map(Path::to_path_buf);
         clear_runtime_frame_slots(&self.runtime);
-        self.runtime = Runtime::with_config(self.config.clone());
-        self.base_dir = parent.clone();
-        self.runtime.engine_mut().set_flush_hooks_enabled(false);
-        let root = match std::fs::read_to_string(path) {
+        let mut new_runtime = Runtime::with_config(self.config.clone());
+        new_runtime.engine_mut().set_flush_hooks_enabled(false);
+        let result = match std::fs::read_to_string(path) {
             Ok(source) => {
                 if let Some(dir) = &parent {
-                    self.runtime.engine_mut().set_shell_root(dir);
+                    new_runtime.set_shell_root(dir);
                 }
                 let rewritten = rewrite_qml_enums(&source);
-                self.runtime.engine_mut().load_str(&rewritten)?
+                new_runtime.reload_str(&rewritten)
             }
-            Err(_) => self.runtime.load_file(path)?,
+            Err(_) => new_runtime.reload_file(path),
         };
-        self.runtime.engine_mut().flush();
-        self.runtime.engine_mut().set_flush_hooks_enabled(true);
-        self.frame_dirty = true;
-        self.last_video_revision = crate::bridge::video_frame_revision(self.runtime.engine());
-        Ok(root)
+        new_runtime.engine_mut().set_flush_hooks_enabled(true);
+        match result {
+            Ok(root) => {
+                self.runtime = new_runtime;
+                self.base_dir = parent;
+                self.source_file = Some(path.to_path_buf());
+                self.source_str = None;
+                self.frame_dirty = true;
+                self.manifest_changed = true;
+                self.last_video_revision =
+                    crate::bridge::video_frame_revision(self.runtime.engine());
+                Ok(root)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Whether a reload request is pending.
+    pub fn reload_requested(&self) -> bool {
+        self.runtime.reload_requested()
+    }
+
+    /// Consume a pending `Quickshell.reload()` request.
+    pub fn take_reload_request(&mut self) -> bool {
+        self.runtime.take_reload_request()
+    }
+
+    /// Reload the last loaded source transactionally and emit
+    /// `Quickshell.reloadCompleted` / `reloadFailed` at the right time.
+    pub fn reload_from_source(&mut self) -> Result<(), String> {
+        let result = if let Some(path) = self.source_file.clone() {
+            self.load_file(&path)
+        } else if let Some(source) = self.source_str.clone() {
+            self.load_str(&source)
+        } else {
+            return Err("no shell source loaded to reload".to_string());
+        };
+        match result {
+            Ok(_) => {
+                self.runtime.notify_reload_completed();
+                self.flush();
+                Ok(())
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.runtime.notify_reload_failed(message.clone());
+                self.flush();
+                Err(message)
+            }
+        }
+    }
+
+    /// Process a pending `Quickshell.reload()` request, if any.
+    pub fn process_reload_request(&mut self) -> Option<Result<(), String>> {
+        if self.runtime.take_reload_request() {
+            Some(self.reload_from_source())
+        } else {
+            None
+        }
+    }
+
+    /// Whether the manifest changed due to a reload since the last check.
+    pub fn take_manifest_changed(&mut self) -> bool {
+        std::mem::take(&mut self.manifest_changed)
+    }
+
+    /// Effective file-watcher enablement (`watchFiles`).
+    pub fn watch_files_enabled(&self) -> bool {
+        self.runtime.watch_files_enabled()
+    }
+
+    pub fn watch_files_setting(&self) -> (bool, bool) {
+        self.runtime.watch_files_setting()
+    }
+
+    pub fn inhibit_reload_popup(&mut self) {
+        self.runtime.inhibit_reload_popup();
+    }
+
+    pub fn reload_popup_inhibited(&self) -> bool {
+        self.runtime.reload_popup_inhibited()
     }
 
     pub fn base_dir(&self) -> Option<&Path> {
@@ -310,6 +403,7 @@ impl ShellRuntime {
 
     /// Advance the QML runtime clock by `dt_ms`.
     pub fn tick(&mut self, dt_ms: f64) {
+        let _ = self.process_reload_request();
         self.runtime.tick(dt_ms);
         self.refresh_video_revision();
     }
@@ -877,3 +971,164 @@ pub fn manifest_session_plan_pure(
 // Keep `region_to_input_region` re-exported for callers converting their own
 // `kani-shell` regions alongside manifest plans.
 pub use kani_session::region_to_input_region as region_to_wayland_input;
+
+
+// ---------------------------------------------------------------------------
+// Host-facing runtime helpers (SDK reload lifecycle, watchFiles, signals)
+// ---------------------------------------------------------------------------
+
+fn quickshell_object(engine: &Engine) -> Option<ObjectId> {
+    engine
+        .global_value("Quickshell")
+        .and_then(|value| value.as_object())
+        .or_else(|| {
+            engine
+                .object_ids()
+                .into_iter()
+                .find(|id| engine.type_name(*id) == Some("Quickshell"))
+        })
+}
+
+/// Install the complete Quickshell/Kabuto runtime layer into an existing
+/// engine (used by the SDK `QmlDocument` host).
+pub fn install_runtime_hooks(engine: &mut Engine, config: RuntimeConfig) {
+    kani_runtime::install_into_engine(engine, config);
+}
+
+/// SDK-facing helper: install the runtime layer configured with the host's
+/// screens and environment, with reload completion managed by the SDK host.
+pub fn install_sdk_runtime_hooks(
+    engine: &mut Engine,
+    screens: &[ScreenInfo],
+    env: &std::collections::BTreeMap<String, String>,
+) {
+    let mut config = RuntimeConfig::isolated();
+    config.screens = Some(
+        screens
+            .iter()
+            .map(runtime_screen_from_info)
+            .collect::<Vec<_>>(),
+    );
+    config.env = env.clone();
+    config.managed_reload = true;
+    kani_runtime::install_into_engine(engine, config);
+}
+
+/// Consume a pending `Quickshell.reload()` / programmatic reload request.
+pub fn runtime_take_reload_request(engine: &mut Engine) -> bool {
+    let Some(quickshell) = quickshell_object(engine) else {
+        return false;
+    };
+    let pending = engine
+        .get_property(quickshell, "__reloadRequested")
+        .ok()
+        .map(|value| value.is_truthy())
+        .unwrap_or(false);
+    if pending {
+        let _ = engine.set_property(quickshell, "__reloadRequested", QmlValue::Bool(false));
+    }
+    pending
+}
+
+/// Programmatically queue a reload request on the QML `Quickshell` singleton.
+pub fn runtime_request_reload(engine: &mut Engine) -> bool {
+    let Some(quickshell) = quickshell_object(engine) else {
+        return false;
+    };
+    let count = engine
+        .get_property(quickshell, "__reloadCount")
+        .ok()
+        .and_then(|value| value.as_f64())
+        .unwrap_or(0.0)
+        + 1.0;
+    let _ = engine.set_property(quickshell, "__reloadCount", QmlValue::Number(count));
+    let _ = engine.set_property(quickshell, "__reloadRequested", QmlValue::Bool(true));
+    true
+}
+
+/// Emit `Quickshell.reloadCompleted` on the current generation.
+pub fn runtime_notify_reload_completed(engine: &mut Engine) {
+    let Some(quickshell) = quickshell_object(engine) else {
+        return;
+    };
+    let completed = engine
+        .get_property(quickshell, "__reloadCompletedCount")
+        .ok()
+        .and_then(|value| value.as_f64())
+        .unwrap_or(0.0)
+        + 1.0;
+    let _ = engine.set_property(
+        quickshell,
+        "__reloadCompletedCount",
+        QmlValue::Number(completed),
+    );
+    let _ = engine.set_property(quickshell, "__reloadRequested", QmlValue::Bool(false));
+    let _ = engine.set_property(
+        quickshell,
+        "__lastReloadError",
+        QmlValue::String(String::new()),
+    );
+    let _ = engine.emit_signal(quickshell, "reloadCompleted", Vec::new());
+    engine.flush();
+}
+
+/// Emit `Quickshell.reloadFailed` while keeping the previous generation.
+pub fn runtime_notify_reload_failed(engine: &mut Engine, message: &str) {
+    let Some(quickshell) = quickshell_object(engine) else {
+        return;
+    };
+    let failed = engine
+        .get_property(quickshell, "__reloadFailedCount")
+        .ok()
+        .and_then(|value| value.as_f64())
+        .unwrap_or(0.0)
+        + 1.0;
+    let _ = engine.set_property(quickshell, "__reloadFailedCount", QmlValue::Number(failed));
+    let _ = engine.set_property(quickshell, "__reloadRequested", QmlValue::Bool(false));
+    let _ = engine.set_property(
+        quickshell,
+        "__lastReloadError",
+        QmlValue::String(message.to_string()),
+    );
+    let _ = engine.emit_signal(
+        quickshell,
+        "reloadFailed",
+        vec![QmlValue::String(message.to_string())],
+    );
+    engine.flush();
+}
+
+/// Inhibit the reload popup and return the resulting flag.
+pub fn runtime_inhibit_reload_popup(engine: &mut Engine) -> bool {
+    let Some(quickshell) = quickshell_object(engine) else {
+        return false;
+    };
+    let _ = engine.set_property(quickshell, "__reloadPopupInhibited", QmlValue::Bool(true));
+    true
+}
+
+/// Whether the reload popup has been inhibited on this engine.
+pub fn runtime_reload_popup_inhibited(engine: &Engine) -> bool {
+    quickshell_object(engine)
+        .and_then(|quickshell| engine.get_property(quickshell, "__reloadPopupInhibited").ok())
+        .map(|value| value.is_truthy())
+        .unwrap_or(false)
+}
+
+/// `(watchFiles, explicitly-set)` from the QML `Quickshell` singleton.
+pub fn runtime_watch_files(engine: &Engine) -> (bool, bool) {
+    let Some(quickshell) = quickshell_object(engine) else {
+        return (false, false);
+    };
+    let value = engine
+        .get_property(quickshell, "watchFiles")
+        .ok()
+        .map(|value| value.is_truthy())
+        .unwrap_or(false);
+    let explicit = engine
+        .get_property(quickshell, "__watchFilesExplicit")
+        .ok()
+        .map(|value| value.is_truthy())
+        .unwrap_or(false);
+    (value, explicit)
+}

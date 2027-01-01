@@ -510,6 +510,18 @@ fn apply_live_plan(
     Ok(())
 }
 
+fn reattach_live_ipc(
+    runtime: &mut ShellRuntime,
+    ipc_server: Option<&kani_runtime::IpcServer>,
+) {
+    if let Some(server) = ipc_server {
+        let next_generation = server.generation().saturating_add(1);
+        server.set_generation(next_generation);
+        server.notify_reload(next_generation);
+        runtime.runtime_mut().attach_ipc_server(server.clone());
+    }
+}
+
 fn live_escape_or_closed(host: &ShellHost) -> bool {
     let state = host.adapter().session().backend().state();
     if let Some(key) = state.last_key() {
@@ -565,6 +577,7 @@ fn run_wayland(
     let mut plan = runtime.session_plan(&screens);
     let mut window_objects = BTreeMap::new();
     apply_live_plan(&mut host, &runtime, &plan, &screens, &mut window_objects)?;
+    let _ = runtime.take_manifest_changed();
     let mut popup_ids = open_live_popups(&mut host, &plan, &window_objects);
 
     let info = instance::new_info(&config.to_string_lossy(), shell_id, app_id);
@@ -685,55 +698,88 @@ fn run_wayland(
         }
         runtime.runtime_mut().poll_ipc();
 
+        // Quickshell.reload() (or any host-managed reload) completed inside
+        // ShellRuntime::tick; reconcile the live session against the new plan.
+        if runtime.take_manifest_changed() {
+            let new_plan = runtime.session_plan(&screens);
+            if let Err(error) = apply_live_plan(
+                &mut host,
+                &runtime,
+                &new_plan,
+                &screens,
+                &mut window_objects,
+            ) {
+                log::emit(
+                    log::Level::Warn,
+                    "kani",
+                    format!("Configuration reload failed: {error}"),
+                );
+            } else {
+                reattach_live_ipc(&mut runtime, ipc_server.as_ref());
+                runtime.runtime_mut().poll_ipc();
+                plan = new_plan;
+                for popup in popup_ids.drain(..) {
+                    let _ = host.adapter_mut().session_mut().close_popup(popup);
+                }
+                popup_ids = open_live_popups(&mut host, &plan, &window_objects);
+                log::emit(
+                    log::Level::Info,
+                    "kani",
+                    format!("Configuration reloaded: {}", root_file.display()),
+                );
+            }
+        }
+
         if last_reload_check.elapsed() >= Duration::from_millis(250) {
             last_reload_check = Instant::now();
             let current = shell_files_mtimes(root_file);
             if current != mtimes {
                 mtimes = current;
-                match load_runtime(root_file, &screens, false) {
-                    Ok(new_runtime) => {
-                        let _ = host.release_protocol_objects();
-                        let new_plan = new_runtime.session_plan(&screens);
-                        match apply_live_plan(
-                            &mut host,
-                            &new_runtime,
-                            &new_plan,
-                            &screens,
-                            &mut window_objects,
-                        ) {
-                            Ok(()) => {
-                                runtime = new_runtime;
-                                if let Some(server) = &ipc_server {
-                                    let next_generation = server.generation().saturating_add(1);
-                                    server.set_generation(next_generation);
-                                    server.notify_reload(next_generation);
-                                    runtime.runtime_mut().attach_ipc_server(server.clone());
+                if runtime.watch_files_enabled() {
+                    match runtime.reload_from_source() {
+                        Ok(()) => {
+                            let new_plan = runtime.session_plan(&screens);
+                            match apply_live_plan(
+                                &mut host,
+                                &runtime,
+                                &new_plan,
+                                &screens,
+                                &mut window_objects,
+                            ) {
+                                Ok(()) => {
+                                    reattach_live_ipc(&mut runtime, ipc_server.as_ref());
+                                    runtime.runtime_mut().poll_ipc();
+                                    plan = new_plan;
+                                    for popup in popup_ids.drain(..) {
+                                        let _ = host.adapter_mut().session_mut().close_popup(popup);
+                                    }
+                                    popup_ids =
+                                        open_live_popups(&mut host, &plan, &window_objects);
+                                    log::emit(
+                                        log::Level::Info,
+                                        "kani",
+                                        format!(
+                                            "Configuration reloaded: {}",
+                                            root_file.display()
+                                        ),
+                                    );
                                 }
-                                runtime.runtime_mut().poll_ipc();
-                                plan = new_plan;
-                                host.input_state_mut().reset();
-                                popup_ids = open_live_popups(&mut host, &plan, &window_objects);
-                                log::emit(
-                                    log::Level::Info,
-                                    "kani",
-                                    format!("Configuration reloaded: {}", root_file.display()),
-                                );
-                            }
-                            Err(error) => {
-                                log::emit(
-                                    log::Level::Warn,
-                                    "kani",
-                                    format!("Configuration reload failed: {error}"),
-                                );
+                                Err(error) => {
+                                    log::emit(
+                                        log::Level::Warn,
+                                        "kani",
+                                        format!("Configuration reload failed: {error}"),
+                                    );
+                                }
                             }
                         }
-                    }
-                    Err(error) => {
-                        log::emit(
-                            log::Level::Warn,
-                            "kani",
-                            format!("Configuration reload failed: {error}"),
-                        );
+                        Err(error) => {
+                            log::emit(
+                                log::Level::Warn,
+                                "kani",
+                                format!("Configuration reload failed: {error}"),
+                            );
+                        }
                     }
                 }
             }

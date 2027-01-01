@@ -22,7 +22,7 @@ pub(crate) fn install_quickshell_advanced_types(engine: &mut Engine) {
     // --- Quickshell global settings --------------------------------------
     mutate_type(engine, "QuickshellSettings", |meta| {
         add_prop(meta, "workingDirectory", PropertyKind::String, QmlValue::String(String::new()), false);
-        add_prop(meta, "watchFiles", PropertyKind::Bool, QmlValue::Bool(false), false);
+        add_prop(meta, "watchFiles", PropertyKind::Bool, QmlValue::Bool(true), false);
         ensure_signal(meta, "lastWindowClosed");
         ensure_signal(meta, "workingDirectoryChanged");
         ensure_signal(meta, "watchFilesChanged");
@@ -626,7 +626,8 @@ fn register_quickshell_singleton_hooks(engine: &mut Engine, shared: SharedState,
         .get_property(quickshell, "watchFiles")
         .ok()
         .map(|value| value.is_truthy())
-        .unwrap_or(false);
+        .unwrap_or(true);
+    shared.borrow_mut().watch_files = watch_files;
     let _ = engine.set_property(settings, "workingDirectory", QmlValue::String(working_dir.clone()));
     let _ = engine.set_property(settings, "watchFiles", QmlValue::Bool(watch_files));
     engine.install_singleton("QuickshellSettings", settings);
@@ -698,6 +699,7 @@ fn register_quickshell_singleton_hooks(engine: &mut Engine, shared: SharedState,
     }
     {
         let syncing = syncing.clone();
+        let shared = shared.clone();
         engine.register_native_property_listener(
             settings,
             "watchFiles",
@@ -707,22 +709,39 @@ fn register_quickshell_singleton_hooks(engine: &mut Engine, shared: SharedState,
                 }
                 *syncing.borrow_mut() = true;
                 let _ = engine.set_property(quickshell, "watchFiles", value.clone());
+                let _ = engine.set_property(
+                    quickshell,
+                    "__watchFilesExplicit",
+                    QmlValue::Bool(true),
+                );
                 *syncing.borrow_mut() = false;
+                let mut state = shared.borrow_mut();
+                state.watch_files = value.is_truthy();
+                state.watch_files_explicit = true;
             },
         );
     }
     {
         let syncing = syncing.clone();
+        let shared = shared.clone();
         engine.register_native_property_listener(
             quickshell,
             "watchFiles",
-            move |engine, _object, _name, value| {
+            move |engine, object, _name, value| {
                 if *syncing.borrow() {
                     return;
                 }
                 *syncing.borrow_mut() = true;
                 let _ = engine.set_property(settings, "watchFiles", value.clone());
+                let _ = engine.set_property(
+                    object,
+                    "__watchFilesExplicit",
+                    QmlValue::Bool(true),
+                );
                 *syncing.borrow_mut() = false;
+                let mut state = shared.borrow_mut();
+                state.watch_files = value.is_truthy();
+                state.watch_files_explicit = true;
             },
         );
     }
@@ -747,23 +766,78 @@ fn register_quickshell_singleton_hooks(engine: &mut Engine, shared: SharedState,
             Ok(QmlValue::Undefined)
         }
     });
-    engine.register_native_method(quickshell, "reload", {
-        move |engine, object, _args| {
-            let _ = engine.set_property(object, "__reloadCount", QmlValue::Number(
-                engine
-                    .get_property(object, "__reloadCount")
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0)
-                    + 1.0,
-            ));
-            let _ = engine.emit_signal(object, "reloadCompleted", Vec::new());
+    {
+        let shared = shared.clone();
+        engine.register_native_method(quickshell, "reload", move |engine, object, _args| {
+            let managed = shared.borrow().managed_reload;
+            let count = {
+                let mut state = shared.borrow_mut();
+                state.reload_request_count += 1;
+                state.reload_pending = true;
+                state.reload_request_count
+            };
+            let _ = engine.set_property(
+                object,
+                "__reloadCount",
+                QmlValue::Number(count as f64),
+            );
+            let _ = engine.set_property(object, "__reloadRequested", QmlValue::Bool(true));
+            if !managed {
+                let completed = {
+                    let mut state = shared.borrow_mut();
+                    state.reload_pending = false;
+                    state.reload_completed_count += 1;
+                    state.last_reload_error.clear();
+                    state.reload_completed_count
+                };
+                let _ = engine.set_property(
+                    object,
+                    "__reloadRequested",
+                    QmlValue::Bool(false),
+                );
+                let _ = engine.set_property(
+                    object,
+                    "__reloadCompletedCount",
+                    QmlValue::Number(completed as f64),
+                );
+                let _ = engine.emit_signal(object, "reloadCompleted", Vec::new());
+            }
             Ok(QmlValue::Undefined)
-        }
-    });
-    engine.register_native_method(quickshell, "inhibitReloadPopup", |_e, _o, _a| Ok(QmlValue::Undefined));
+        });
+    }
+    {
+        let shared = shared.clone();
+        engine.register_native_method(quickshell, "inhibitReloadPopup", move |engine, object, _args| {
+            shared.borrow_mut().inhibit_reload_popup = true;
+            let _ = engine.set_property(
+                object,
+                "__reloadPopupInhibited",
+                QmlValue::Bool(true),
+            );
+            Ok(QmlValue::Undefined)
+        });
+    }
+    {
+        let shared = shared.clone();
+        engine.register_native_method(quickshell, "_retire", move |engine, object, args| {
+            if let Some(QmlValue::Object(target)) = args.first() {
+                let target = *target;
+                let protected = target == object
+                    || engine.root() == Some(target)
+                    || engine
+                        .type_name(target)
+                        .is_some_and(|name| name == "ShellRoot");
+                if !protected && engine.object(target).is_some() {
+                    engine.destroy_object(target);
+                }
+            }
+            let _ = shared;
+            Ok(QmlValue::Undefined)
+        });
+    }
+    engine.install_native_function("GC", |_engine, _args| Ok(QmlValue::Undefined));
+    engine.install_native_function("gc", |_engine, _args| Ok(QmlValue::Undefined));
     engine.register_native_method(quickshell, "heldModifiers", |_e, _o, _a| Ok(QmlValue::Number(0.0)));
-    let _ = shared;
 }
 
 fn register_shell_factories(engine: &mut Engine, shared: SharedState, reg: AdvReg) {
