@@ -1086,16 +1086,8 @@ fn register_window_factories(engine: &mut Engine, shared: SharedState, reg: AdvR
                 engine.register_native_method(object, "onWindowConnected", |_e, _o, _a| Ok(QmlValue::Undefined));
                 engine.register_native_method(object, "onWindowStateChanged", |_e, _o, _a| Ok(QmlValue::Undefined));
             }
-            if matches!(type_name, "XPanelWindow") {
-                engine.register_native_method(object, "xInit", |engine, object, _args| {
-                    let _ = set_if_changed(engine, object, "visible", QmlValue::Bool(true));
-                    let _ = engine.emit_signal(object, "windowConnected", Vec::new());
-                    Ok(QmlValue::Undefined)
-                });
-                for m in ["updatePanelStack", "updateDimensionsSlot", "onScreenVirtualGeometryChanged"] {
-                    engine.register_native_method(object, m, |_e, _o, _a| Ok(QmlValue::Undefined));
-                }
-            }
+            // XPanelWindow's xInit/updatePanelStack/etc. are installed by
+            // x11::register_x11_hooks so they reach the headless X11 backend.
             // Common window methods.
             engine.register_native_method(object, "itemPosition", |engine, object, args| {
                 let item = args.first().and_then(QmlValue::as_object);
