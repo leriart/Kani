@@ -659,6 +659,7 @@ fn run_wayland(
     apply_live_plan(&mut host, &runtime, &plan, &screens, &mut window_objects)?;
     let _ = runtime.take_manifest_changed();
     let mut popup_ids = open_live_popups(&mut host, &plan, &window_objects);
+    qml_runtime::trace::phase("live_popups_open", &format!("count={}", popup_ids.len()));
 
     let info = instance::new_info(&config.to_string_lossy(), shell_id, app_id);
     let mut ipc_server = None;
@@ -679,7 +680,9 @@ fn run_wayland(
                             let _ = tx.write_all(&[1u8]);
                         }));
                     }
+                    qml_runtime::trace::phase("live_ipc_bound", "mode=live");
                     runtime.runtime_mut().attach_ipc_server(server.clone());
+                    qml_runtime::trace::phase("live_ipc_attached", "mode=live");
                     ipc_server = Some(server);
                 }
                 Err(e) => eprintln!("kani: could not start IPC server: {e}"),
@@ -687,6 +690,7 @@ fn run_wayland(
         }
         Err(e) => eprintln!("kani: could not create instance runtime dir: {e}"),
     }
+    qml_runtime::trace::phase("live_instance_created", &format!("created={instance_created} ipc={}", ipc_server.is_some()));
     log::emit(
         log::Level::Info,
         "kani",
@@ -707,6 +711,7 @@ fn run_wayland(
 
     // Present one frame with native process polling paused so bulk helper
     // output (for example the first icon index build) cannot delay mapping.
+    qml_runtime::trace::phase("live_initial_begin", "mode=live");
     runtime.set_flush_hooks(false);
     for record in host.adapter().windows().cloned().collect::<Vec<_>>() {
         if !record.visible || record.surface.is_none() {
@@ -725,12 +730,15 @@ fn run_wayland(
             });
         runtime.set_window_size(object, width, height);
     }
+    qml_runtime::trace::phase("live_window_sizes_set", "mode=live");
     runtime.flush();
+    qml_runtime::trace::phase("live_initial_flush_done", "mode=live");
     {
         let actions = runtime.runtime_mut().wayland_take_actions();
         let _ = host.apply_runtime_protocol_actions(actions);
         host.poll_protocol_to_runtime(runtime.runtime_mut());
     }
+    qml_runtime::trace::phase("live_protocol_pumped", "mode=live");
     let initial_records: Vec<_> = host.adapter().windows().cloned().collect();
     let initial_revision = runtime.scene_revision();
     for record in initial_records {
@@ -748,11 +756,14 @@ fn run_wayland(
                 let (width, height, _) = kani_host::window_render_size(&record, &screens);
                 (width, height)
             });
+        qml_runtime::trace::phase("live_scene_begin", &format!("id={}", record.id.0));
         let (scene, _) = runtime.window_scene(object, Some(width as f32), Some(height as f32));
+        qml_runtime::trace::phase("live_scene_built", &format!("id={}", record.id.0));
         if host.renderers().contains_key(&record.id) {
             host.render_window_keyed(record.id, &scene, initial_revision)
                 .map_err(|err| err.to_string())?;
         }
+        qml_runtime::trace::phase("live_scene_rendered", &format!("id={}", record.id.0));
     }
     host.adapter_mut().flush().map_err(|err| err.to_string())?;
     qml_runtime::trace::phase("first_frame_presented", "mode=live");
@@ -1003,10 +1014,15 @@ fn run_wayland(
         // interval while animations are running. Idle shells sleep here.
         // The engine deadline paces infinite animations at their natural
         // cadence rather than forcing a 16ms tick for every window.
-        let wait_timeout = match runtime.next_frame_deadline_ms() {
-            Some(0.0) => frame.saturating_sub(last_tick.elapsed()),
-            Some(ms) => Duration::from_secs_f64(ms / 1000.0).min(idle_cap),
-            None => idle_cap,
+        let immediate_stream_work = runtime.runtime().engine().immediate_wakeup();
+        let wait_timeout = if immediate_stream_work {
+            Duration::ZERO
+        } else {
+            match runtime.next_frame_deadline_ms() {
+                Some(0.0) => frame.saturating_sub(last_tick.elapsed()),
+                Some(ms) => Duration::from_secs_f64(ms / 1000.0).min(idle_cap),
+                None => idle_cap,
+            }
         };
         if live_escape_or_closed(&host) {
             break;

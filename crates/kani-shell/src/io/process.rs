@@ -357,20 +357,41 @@ impl Process {
         let Some(shared) = &self.shared else {
             return false;
         };
-        let (stdout, stderr) = (
-            shared.stdout.lock().map(|g| g.clone()).unwrap_or_default(),
-            shared.stderr.lock().map(|g| g.clone()).unwrap_or_default(),
-        );
+        // Only copy bytes produced since the previous poll. Cloning the whole
+        // accumulated buffer on every poll is O(n^2) for long-running helpers
+        // that stream output (workspace watchers, spectrum feed, ...).
+        let out_chunk = shared
+            .stdout
+            .lock()
+            .ok()
+            .map(|buf| {
+                if buf.len() > self.stdout_cursor {
+                    Some(buf[self.stdout_cursor..].to_vec())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(None);
+        let err_chunk = shared
+            .stderr
+            .lock()
+            .ok()
+            .map(|buf| {
+                if buf.len() > self.stderr_cursor {
+                    Some(buf[self.stderr_cursor..].to_vec())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(None);
         let mut emitted = false;
-        if stdout.len() > self.stdout_cursor {
-            let chunk = stdout[self.stdout_cursor..].to_vec();
-            self.stdout_cursor = stdout.len();
+        if let Some(chunk) = out_chunk {
+            self.stdout_cursor += chunk.len();
             self.events.push(ProcessEvent::Stdout(chunk));
             emitted = true;
         }
-        if stderr.len() > self.stderr_cursor {
-            let chunk = stderr[self.stderr_cursor..].to_vec();
-            self.stderr_cursor = stderr.len();
+        if let Some(chunk) = err_chunk {
+            self.stderr_cursor += chunk.len();
             self.events.push(ProcessEvent::Stderr(chunk));
             emitted = true;
         }

@@ -60,13 +60,17 @@ impl SplitBuffer {
         self.pending.extend_from_slice(incoming);
         let mut out = Vec::new();
         let marker_len = self.marker.len();
-        loop {
-            let Some(position) = find_subslice(&self.pending, &self.marker) else {
-                break;
-            };
-            let line = self.pending[..position].to_vec();
-            self.pending.drain(..position + marker_len);
-            out.push(line);
+        let mut start = 0usize;
+        // Scan the combined buffer once and slice completed lines instead of
+        // draining from the front on every delimiter: front-draining is O(n^2)
+        // for large single chunks (e.g. a multi-megabyte icon-index dump).
+        while let Some(relative) = find_subslice(&self.pending[start..], &self.marker) {
+            let position = start + relative;
+            out.push(self.pending[start..position].to_vec());
+            start = position + marker_len;
+        }
+        if start > 0 {
+            self.pending.drain(..start);
         }
         out
     }
@@ -193,5 +197,25 @@ mod tests {
         assert!(streaming.push(b"b"));
         assert_eq!(streaming.data(), b"ab");
         assert!(!streaming.finish());
+    }
+}
+
+#[cfg(test)]
+mod large_chunk_tests {
+    use super::*;
+
+    #[test]
+    fn split_large_single_chunk_returns_every_line_once() {
+        let mut input = Vec::new();
+        for i in 0..20000 {
+            input.extend_from_slice(format!("line-{i}\n").as_bytes());
+        }
+        let mut split = SplitBuffer::new("\n");
+        let lines = split.push(&input);
+        assert_eq!(lines.len(), 20000);
+        assert_eq!(lines[0], b"line-0");
+        assert_eq!(lines[19999], b"line-19999");
+        assert!(split.pending().is_empty());
+        assert!(split.finish().is_none());
     }
 }

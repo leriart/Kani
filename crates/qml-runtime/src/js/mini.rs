@@ -4905,6 +4905,13 @@ impl<'a> Interp<'a> {
                         }
                     }
                 }
+                if matches!(object.as_ref(), Expr::Member { .. }) {
+                    let index_value = self.eval_expr(index)?;
+                    let key = index_value.to_js_string();
+                    if let Some(value) = self.try_read_nested_object_map(object, &key)? {
+                        return Ok(value);
+                    }
+                }
                 let object_value = self.eval_expr(object)?;
                 let index_value = self.eval_expr(index)?;
                 self.read_index(&object_value, &index_value)
@@ -5466,6 +5473,40 @@ impl<'a> Interp<'a> {
         Ok(map)
     }
 
+    /// Try an in-place `root.map[key] = value` mutation when `object_expr` is
+    /// a member chain rooted at a QML object. Avoids cloning a growing map on
+    /// every entry (icon/desktop index builds) and avoids spurious property
+    /// change notifications.
+    fn try_update_nested_object_map(
+        &mut self,
+        object_expr: &Expr,
+        key: &str,
+        value: QmlValue,
+    ) -> Result<bool, JsError> {
+        if let Expr::Member { object, property } = object_expr {
+            let base = self.eval_expr(object)?;
+            if let QmlValue::Object(id) = base {
+                return self.host.update_object_map_property(id, property, key, value);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Fast `root.map[key]` read that avoids cloning the whole map.
+    fn try_read_nested_object_map(
+        &mut self,
+        object_expr: &Expr,
+        key: &str,
+    ) -> Result<Option<QmlValue>, JsError> {
+        if let Expr::Member { object, property } = object_expr {
+            let base = self.eval_expr(object)?;
+            if let QmlValue::Object(id) = base {
+                return self.host.read_object_map_entry(id, property, key);
+            }
+        }
+        Ok(None)
+    }
+
     fn write_target(&mut self, target: &AssignTarget, value: QmlValue) -> Result<(), JsError> {
         match target {
             AssignTarget::Ident(name) => {
@@ -5586,6 +5627,9 @@ impl<'a> Interp<'a> {
                         }
                     }
                 }
+                if self.try_update_nested_object_map(object, property, value.clone())? {
+                    return Ok(());
+                }
                 let object_value = self.eval_expr(object)?;
                 match object_value {
                     QmlValue::Object(id) => self
@@ -5696,6 +5740,9 @@ impl<'a> Interp<'a> {
                     {
                         return Ok(());
                     }
+                }
+                if self.try_update_nested_object_map(object, &key, value.clone())? {
+                    return Ok(());
                 }
                 let object_value = self.eval_expr(object)?;
                 match object_value {

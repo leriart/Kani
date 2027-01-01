@@ -417,6 +417,9 @@ pub struct Engine {
     pub(crate) js_reentry: Option<Box<dyn JsEngine>>,
     pub(crate) signal_depth: u32,
     pub(crate) flush_hooks_enabled: bool,
+    /// Set by native hooks (async IO/stream parsers) when more work is queued
+    /// and the host should wake immediately on its next loop iteration.
+    pub(crate) immediate_wakeup: bool,
     pub(crate) frame_dirty: bool,
     pub(crate) frame_revision: u64,
     /// Monotonic counter bumped once per distinct visual-change site (see
@@ -580,6 +583,7 @@ impl Engine {
             js_reentry: None,
             signal_depth: 0,
             flush_hooks_enabled: true,
+            immediate_wakeup: false,
             frame_dirty: true,
             frame_revision: 0,
             change_stamp: 0,
@@ -703,6 +707,17 @@ impl Engine {
     /// first frame before bulk process output is consumed.
     pub fn set_flush_hooks_enabled(&mut self, enabled: bool) {
         self.flush_hooks_enabled = enabled;
+    }
+
+    /// Ask hosts to schedule an immediate wakeup (used by bounded async stream
+    /// parsing so large outputs are processed in time-sliced batches instead
+    /// of blocking a single flush).
+    pub fn set_immediate_wakeup(&mut self, value: bool) {
+        self.immediate_wakeup = value;
+    }
+
+    pub fn immediate_wakeup(&self) -> bool {
+        self.immediate_wakeup
     }
 
     /// Consume the visual-dirty flag. The live host uses this to avoid
@@ -968,6 +983,9 @@ impl Engine {
                 });
             }
         };
+        if self.immediate_wakeup {
+            consider(0.0, &mut earliest);
+        }
         if let Some(timer) = self.next_timer_deadline_ms() {
             consider(timer, &mut earliest);
         }
@@ -7785,6 +7803,56 @@ impl JsHost for Engine {
             cursor = obj.parent;
         }
         Ok(false)
+    }
+
+    fn update_object_map_property(
+        &mut self,
+        object: ObjectId,
+        property: &str,
+        key: &str,
+        value: QmlValue,
+    ) -> Result<bool, JsError> {
+        let Some(obj) = self.objects.get_mut(&object) else {
+            return Ok(false);
+        };
+        if let Some(index) = obj.property_index(property) {
+            if let Some(slot) = obj.properties.get_mut(index as usize) {
+                if let QmlValue::Map(map) = &mut slot.value {
+                    map.insert(key.to_string(), value);
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if let Some(existing) = obj.dynamic_properties.get_mut(property) {
+            if let QmlValue::Map(map) = existing {
+                map.insert(key.to_string(), value);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn read_object_map_entry(
+        &mut self,
+        object: ObjectId,
+        property: &str,
+        key: &str,
+    ) -> Result<Option<QmlValue>, JsError> {
+        let Some(obj) = self.objects.get(&object) else {
+            return Ok(None);
+        };
+        let value = if let Some(index) = obj.property_index(property) {
+            obj.properties.get(index as usize).map(|slot| &slot.value)
+        } else {
+            obj.dynamic_properties.get(property)
+        };
+        match value {
+            Some(QmlValue::Map(map)) => {
+                Ok(Some(map.get(key).cloned().unwrap_or(QmlValue::Undefined)))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn call_scope_method(

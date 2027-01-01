@@ -1146,7 +1146,10 @@ enum StreamEntry {
         last_parser: Option<ObjectId>,
     },
     Base,
-    Split(SplitBuffer),
+    Split {
+        buffer: SplitBuffer,
+        pending_lines: std::collections::VecDeque<Vec<u8>>,
+    },
     Collector(CollectorBuffer),
 }
 
@@ -1264,24 +1267,23 @@ fn feed_stream_target(
         }
         Some("SplitParser") => {
             let marker = read_string_prop(engine, object, "splitMarker");
-            let lines = {
+            {
                 let mut reg = registry.borrow_mut();
                 match reg.get_mut(&object) {
-                    Some(StreamEntry::Split(split)) => {
-                        let mut lines = Vec::new();
+                    Some(StreamEntry::Split { buffer: split, pending_lines }) => {
                         if split.marker() != marker.as_bytes() {
                             split.set_marker(marker.as_bytes());
-                            lines.extend(split.reparse());
+                            pending_lines.extend(split.reparse());
                         }
-                        lines.extend(split.push(bytes));
-                        lines
+                        pending_lines.extend(split.push(bytes));
                     }
                     _ => return,
                 }
-            };
-            for line in lines {
-                emit_parser_line(engine, object, &line);
             }
+            // Line dispatch is time-sliced by the IO flush hook so a huge
+            // multi-megabyte stream (e.g. icon-index output) cannot block a
+            // single flush/startup for seconds.
+            engine.set_immediate_wakeup(true);
         }
         Some("StdioCollector") => {
             let wait_for_end = read_bool_prop(engine, object, "waitForEnd", true);
@@ -1328,15 +1330,14 @@ fn finish_stream_target(
             }
         }
         Some("SplitParser") => {
-            let remaining = {
-                let mut reg = registry.borrow_mut();
-                match reg.get_mut(&object) {
-                    Some(StreamEntry::Split(split)) => split.finish(),
-                    _ => return,
+            let mut reg = registry.borrow_mut();
+            if let Some(StreamEntry::Split { buffer: split, pending_lines }) = reg.get_mut(&object) {
+                if let Some(line) = split.finish() {
+                    pending_lines.push_back(line);
                 }
-            };
-            if let Some(line) = remaining {
-                emit_parser_line(engine, object, &line);
+                if !pending_lines.is_empty() {
+                    engine.set_immediate_wakeup(true);
+                }
             }
         }
         Some("StdioCollector") => {
@@ -1365,7 +1366,10 @@ fn clear_stream_target(registry: &StreamRegistry, object: ObjectId) {
     let mut reg = registry.borrow_mut();
     match reg.get_mut(&object) {
         Some(StreamEntry::DataStream { pending, .. }) => pending.clear(),
-        Some(StreamEntry::Split(split)) => split.clear(),
+        Some(StreamEntry::Split { buffer: split, pending_lines }) => {
+            split.clear();
+            pending_lines.clear();
+        }
         _ => {}
     }
 }
@@ -1483,7 +1487,13 @@ fn register_stream_factory(engine: &mut Engine, registry: StreamRegistry) {
             };
             registry
                 .borrow_mut()
-                .insert(object, StreamEntry::Split(SplitBuffer::new(marker.as_bytes())));
+                .insert(
+                    object,
+                    StreamEntry::Split {
+                        buffer: SplitBuffer::new(marker.as_bytes()),
+                        pending_lines: std::collections::VecDeque::new(),
+                    },
+                );
             let reg = registry.clone();
             engine.register_native_property_listener(
                 object,
@@ -1493,7 +1503,7 @@ fn register_stream_factory(engine: &mut Engine, registry: StreamRegistry) {
                     let lines = {
                         let mut regs = reg.borrow_mut();
                         match regs.get_mut(&object) {
-                            Some(StreamEntry::Split(split)) => {
+                            Some(StreamEntry::Split { buffer: split, .. }) => {
                                 split.set_marker(marker.as_bytes());
                                 split.reparse()
                             }
@@ -2913,6 +2923,48 @@ fn sync_datastream_parsers(engine: &mut Engine, registry: &StreamRegistry) {
     }
 }
 
+/// Dispatch queued SplitParser lines with a small time budget so large stream
+/// outputs are processed incrementally across loop iterations.
+fn drain_pending_split_lines(engine: &mut Engine, registry: &StreamRegistry) {
+    let start = std::time::Instant::now();
+    let budget = std::time::Duration::from_millis(4);
+    let ids: Vec<ObjectId> = registry
+        .borrow()
+        .iter()
+        .filter_map(|(id, entry)| match entry {
+            StreamEntry::Split { pending_lines, .. } if !pending_lines.is_empty() => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut pending_any = false;
+    for id in ids {
+        if engine.object(id).is_none() {
+            continue;
+        }
+        loop {
+            if start.elapsed() >= budget {
+                pending_any = true;
+                break;
+            }
+            let line = {
+                let mut reg = registry.borrow_mut();
+                match reg.get_mut(&id) {
+                    Some(StreamEntry::Split { pending_lines, .. }) => pending_lines.pop_front(),
+                    _ => None,
+                }
+            };
+            let Some(line) = line else { break };
+            emit_parser_line(engine, id, &line);
+        }
+    }
+    if !pending_any {
+        pending_any = registry.borrow().values().any(|entry| {
+            matches!(entry, StreamEntry::Split { pending_lines, .. } if !pending_lines.is_empty())
+        });
+    }
+    engine.set_immediate_wakeup(pending_any);
+}
+
 pub(crate) fn register_io_hooks(engine: &mut Engine, shared: SharedState) {
     let files: FileViewRegistry = Rc::new(RefCell::new(Vec::new()));
     let watch_hub = Rc::new(FileWatchHub::new());
@@ -3013,6 +3065,7 @@ pub(crate) fn register_io_hooks(engine: &mut Engine, shared: SharedState) {
         for (object, native) in entries {
             poll_process(engine, object, &native, &flush_streams);
         }
+        drain_pending_split_lines(engine, &flush_streams);
     });
     register_raw_level_factory(engine, shared);
 }

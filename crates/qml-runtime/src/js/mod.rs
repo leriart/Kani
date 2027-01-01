@@ -158,6 +158,32 @@ pub trait JsHost {
         Ok(false)
     }
 
+    /// Mutate a map stored in an object's property in place
+    /// (`obj.map[key] = value`) without cloning the whole map or emitting a
+    /// property-changed notification. Returns false when the property is not
+    /// a plain map or the object/property is missing.
+    fn update_object_map_property(
+        &mut self,
+        _object: ObjectId,
+        _property: &str,
+        _key: &str,
+        _value: QmlValue,
+    ) -> Result<bool, JsError> {
+        Ok(false)
+    }
+
+    /// Read a single map entry from an object property without cloning the
+    /// whole map (`obj.map[key]`). Returns `Ok(None)` when the property is not
+    /// a plain map so callers can fall back to the generic member read.
+    fn read_object_map_entry(
+        &mut self,
+        _object: ObjectId,
+        _property: &str,
+        _key: &str,
+    ) -> Result<Option<QmlValue>, JsError> {
+        Ok(None)
+    }
+
     /// Invoke a method on the current evaluation scope object for an
     /// unqualified call such as `reload()` or `data()` in a handler.
     fn call_scope_method(

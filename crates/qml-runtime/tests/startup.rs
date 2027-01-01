@@ -357,3 +357,38 @@ fn property_slots_do_not_duplicate_default_storage() {
         let _ = property.declared_default();
     }
 }
+
+#[test]
+fn nested_object_map_index_read_write_mutates_in_place() {
+    let mut engine = Engine::new_lenient();
+    let root = engine
+        .load_str(
+            r#"
+            import QtQuick
+            Item {
+                id: root
+                property var map: ({})
+                Component.onCompleted: {
+                    for (var i = 0; i < 2000; i++) {
+                        var k = "k" + i;
+                        var cur = root.map[k];
+                        if (cur !== undefined) throw new Error("unexpected value");
+                        root.map[k] = { index: i };
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+    engine.flush();
+    let map = match engine.get_property(root, "map").unwrap() {
+        QmlValue::Map(map) => map,
+        other => panic!("expected map, got {other:?}"),
+    };
+    assert!(map.len() >= 2000, "map has {} entries", map.len());
+    let last = match map.get("k1999") {
+        Some(QmlValue::Map(m)) => m.clone(),
+        other => panic!("expected entry map, got {other:?}"),
+    };
+    assert_eq!(last.get("index").and_then(QmlValue::as_f64), Some(1999.0));
+}
