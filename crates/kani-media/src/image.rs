@@ -535,6 +535,131 @@ mod tests {
         out
     }
 
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        let mut a = 1u32;
+        let mut b = 0u32;
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_data = Vec::new();
+        crc_data.extend_from_slice(kind);
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+        out
+    }
+
+    fn zlib_store(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01, 0x01];
+        out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(&adler32(data).to_be_bytes());
+        out
+    }
+
+    fn rgba_scanlines(width: u16, height: u16, pixel: [u8; 4]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for _ in 0..height {
+            raw.push(0);
+            for _ in 0..width {
+                raw.extend_from_slice(&pixel);
+            }
+        }
+        raw
+    }
+
+    fn fctl(seq: u32, width: u32, height: u32, delay_num: u16, delay_den: u16) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&seq.to_be_bytes());
+        data.extend_from_slice(&width.to_be_bytes());
+        data.extend_from_slice(&height.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
+        data.extend_from_slice(&delay_num.to_be_bytes());
+        data.extend_from_slice(&delay_den.to_be_bytes());
+        data.push(0);
+        data.push(0);
+        data
+    }
+
+    fn encode_apng(frames: &[([u8; 4], u16, u16)]) -> Vec<u8> {
+        let width = 2u32;
+        let height = 2u32;
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&png_chunk(b"acTL", &actl));
+        let mut seq = 0u32;
+        for (index, (pixel, delay_num, delay_den)) in frames.iter().enumerate() {
+            out.extend_from_slice(&png_chunk(
+                b"fcTL",
+                &fctl(seq, width, height, *delay_num, *delay_den),
+            ));
+            seq += 1;
+            let compressed = zlib_store(&rgba_scanlines(2, 2, *pixel));
+            if index == 0 {
+                out.extend_from_slice(&png_chunk(b"IDAT", &compressed));
+            } else {
+                let mut fdat = Vec::new();
+                fdat.extend_from_slice(&seq.to_be_bytes());
+                seq += 1;
+                fdat.extend_from_slice(&compressed);
+                out.extend_from_slice(&png_chunk(b"fdAT", &fdat));
+            }
+        }
+        out.extend_from_slice(&png_chunk(b"IEND", &[]));
+        out
+    }
+
+    #[test]
+    fn apng_animation_decodes_all_frames_and_delays() {
+        let apng = encode_apng(&[
+            ([255, 0, 0, 255], 1, 10),
+            ([0, 0, 255, 255], 2, 10),
+        ]);
+        assert_eq!(sniff_image_format(&apng), Some(ImageFormatKind::Png));
+        let mut backend = AnimatedImageBackend::new();
+        let info = backend.load_bytes("mem://anim.png", &apng).unwrap();
+        assert_eq!((info.width, info.height), (2, 2));
+        assert_eq!(info.duration_ms, Some(300));
+        assert!(backend.is_animated());
+        assert_eq!(backend.frame_count(), 2);
+        assert_eq!(backend.frame_delays_ms(), vec![100, 200]);
+        assert_eq!(backend.frame_at(0).unwrap().rgba(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(backend.frame_at(100).unwrap().rgba(0, 0), Some([0, 0, 255, 255]));
+        assert_eq!(backend.frame_at(250).unwrap().rgba(1, 1), Some([0, 0, 255, 255]));
+    }
+
     #[test]
     fn sniff_formats() {
         assert_eq!(sniff_image_format(&solid_png(2, 2, [1, 2, 3, 4])), Some(ImageFormatKind::Png));

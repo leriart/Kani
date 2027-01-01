@@ -50,6 +50,7 @@
 pub mod color;
 pub mod gpu;
 pub mod hot;
+pub mod icon;
 pub mod image;
 pub mod scene;
 pub mod shader;
@@ -65,10 +66,13 @@ pub use hot::{
     parse_shader_file_ref, ShaderClock, ShaderEntryInfo, ShaderFileSystem, ShaderRegistry,
     ShaderReload, SystemClock, SystemFileSystem, SHADER_FILE_PREFIX,
 };
+pub use icon::{default_icon_search_paths, find_theme_icon, IconTheme};
 pub use image::{
-    decode_image_bytes, decode_image_bytes_with_limits, load_image_file,
-    load_image_file_with_limits, CacheBudget, ImageCache, ImageData, ImageDecodeLimits,
-    ImageError, ImageLoader,
+    decode_animation_bytes, decode_image_bytes, decode_image_bytes_with_limits,
+    decode_svg_bytes_with_limits, decode_svg_bytes_with_size, generate_mip_chain,
+    is_svg_bytes, load_animation_file, load_image_file, load_image_file_with_limits,
+    resize_rgba, AnimationFrame, AnimatedImage, CacheBudget, FrameAnimation, ImageCache,
+    ImageData, ImageDecodeLimits, ImageError, ImageLoader,
 };
 pub use scene::{
     Affine2D, Border, ClipRect, Effect, ImageFit, ImageSource, Node, NodeId, NodeKind, RectF,
@@ -81,7 +85,9 @@ pub use shape::{
 pub use shader::{validate_user_shader, validate_wgsl, ShaderError, ValidatedShader};
 pub use stats::{current_rss_bytes, RenderStats};
 pub use text::{
-    FontMetrics, FontStore, GlyphAtlas, GlyphBitmap, GlyphCache, GlyphCacheKey,
-    HorizontalAlignment, PositionedGlyph, TextElideMode, TextLayout, TextStyle, TextWrapMode,
+    parse_rich_text, parse_rich_text_styled, rich_text_plain, rasterize_color_glyph,
+    rasterize_glyph, ColorGlyphBitmap, ColorGlyphCache, FontMetrics, FontStore, GlyphAtlas,
+    GlyphBitmap, GlyphCache, GlyphCacheKey, HorizontalAlignment, PositionedGlyph,
+    RichTextSpan, SpanStyle, TextElideMode, TextFormat, TextLayout, TextStyle, TextWrapMode,
     VerticalAlignment,
 };

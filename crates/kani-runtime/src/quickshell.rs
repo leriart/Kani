@@ -460,6 +460,7 @@ fn join_quickshell_path(base: &str, path: &str) -> String {
 
 fn resolve_icon_path(
     icons: &BTreeMap<String, String>,
+    search_paths: &[std::path::PathBuf],
     name: &str,
     check: bool,
 ) -> Option<String> {
@@ -492,7 +493,80 @@ fn resolve_icon_path(
         }
         return guess_icon_extension(name);
     }
+    if !search_paths.is_empty() {
+        if let Some(found) = find_theme_icon_in_paths(search_paths, name, 48) {
+            return Some(found.to_string_lossy().into_owned());
+        }
+    }
     None
+}
+
+fn find_theme_icon_in_paths(
+    search_paths: &[std::path::PathBuf],
+    name: &str,
+    size: u32,
+) -> Option<std::path::PathBuf> {
+    const EXTS: &[&str] = &["svg", "png", "webp", "jpg", "jpeg", "xpm"];
+    let stem = match name.rsplit_once('.') {
+        Some((stem, ext)) if EXTS.iter().any(|e| e.eq_ignore_ascii_case(ext)) => stem,
+        _ => name,
+    };
+    let mut best: Option<(i64, std::path::PathBuf)> = None;
+    fn walk(
+        dir: &std::path::Path,
+        depth: u32,
+        stem: &str,
+        size: u32,
+        best: &mut Option<(i64, std::path::PathBuf)>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                walk(&path, depth + 1, stem, size, best);
+            } else if file_type.is_file() || file_type.is_symlink() {
+                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                if !EXTS.iter().any(|known| known.eq_ignore_ascii_case(ext)) {
+                    continue;
+                }
+                let Some(file_stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !file_stem.eq_ignore_ascii_case(stem) {
+                    continue;
+                }
+                let mut score = 0i64;
+                for component in path.components() {
+                    let comp = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+                    if comp == "scalable" {
+                        score = score.max(120);
+                    } else if let Some((w, h)) = comp.split_once('x') {
+                        if let (Ok(w), Ok(h)) = (w.parse::<i64>(), h.parse::<i64>()) {
+                            score = score.max(300 - ((w - size as i64).abs() + (h - size as i64).abs()) * 4);
+                        }
+                    }
+                }
+                let score = -score;
+                if best.as_ref().is_none_or(|(best_score, _)| score < *best_score) {
+                    *best = Some((score, path));
+                }
+            }
+        }
+    }
+    for root in search_paths {
+        walk(root, 0, stem, size, &mut best);
+    }
+    best.map(|(_, path)| path)
 }
 
 fn guess_icon_extension(path: &str) -> Option<String> {
@@ -633,7 +707,12 @@ pub(crate) fn install_quickshell_singleton(
             };
             let resolved = {
                 let state = shared.borrow();
-                resolve_icon_path(&state.config.icons, &name, check)
+                resolve_icon_path(
+                    &state.config.icons,
+                    &state.config.icon_search_paths,
+                    &name,
+                    check,
+                )
             };
             if let Some(path) = resolved {
                 return Ok(QmlValue::String(path));
@@ -644,7 +723,12 @@ pub(crate) fn install_quickshell_singleton(
                 }
                 let fallback_resolved = {
                     let state = shared.borrow();
-                    resolve_icon_path(&state.config.icons, fallback.trim(), false)
+                    resolve_icon_path(
+                        &state.config.icons,
+                        &state.config.icon_search_paths,
+                        fallback.trim(),
+                        false,
+                    )
                 };
                 return Ok(QmlValue::String(
                     fallback_resolved.unwrap_or(fallback),
@@ -660,7 +744,13 @@ pub(crate) fn install_quickshell_singleton(
         let shared = shared.clone();
         engine.register_native_method(quickshell, "hasThemeIcon", move |_engine, _object, args| {
             let name = args.first().map(QmlValue::to_js_string).unwrap_or_default();
-            Ok(QmlValue::Bool(shared.borrow().config.icons.contains_key(&name)))
+            let found = {
+                let state = shared.borrow();
+                state.config.icons.contains_key(&name)
+                    || find_theme_icon_in_paths(&state.config.icon_search_paths, &name, 48)
+                        .is_some()
+            };
+            Ok(QmlValue::Bool(found))
         });
     }
     for method in [

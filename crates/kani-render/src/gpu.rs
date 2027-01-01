@@ -30,14 +30,16 @@
 
 use crate::color::{Color, Gradient};
 use crate::hot::{parse_shader_file_ref, ShaderRegistry, ShaderReload};
-use crate::image::{CacheBudget, ImageCache, ImageData, ImageDecodeLimits, ImageLoader};
+use crate::image::{
+    generate_mip_chain, CacheBudget, ImageCache, ImageData, ImageDecodeLimits, ImageLoader,
+};
 use crate::scene::{Effect, ImageFit, ImageSource, NodeKind, ResolvedNode, Scene};
 use crate::shader::{validate_user_shader, MAX_USER_UNIFORM_VECTORS, MAX_USER_UNIFORMS};
 use crate::shape::{tessellate, TriVertex};
 use crate::stats::{current_rss_bytes, RenderStats};
 use crate::text::{
-    rasterize_glyph, FontStore, GlyphAtlas, GlyphCache, GlyphCacheKey, HorizontalAlignment,
-    VerticalAlignment,
+    rasterize_color_glyph, rasterize_glyph, ColorGlyphCache, FontStore, GlyphAtlas, GlyphCache,
+    GlyphCacheKey, HorizontalAlignment, VerticalAlignment,
 };
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
@@ -242,6 +244,8 @@ struct GpuTexture {
     bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
+    /// Total GPU bytes across the base level and its mip chain.
+    bytes: u64,
     /// Frame counter of the last frame that referenced this texture.
     last_used_frame: u64,
     /// Monotonic generation unique per texture upload (generation safety for
@@ -500,7 +504,7 @@ impl GpuPipelines {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let user_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -870,6 +874,7 @@ pub struct Renderer {
 
     fonts: FontStore,
     glyph_cache: GlyphCache,
+    color_glyph_cache: ColorGlyphCache,
     atlas: GlyphAtlas,
     atlas_texture: wgpu::Texture,
     atlas_bind_group: wgpu::BindGroup,
@@ -1078,6 +1083,7 @@ impl Renderer {
             shader_registry: ShaderRegistry::new(),
             fonts,
             glyph_cache: GlyphCache::default(),
+            color_glyph_cache: ColorGlyphCache::default(),
             atlas,
             atlas_texture,
             atlas_bind_group,
@@ -1181,6 +1187,7 @@ impl Renderer {
     /// contents become stale and are cleared on the next upload.
     pub fn clear_glyph_cache(&mut self) {
         self.glyph_cache.clear();
+        self.color_glyph_cache.clear();
         self.atlas.clear();
         self.atlas_overflowed = false;
     }
@@ -1190,8 +1197,11 @@ impl Renderer {
     /// texture is retained (16 MiB by default) and re-used after new glyphs
     /// repopulate the atlas.
     pub fn reclaim_glyph_cache(&mut self) -> u64 {
-        let released = self.glyph_cache.cached_bytes() as u64 + self.atlas.bytes() as u64;
+        let released = self.glyph_cache.cached_bytes() as u64
+            + self.color_glyph_cache.cached_bytes() as u64
+            + self.atlas.bytes() as u64;
         self.glyph_cache.clear();
+        self.color_glyph_cache.clear();
         self.atlas.reclaim_memory();
         self.atlas_overflowed = false;
         released
@@ -1209,6 +1219,7 @@ impl Renderer {
 
     fn rebuild_glyph_atlas_sized(&mut self, width: u32, height: u32, max_bytes: usize) {
         self.glyph_cache.clear();
+        self.color_glyph_cache.clear();
         self.atlas = GlyphAtlas::with_budget(width, height, max_bytes);
         self.atlas_texture = create_glyph_atlas_texture(&self.device, self.atlas.width(), self.atlas.height());
         let view = self.atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1247,6 +1258,8 @@ impl Renderer {
         self.images.set_budget(config.image_budget);
         self.images.set_decode_limits(config.image_decode_limits);
         self.glyph_cache
+            .set_budget(config.glyph_cache_max_entries, config.glyph_cache_max_bytes);
+        self.color_glyph_cache
             .set_budget(config.glyph_cache_max_entries, config.glyph_cache_max_bytes);
         self.fonts
             .set_resolve_cache_limit(config.font_resolve_cache_limit);
@@ -1320,10 +1333,7 @@ impl Renderer {
     }
 
     pub fn image_texture_bytes(&self) -> u64 {
-        self.textures
-            .values()
-            .map(|t| t.width as u64 * t.height as u64 * 4)
-            .sum()
+        self.textures.values().map(|t| t.bytes).sum()
     }
 
     /// Installs the loader used for [`ImageSource::Url`] sources.
@@ -1417,13 +1427,14 @@ impl Renderer {
         let atlas_gpu = self.atlas.width() as u64 * self.atlas.height() as u64 * 4;
         self.images.cached_bytes() as u64
             + self.glyph_cache.cached_bytes() as u64
+            + self.color_glyph_cache.cached_bytes() as u64
             + self.atlas.bytes() as u64
             + atlas_gpu
             + self.image_texture_bytes()
             + self
                 .videos
                 .values()
-                .map(|v| v.gpu.width as u64 * v.gpu.height as u64 * 4)
+                .map(|v| v.gpu.bytes)
                 .sum::<u64>()
             + self.layer_pool_bytes()
             + self
@@ -1612,11 +1623,11 @@ impl Renderer {
         let mut bytes = (self.atlas.width() as u64) * (self.atlas.height() as u64) * 4;
         for tex in self.textures.values() {
             count += 1;
-            bytes += tex.width as u64 * tex.height as u64 * 4;
+            bytes += tex.bytes;
         }
         for tex in self.videos.values() {
             count += 1;
-            bytes += tex.gpu.width as u64 * tex.gpu.height as u64 * 4;
+            bytes += tex.gpu.bytes;
         }
         for layer in self.layers_active.values() {
             count += 1;
@@ -2374,8 +2385,13 @@ impl Renderer {
                     VerticalAlignment::Center => (r.size[1] - layout.height) * 0.5,
                     VerticalAlignment::Bottom => r.size[1] - layout.height,
                 };
-                let text_color = color.with_alpha(r.opacity).to_array();
+                let mut underlines: Vec<RectInstance> = Vec::new();
                 for g in &layout.glyphs {
+                    let size = if g.font_size > 0.0 {
+                        g.font_size
+                    } else {
+                        style.font_size
+                    };
                     let (base_x, sub_x) = if style.subpixel {
                         let q = ((g.x + offset_x) * 4.0).round() as i32;
                         let base_q = q - q.rem_euclid(4);
@@ -2383,65 +2399,145 @@ impl Renderer {
                     } else {
                         (g.x + offset_x, 0u8)
                     };
-                    let key = GlyphCacheKey::new(
-                        g.font,
-                        g.glyph_id,
-                        style.font_size,
-                        sub_x,
-                        0,
-                    );
+                    let key = GlyphCacheKey::new(g.font, g.glyph_id, size, sub_x, 0);
                     let offset = key.subpixel_offset();
-                    let glyph_opt = {
-                        let fonts = &self.fonts;
-                        let cache = &mut self.glyph_cache;
-                        cache.get_or_insert_with(key, || {
-                            rasterize_glyph(
-                                fonts,
-                                g.font,
-                                g.glyph_id,
-                                key.size(),
-                                offset,
-                                g.advance,
-                            )
-                        })
-                    };
-                    let Some(bitmap) = glyph_opt else {
-                        continue;
-                    };
-                    if bitmap.width == 0 || bitmap.height == 0 {
-                        continue;
-                    }
-                    let Some(region) = self.atlas.insert(key, &bitmap) else {
-                        // Do not reset mid-frame: quads already queued may
-                        // reference existing atlas regions. The atlas is
-                        // reclaimed at the start of the next frame.
-                        self.atlas_overflowed = true;
-                        self.diagnostics.push(
-                            "glyph atlas is full; it will be reclaimed on the next frame"
-                                .into(),
+                    let glyph_color = g.color.unwrap_or(*color);
+                    let text_color = glyph_color.with_alpha(r.opacity).to_array();
+                    let is_color = self.fonts.is_color_face(g.font);
+                    if is_color {
+                        let color_bitmap = {
+                            let fonts = &self.fonts;
+                            let cache = &mut self.color_glyph_cache;
+                            cache.get_or_insert_with(key, || {
+                                rasterize_color_glyph(
+                                    fonts,
+                                    g.font,
+                                    g.glyph_id,
+                                    key.size(),
+                                    offset,
+                                    g.advance,
+                                )
+                            })
+                        };
+                        let Some(bitmap) = color_bitmap else {
+                            continue;
+                        };
+                        if bitmap.width == 0 || bitmap.height == 0 {
+                            continue;
+                        }
+                        let Some(region) = self.atlas.insert_color(key, &bitmap) else {
+                            self.atlas_overflowed = true;
+                            self.diagnostics.push(
+                                "glyph atlas is full; it will be reclaimed on the next frame"
+                                    .into(),
+                            );
+                            continue;
+                        };
+                        let local_x = base_x + bitmap.left as f32;
+                        let local_y = g.y + offset_y - bitmap.top as f32;
+                        let quad = QuadInstance {
+                            matrix: r.transform.linear(),
+                            translation: r.transform.transform_point([local_x, local_y]),
+                            size: [bitmap.width as f32, bitmap.height as f32],
+                            color: [1.0, 1.0, 1.0, r.opacity],
+                            clip,
+                            uv_rect: region.uv,
+                            flags: [0.0, 1.0, 1.0, 0.0],
+                        };
+                        push_quad(
+                            &self.device,
+                            &mut builder.pending,
+                            &mut builder.commands,
+                            &mut builder.buffer_bytes,
+                            ATLAS_KEY,
+                            &atlas_bg,
+                            quad,
                         );
-                        continue;
-                    };
-                    let local_x = base_x + bitmap.left as f32;
-                    let local_y = g.y + offset_y - bitmap.top as f32;
-                    let quad = QuadInstance {
-                        matrix: r.transform.linear(),
-                        translation: r.transform.transform_point([local_x, local_y]),
-                        size: [bitmap.width as f32, bitmap.height as f32],
-                        color: text_color,
-                        clip,
-                        uv_rect: region.uv,
-                        flags: [0.0, 1.0, 1.0, 0.0],
-                    };
-                    push_quad(
-                        &self.device,
-                        &mut builder.pending,
-                        &mut builder.commands,
-                        &mut builder.buffer_bytes,
-                        ATLAS_KEY,
-                        &atlas_bg,
-                        quad,
-                    );
+                    } else {
+                        let glyph_opt = {
+                            let fonts = &self.fonts;
+                            let cache = &mut self.glyph_cache;
+                            cache.get_or_insert_with(key, || {
+                                rasterize_glyph(
+                                    fonts,
+                                    g.font,
+                                    g.glyph_id,
+                                    key.size(),
+                                    offset,
+                                    g.advance,
+                                )
+                            })
+                        };
+                        let Some(bitmap) = glyph_opt else {
+                            continue;
+                        };
+                        if bitmap.width == 0 || bitmap.height == 0 {
+                            continue;
+                        }
+                        let Some(region) = self.atlas.insert(key, &bitmap) else {
+                            // Do not reset mid-frame: quads already queued may
+                            // reference existing atlas regions. The atlas is
+                            // reclaimed at the start of the next frame.
+                            self.atlas_overflowed = true;
+                            self.diagnostics.push(
+                                "glyph atlas is full; it will be reclaimed on the next frame"
+                                    .into(),
+                            );
+                            continue;
+                        };
+                        let local_x = base_x + bitmap.left as f32;
+                        let local_y = g.y + offset_y - bitmap.top as f32;
+                        let quad = QuadInstance {
+                            matrix: r.transform.linear(),
+                            translation: r.transform.transform_point([local_x, local_y]),
+                            size: [bitmap.width as f32, bitmap.height as f32],
+                            color: text_color,
+                            clip,
+                            uv_rect: region.uv,
+                            flags: [0.0, 1.0, 1.0, 0.0],
+                        };
+                        push_quad(
+                            &self.device,
+                            &mut builder.pending,
+                            &mut builder.commands,
+                            &mut builder.buffer_bytes,
+                            ATLAS_KEY,
+                            &atlas_bg,
+                            quad,
+                        );
+                    }
+                    if g.underline {
+                        let thickness = (size * 0.06).max(1.0);
+                        let underline_y = g.y + offset_y + size * 0.12;
+                        let world = r.transform.transform_point([base_x, underline_y]);
+                        underlines.push(RectInstance {
+                            matrix: r.transform.linear(),
+                            translation: world,
+                            size: [g.advance.max(1.0), thickness],
+                            color: text_color,
+                            clip,
+                            aux: [0.0; 4],
+                            grad0: [0.0; 4],
+                            grad1: [0.0; 4],
+                            stops: [[0.0; 4]; 4],
+                            stop_pos: [0.0; 4],
+                            border_color: [0.0; 4],
+                        });
+                    }
+                }
+                if !underlines.is_empty() {
+                    match &mut builder.pending {
+                        Pending::Rects(existing) => existing.extend(underlines),
+                        _ => {
+                            flush_pending(
+                                &self.device,
+                                &mut builder.pending,
+                                &mut builder.commands,
+                                &mut builder.buffer_bytes,
+                            );
+                            builder.pending = Pending::Rects(underlines);
+                        }
+                    }
                 }
             }
             NodeKind::Image { source, fit } => {
@@ -2631,7 +2727,7 @@ impl Renderer {
                 .push(format!("image {}: {err}", key));
             return None;
         }
-        let mut tex = self.create_image_texture(&key, &data);
+        let mut tex = self.create_image_texture(&key, &data, true);
         tex.last_used_frame = frame;
         tex.generation = self.next_texture_generation;
         self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
@@ -2705,7 +2801,7 @@ impl Renderer {
                 ));
             }
         }
-        let mut gpu = self.create_image_texture(&format!("video:{key}"), frame);
+        let mut gpu = self.create_image_texture(&format!("video:{key}"), frame, false);
         gpu.last_used_frame = current;
         gpu.generation = self.next_texture_generation;
         self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
@@ -2726,9 +2822,25 @@ impl Renderer {
         Some((format!("video:{key}"), bg, w, h))
     }
 
-    fn create_image_texture(&self, key: &str, data: &ImageData) -> GpuTexture {
+    fn create_image_texture(&self, key: &str, data: &ImageData, mipmapped: bool) -> GpuTexture {
         let width = data.width.max(1);
         let height = data.height.max(1);
+        let mut mips = if mipmapped && data.width > 0 && data.height > 0 {
+            generate_mip_chain(data)
+        } else {
+            Vec::new()
+        };
+        if self.texture_max_bytes > 0 {
+            let base_bytes = width as u64 * height as u64 * 4;
+            let mip_bytes: u64 = mips
+                .iter()
+                .map(|mip| mip.width as u64 * mip.height as u64 * 4)
+                .sum();
+            if base_bytes + mip_bytes > self.texture_max_bytes {
+                mips.clear();
+            }
+        }
+        let mip_level_count = (mips.len() + 1) as u32;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("kani-render image texture"),
             size: wgpu::Extent3d {
@@ -2736,13 +2848,14 @@ impl Renderer {
                 height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let mut bytes = 0u64;
         if data.width > 0 && data.height > 0 {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -2763,6 +2876,30 @@ impl Renderer {
                     depth_or_array_layers: 1,
                 },
             );
+            bytes += width as u64 * height as u64 * 4;
+        }
+        for (index, mip) in mips.iter().enumerate() {
+            let level = index as u32 + 1;
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &mip.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mip.width * 4),
+                    rows_per_image: Some(mip.height),
+                },
+                wgpu::Extent3d {
+                    width: mip.width,
+                    height: mip.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            bytes += mip.width as u64 * mip.height as u64 * 4;
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = create_texture_bind_group(
@@ -2778,6 +2915,7 @@ impl Renderer {
             bind_group,
             width,
             height,
+            bytes,
             last_used_frame: 0,
             generation: 0,
         }

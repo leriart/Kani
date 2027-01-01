@@ -973,6 +973,7 @@ pub fn register_qtquick_types(engine: &mut Engine) {
         for (name, kind, default, readonly) in [
             ("text", PropertyKind::String, QmlValue::String(String::new()), false),
             ("font", PropertyKind::Var, default_font_map(), false),
+            ("textFormat", PropertyKind::Int, QmlValue::Number(0.0), false),
             ("width", PropertyKind::Real, QmlValue::Number(0.0), true),
             ("height", PropertyKind::Real, QmlValue::Number(0.0), true),
             ("advanceWidth", PropertyKind::Real, QmlValue::Number(0.0), true),
@@ -1843,6 +1844,7 @@ fn metric_string(value: Option<&QmlValue>) -> String {
 
 #[derive(Debug, Clone)]
 struct FontSpec {
+    family: String,
     pixel_size: f64,
     weight: f64,
     italic: bool,
@@ -1896,6 +1898,7 @@ impl FontSpec {
             || lower.contains("courier")
             || lower.contains("fixed");
         Self {
+            family: family.trim().to_string(),
             pixel_size,
             weight,
             italic,
@@ -2037,17 +2040,187 @@ fn advance_width(text: &str, font: &FontSpec) -> f64 {
         .fold(0.0, f64::max)
 }
 
-fn font_line_height(font: &FontSpec) -> f64 {
-    font.pixel_size.max(1.0) * 1.2
+#[derive(Clone, Copy)]
+struct ComputedFontMetrics {
+    height: f64,
+    ascent: f64,
+    descent: f64,
+    leading: f64,
+    average: f64,
+    line_spacing: f64,
+    underline: f64,
+    overline: f64,
+    strike: f64,
+    line_width: f64,
 }
 
-fn advance_height(text: &str, font: &FontSpec) -> f64 {
+impl ComputedFontMetrics {
+    fn fallback(font: &FontSpec) -> Self {
+        let height = font.pixel_size.max(1.0) * 1.2;
+        let ascent = height * 0.8;
+        let descent = height - ascent;
+        let leading = font.pixel_size * 0.15;
+        Self {
+            height,
+            ascent,
+            descent,
+            leading,
+            average: font.pixel_size * if font.mono { 0.6 } else { 0.55 },
+            line_spacing: height + leading,
+            underline: (font.pixel_size * 0.1).max(1.0),
+            overline: ascent + leading,
+            strike: ascent * 0.5,
+            line_width: (font.pixel_size / 16.0).max(1.0),
+        }
+    }
+
+    fn for_font(font: &FontSpec, shared: &SharedState) -> Self {
+        if let Some(metrics) = loaded_font_metrics(font, shared) {
+            return metrics;
+        }
+        Self::fallback(font)
+    }
+}
+
+fn read_i16_be(bytes: &[u8], offset: usize) -> Option<i16> {
+    read_u16_be(bytes, offset).map(|v| v as i16)
+}
+
+fn font_table<'a>(bytes: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let magic = &bytes[0..4];
+    if magic != [0x00, 0x01, 0x00, 0x00]
+        && magic != b"OTTO"
+        && magic != b"true"
+        && magic != b"typ1"
+    {
+        return None;
+    }
+    let num_tables = read_u16_be(bytes, 4)? as usize;
+    for index in 0..num_tables {
+        let record = 12 + index * 16;
+        if record + 16 > bytes.len() {
+            break;
+        }
+        if &bytes[record..record + 4] == tag {
+            let offset = read_u32_be(bytes, record + 8)? as usize;
+            let length = read_u32_be(bytes, record + 12)? as usize;
+            let end = offset.checked_add(length)?.min(bytes.len());
+            return bytes.get(offset..end);
+        }
+    }
+    None
+}
+
+fn parse_loaded_font_metrics(bytes: &[u8], font: &FontSpec) -> Option<ComputedFontMetrics> {
+    let head = font_table(bytes, b"head")?;
+    let units_per_em = read_u16_be(head, 18)? as f64;
+    if units_per_em <= 0.0 {
+        return None;
+    }
+    let hhea = font_table(bytes, b"hhea")?;
+    let mut ascender = read_i16_be(hhea, 4)? as f64;
+    let mut descender = read_i16_be(hhea, 6)? as f64;
+    let mut line_gap = read_i16_be(hhea, 8).unwrap_or(0) as f64;
+    if let Some(os2) = font_table(bytes, b"OS/2") {
+        let selection = read_u16_be(os2, 62).unwrap_or(0);
+        if selection & 0x80 != 0 {
+            if let (Some(ta), Some(td)) = (read_i16_be(os2, 68), read_i16_be(os2, 70)) {
+                if ta != 0 {
+                    ascender = ta as f64;
+                    descender = td as f64;
+                    line_gap = read_i16_be(os2, 72).unwrap_or(0) as f64;
+                }
+            }
+        }
+    }
+    let pixel_size = font.pixel_size.max(1.0);
+    let scale = pixel_size / units_per_em;
+    let ascent = (ascender * scale).max(0.0);
+    let descent = (-descender * scale).max(0.0);
+    let leading = (line_gap * scale).max(0.0);
+    if ascent + descent <= 0.0 {
+        return None;
+    }
+    let height = ascent + descent + leading;
+    let post = font_table(bytes, b"post");
+    let underline_offset = post
+        .and_then(|t| read_i16_be(t, 8))
+        .map(|v| (v as f64 * scale).abs())
+        .unwrap_or(pixel_size * 0.1);
+    let underline_thickness = post
+        .and_then(|t| read_i16_be(t, 10))
+        .map(|v| (v as f64 * scale).abs())
+        .unwrap_or(pixel_size / 16.0);
+    let is_fixed = post
+        .and_then(|t| read_u32_be(t, 12))
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    let os2 = font_table(bytes, b"OS/2");
+    let average_from_os2 = os2
+        .and_then(|t| read_i16_be(t, 2))
+        .filter(|v| *v > 0)
+        .map(|v| v as f64 * scale);
+    let strike_from_os2 = os2.and_then(|t| {
+        let pos = read_i16_be(t, 26)? as f64 * scale;
+        let size = read_i16_be(t, 28).unwrap_or(0) as f64 * scale;
+        Some((pos.abs(), size.abs()))
+    });
+    let mono = font.mono || is_fixed;
+    let average = average_from_os2.unwrap_or(pixel_size * if mono { 0.6 } else { 0.55 });
+    let line_width = underline_thickness
+        .max(strike_from_os2.map(|(_, s)| s).unwrap_or(0.0))
+        .max(1.0);
+    let underline = underline_offset.max(1.0);
+    let strike = strike_from_os2
+        .map(|(p, _)| p)
+        .filter(|p| *p > 0.0)
+        .unwrap_or(ascent * 0.5)
+        .max(1.0);
+    Some(ComputedFontMetrics {
+        height,
+        ascent,
+        descent,
+        leading,
+        average,
+        line_spacing: height + leading,
+        underline,
+        overline: (ascent + leading).max(1.0),
+        strike,
+        line_width,
+    })
+}
+
+fn loaded_font_metrics(font: &FontSpec, shared: &SharedState) -> Option<ComputedFontMetrics> {
+    if font.family.is_empty() {
+        return None;
+    }
+    let state = shared.borrow();
+    for loaded in state.fonts.values() {
+        if loaded.name.eq_ignore_ascii_case(&font.family)
+            || loaded.source.eq_ignore_ascii_case(&font.family)
+        {
+            if let Some(metrics) = parse_loaded_font_metrics(&loaded.bytes, font) {
+                return Some(metrics);
+            }
+        }
+    }
+    None
+}
+
+fn font_line_height(font: &FontSpec, shared: &SharedState) -> f64 {
+    ComputedFontMetrics::for_font(font, shared).height
+}
+
+fn advance_height(text: &str, font: &FontSpec, shared: &SharedState) -> f64 {
     let lines = if text.is_empty() {
         1
     } else {
         text.split('\n').count().max(1)
     };
-    lines as f64 * font_line_height(font)
+    lines as f64 * font_line_height(font, shared)
 }
 
 fn rect_map(width: f64, height: f64) -> QmlValue {
@@ -2138,25 +2311,86 @@ fn elide_text(text: &str, mode: i32, max_width: f64, font: &FontSpec) -> String 
     }
 }
 
-fn font_metric_value(kind: &str, font: &FontSpec) -> QmlValue {
-    let height = font_line_height(font);
-    let ascent = height * 0.8;
-    let descent = height - ascent;
-    let leading = font.pixel_size * 0.15;
+fn font_metric_value(kind: &str, font: &FontSpec, shared: &SharedState) -> QmlValue {
+    let metrics = ComputedFontMetrics::for_font(font, shared);
     let value = match kind {
-        "height" => height,
-        "ascent" => ascent,
-        "descent" => descent,
-        "leading" => leading,
-        "averageCharacterWidth" => font.pixel_size * if font.mono { 0.6 } else { 0.55 },
-        "lineSpacing" => height + leading,
-        "underlinePosition" => (font.pixel_size * 0.1).max(1.0),
-        "overlinePosition" => ascent + leading,
-        "strikeOutPosition" => ascent * 0.5,
-        "lineWidth" => (font.pixel_size / 16.0).max(1.0),
+        "height" => metrics.height,
+        "ascent" => metrics.ascent,
+        "descent" => metrics.descent,
+        "leading" => metrics.leading,
+        "averageCharacterWidth" => metrics.average,
+        "lineSpacing" => metrics.line_spacing,
+        "underlinePosition" => metrics.underline,
+        "overlinePosition" => metrics.overline,
+        "strikeOutPosition" => metrics.strike,
+        "lineWidth" => metrics.line_width,
         _ => 0.0,
     };
     QmlValue::Number(value.max(0.0))
+}
+
+fn decode_html_entities_simple(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < text.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi) = text[i..].find(';') {
+                if semi > 0 && semi <= 32 {
+                    let body = &text[i + 1..i + semi];
+                    let decoded = match body {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "nbsp" => Some('\u{00a0}'),
+                        _ if body.starts_with("#x") || body.starts_with("#X") => {
+                            u32::from_str_radix(&body[2..], 16).ok().and_then(char::from_u32)
+                        }
+                        _ if body.starts_with('#') => {
+                            body[1..].parse::<u32>().ok().and_then(char::from_u32)
+                        }
+                        _ => None,
+                    };
+                    if let Some(ch) = decoded {
+                        out.push(ch);
+                        i += semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_basic_rich_markup(markup: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < markup.len() {
+        if markup.as_bytes()[i] == b'<' {
+            if let Some(end) = markup[i..].find('>') {
+                let body = markup[i + 1..i + end].trim().to_ascii_lowercase();
+                if body.starts_with("br") {
+                    out.push('\n');
+                } else if body.starts_with("p") || body.starts_with("/p") || body.starts_with("div") {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                i += end + 1;
+                continue;
+            }
+        }
+        let ch = markup[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    decode_html_entities_simple(&out)
 }
 
 fn text_metric_value(
@@ -2165,9 +2399,18 @@ fn text_metric_value(
     elide: i32,
     elide_width: f64,
     font: &FontSpec,
+    shared: &SharedState,
+    format: i32,
 ) -> QmlValue {
+    let processed;
+    let text = if matches!(format, 2 | 3) && text.contains('<') {
+        processed = strip_basic_rich_markup(text);
+        processed.as_str()
+    } else {
+        text
+    };
     let width = advance_width(text, font);
-    let height = advance_height(text, font);
+    let height = advance_height(text, font, shared);
     match kind {
         "width" => QmlValue::Number(width),
         "height" => QmlValue::Number(height),
@@ -2451,19 +2694,26 @@ fn load_font_source(
 /// Install native behavior for QtQuick text/font metrics, FontLoader,
 /// IntValidator and TextInput validation.
 pub(crate) fn register_qtquick_metric_hooks(engine: &mut Engine, shared: SharedState) {
-    engine.install_native_function("__kani_text_metric", |_engine, args| {
-        let kind = metric_string(args.first());
-        let text = metric_string(args.get(1));
-        let elide = metric_number(args.get(2)).unwrap_or(0.0).round() as i32;
-        let elide_width = metric_number(args.get(3)).unwrap_or(0.0);
-        let font = FontSpec::from_args(args, 6);
-        Ok(text_metric_value(&kind, &text, elide, elide_width, &font))
-    });
-    engine.install_native_function("__kani_font_metric", |_engine, args| {
-        let kind = metric_string(args.first());
-        let font = FontSpec::from_args(args, 2);
-        Ok(font_metric_value(&kind, &font))
-    });
+    {
+        let shared = shared.clone();
+        engine.install_native_function("__kani_text_metric", move |_engine, args| {
+            let kind = metric_string(args.first());
+            let text = metric_string(args.get(1));
+            let elide = metric_number(args.get(2)).unwrap_or(0.0).round() as i32;
+            let elide_width = metric_number(args.get(3)).unwrap_or(0.0);
+            let font = FontSpec::from_args(args, 6);
+            let format = metric_number(args.get(14)).unwrap_or(0.0).round() as i32;
+            Ok(text_metric_value(&kind, &text, elide, elide_width, &font, &shared, format))
+        });
+    }
+    {
+        let shared = shared.clone();
+        engine.install_native_function("__kani_font_metric", move |_engine, args| {
+            let kind = metric_string(args.first());
+            let font = FontSpec::from_args(args, 2);
+            Ok(font_metric_value(&kind, &font, &shared))
+        });
+    }
     engine.install_native_function("__kani_input_mask_complete", |_engine, args| {
         let text = metric_string(args.first());
         let mask = metric_string(args.get(1));
@@ -2495,13 +2745,14 @@ pub(crate) fn register_qtquick_metric_hooks(engine: &mut Engine, shared: SharedS
             "truncated",
         ] {
             let expression = format!(
-                "__kani_text_metric(\"{property}\", text, elide, elideWidth, horizontalAlignment, {fields})"
+                "__kani_text_metric(\"{property}\", text, elide, elideWidth, horizontalAlignment, {fields}, textFormat)"
             );
             let _ = engine.add_binding(object, property, expression);
         }
     });
 
-    engine.register_native_factory("FontMetrics", |engine, object| {
+    let font_metrics_shared = shared.clone();
+    engine.register_native_factory("FontMetrics", move |engine, object| {
         let fields = font_fields_expr();
         for property in [
             "height",
@@ -2526,12 +2777,13 @@ pub(crate) fn register_qtquick_metric_hooks(engine: &mut Engine, shared: SharedS
             });
         }
         for method in ["boundingRect", "tightBoundingRect"] {
+            let shared = font_metrics_shared.clone();
             engine.register_native_method(object, method, move |engine, object, args| {
                 let font = font_from_property(engine, object, "font");
                 let text = metric_string(args.first());
                 Ok(rect_map(
                     advance_width(&text, &font),
-                    advance_height(&text, &font),
+                    advance_height(&text, &font, &shared),
                 ))
             });
         }

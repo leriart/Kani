@@ -1094,6 +1094,9 @@ impl<'a> SceneBuilder<'a> {
         } else {
             None
         };
+        // Text.RichText (3) and Text.AutoText (2) accept basic rich markup.
+        let text_format = self.read_number(object, "textFormat", 0.0).round() as i64;
+        style.rich_text = matches!(text_format, 2 | 3);
         let Some(font) = self.read_object_property(object, "font") else {
             return style;
         };

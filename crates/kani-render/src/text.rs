@@ -13,8 +13,17 @@
 //! fallback chain), and complex scripts use swash's default script inference;
 //! Latin text is shaped with full kerning/ligatures from the selected face.
 
-use std::collections::{HashMap, VecDeque};
+mod bidi;
+mod rich;
+
+pub use rich::{
+    parse_rich_text, parse_rich_text_styled, rich_text_plain, RichTextSpan, SpanStyle,
+};
+
+use crate::color::Color;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use swash::text::{Codepoint, Script};
 
 /// Horizontal text alignment inside the node's box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -54,6 +63,16 @@ pub enum TextElideMode {
     ElideMiddle,
 }
 
+/// Formatting mode of a text node. PlainText never interprets markup;
+/// RichText parses the basic HTML-like subset (bold/italic/underline/color/
+/// size/family, `<br>`, entities).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TextFormat {
+    #[default]
+    PlainText,
+    RichText,
+}
+
 /// Text style of a [`crate::scene::NodeKind::Text`] node.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
@@ -73,6 +92,8 @@ pub struct TextStyle {
     /// Quantize glyph pen positions to quarter pixels for subpixel-crisp
     /// glyph rasterization.
     pub subpixel: bool,
+    /// Interpret the text as basic rich text markup.
+    pub rich_text: bool,
     pub horizontal_alignment: HorizontalAlignment,
     pub vertical_alignment: VerticalAlignment,
     pub wrap_mode: TextWrapMode,
@@ -91,6 +112,7 @@ impl Default for TextStyle {
             letter_spacing: 0.0,
             line_height: None,
             subpixel: true,
+            rich_text: false,
             horizontal_alignment: HorizontalAlignment::Left,
             vertical_alignment: VerticalAlignment::Top,
             wrap_mode: TextWrapMode::NoWrap,
@@ -148,6 +170,24 @@ impl TextStyle {
         self.elide = mode;
         self
     }
+
+    pub fn rich_text(mut self, enabled: bool) -> Self {
+        self.rich_text = enabled;
+        self
+    }
+
+    pub fn text_format(mut self, format: TextFormat) -> Self {
+        self.rich_text = format == TextFormat::RichText;
+        self
+    }
+
+    pub fn format(&self) -> TextFormat {
+        if self.rich_text {
+            TextFormat::RichText
+        } else {
+            TextFormat::PlainText
+        }
+    }
 }
 
 /// Scaled font metrics in pixels.
@@ -187,6 +227,12 @@ pub struct PositionedGlyph {
     pub advance: f32,
     pub cluster: u32,
     pub font: fontdb::ID,
+    /// Optional rich-text color override (the node color is used if `None`).
+    pub color: Option<Color>,
+    /// Draw an underline beneath this glyph.
+    pub underline: bool,
+    /// Effective font size for this glyph (rich spans may override the base).
+    pub font_size: f32,
 }
 
 /// Result of shaping a text string.
@@ -202,6 +248,10 @@ pub struct TextLayout {
     pub glyphs: Vec<PositionedGlyph>,
     pub metrics: Option<FontMetrics>,
     pub font: Option<fontdb::ID>,
+    /// Parsed/normalised style spans in logical order.
+    pub spans: Vec<RichTextSpan>,
+    /// True when the first strong character is right-to-left.
+    pub rtl: bool,
 }
 
 /// Font database + bounded resolution cache.
@@ -218,10 +268,21 @@ pub struct FontStore {
     resolve_evictions: u64,
     resolve_hits: u64,
     resolve_misses: u64,
+    /// Ordered fallback families tried when the requested base face lacks a
+    /// glyph (for example `Noto Color Emoji`, `Noto Sans CJK`).
+    fallback_families: Vec<String>,
+    char_cache: HashMap<(String, u16, bool, char), Option<fontdb::ID>>,
+    char_order: VecDeque<(String, u16, bool, char)>,
+    char_limit: usize,
+    char_hits: u64,
+    char_misses: u64,
 }
 
 /// Default maximum number of entries in the font-resolution cache.
 pub const DEFAULT_FONT_RESOLVE_CACHE: usize = 256;
+
+/// Default maximum number of per-character fallback resolutions cached.
+pub const DEFAULT_FONT_CHAR_CACHE: usize = 4096;
 
 impl Default for FontStore {
     fn default() -> Self {
@@ -242,6 +303,12 @@ impl FontStore {
             resolve_evictions: 0,
             resolve_hits: 0,
             resolve_misses: 0,
+            fallback_families: Vec::new(),
+            char_cache: HashMap::new(),
+            char_order: VecDeque::new(),
+            char_limit: DEFAULT_FONT_CHAR_CACHE,
+            char_hits: 0,
+            char_misses: 0,
         }
     }
 
@@ -255,6 +322,12 @@ impl FontStore {
             resolve_evictions: 0,
             resolve_hits: 0,
             resolve_misses: 0,
+            fallback_families: Vec::new(),
+            char_cache: HashMap::new(),
+            char_order: VecDeque::new(),
+            char_limit: DEFAULT_FONT_CHAR_CACHE,
+            char_hits: 0,
+            char_misses: 0,
         }
     }
 
@@ -270,6 +343,12 @@ impl FontStore {
             resolve_evictions: 0,
             resolve_hits: 0,
             resolve_misses: 0,
+            fallback_families: self.fallback_families.clone(),
+            char_cache: HashMap::new(),
+            char_order: VecDeque::new(),
+            char_limit: DEFAULT_FONT_CHAR_CACHE,
+            char_hits: 0,
+            char_misses: 0,
         }
     }
 
@@ -284,7 +363,66 @@ impl FontStore {
         let source = fontdb::Source::Binary(Arc::new(data));
         let ids = Arc::make_mut(&mut self.db).load_font_source(source);
         self.clear_resolve_cache();
+        self.char_cache.clear();
+        self.char_order.clear();
         ids.into_iter().next()
+    }
+
+    /// Loads a font file from disk into the database and returns its first
+    /// face id.
+    pub fn load_font_file(&mut self, path: impl AsRef<std::path::Path>) -> Result<fontdb::ID, String> {
+        let path = path.as_ref();
+        let bytes = std::fs::read(path)
+            .map_err(|err| format!("failed to read font {}: {err}", path.display()))?;
+        self.register_font_data(bytes)
+            .ok_or_else(|| format!("no font face found in {}", path.display()))
+    }
+
+    /// Alias for [`FontStore::load_font_file`] returning `None` on error.
+    pub fn register_font_file(&mut self, path: impl AsRef<std::path::Path>) -> Option<fontdb::ID> {
+        self.load_font_file(path).ok()
+    }
+
+    /// Configures ordered fallback families used when the requested face does
+    /// not contain a glyph.
+    pub fn set_fallback_families<I, S>(&mut self, families: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.fallback_families = families
+            .into_iter()
+            .map(Into::into)
+            .map(|family| family.trim().to_string())
+            .filter(|family| !family.is_empty())
+            .collect();
+        self.clear_resolve_cache();
+        self.char_cache.clear();
+        self.char_order.clear();
+    }
+
+    pub fn add_fallback_family(&mut self, family: impl Into<String>) {
+        let family = family.into().trim().to_string();
+        if !family.is_empty()
+            && !self
+                .fallback_families
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&family))
+        {
+            self.fallback_families.push(family);
+            self.char_cache.clear();
+            self.char_order.clear();
+        }
+    }
+
+    pub fn clear_fallback_families(&mut self) {
+        self.fallback_families.clear();
+        self.char_cache.clear();
+        self.char_order.clear();
+    }
+
+    pub fn fallback_families(&self) -> &[String] {
+        &self.fallback_families
     }
 
     pub fn face_count(&self) -> usize {
@@ -293,6 +431,19 @@ impl FontStore {
 
     pub fn is_empty(&self) -> bool {
         self.db.is_empty()
+    }
+
+    pub fn face_family(&self, face: fontdb::ID) -> Option<String> {
+        self.db
+            .face(face)
+            .and_then(|info| info.families.first().map(|(name, _)| name.clone()))
+    }
+
+    pub fn face_families(&self, face: fontdb::ID) -> Vec<String> {
+        self.db
+            .face(face)
+            .map(|info| info.families.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_default()
     }
 
     pub fn resolve_hits(&self) -> u64 {
@@ -328,6 +479,34 @@ impl FontStore {
     pub fn clear_resolve_cache(&mut self) {
         self.resolve_cache.clear();
         self.resolve_order.clear();
+        self.char_cache.clear();
+        self.char_order.clear();
+    }
+
+    pub fn char_cache_len(&self) -> usize {
+        self.char_cache.len()
+    }
+
+    pub fn char_cache_hits(&self) -> u64 {
+        self.char_hits
+    }
+
+    pub fn char_cache_misses(&self) -> u64 {
+        self.char_misses
+    }
+
+    pub fn char_cache_limit(&self) -> usize {
+        self.char_limit
+    }
+
+    pub fn set_char_cache_limit(&mut self, limit: usize) {
+        self.char_limit = limit.max(1);
+        while self.char_cache.len() > self.char_limit {
+            let Some(old) = self.char_order.pop_front() else {
+                break;
+            };
+            self.char_cache.remove(&old);
+        }
     }
 
     fn trim_resolve_cache(&mut self) {
@@ -339,6 +518,28 @@ impl FontStore {
                 self.resolve_evictions += 1;
             }
         }
+    }
+
+    fn query_face(&self, family_name: &str, weight: u16, italic: bool) -> Option<fontdb::ID> {
+        let named = family_name.trim();
+        let family = match named.to_ascii_lowercase().as_str() {
+            "" | "sans-serif" | "system-ui" => fontdb::Family::SansSerif,
+            "serif" => fontdb::Family::Serif,
+            "monospace" | "mono" => fontdb::Family::Monospace,
+            "cursive" => fontdb::Family::Cursive,
+            "fantasy" => fontdb::Family::Fantasy,
+            _ => fontdb::Family::Name(named),
+        };
+        self.db.query(&fontdb::Query {
+            families: &[family],
+            weight: fontdb::Weight(weight),
+            stretch: fontdb::Stretch::Normal,
+            style: if italic {
+                fontdb::Style::Italic
+            } else {
+                fontdb::Style::Normal
+            },
+        })
     }
 
     /// Resolves a style to a face id, caching the result.
@@ -358,38 +559,12 @@ impl FontStore {
             return *cached;
         }
         self.resolve_misses += 1;
-        let family = match key.0.as_str() {
-            "" | "sans-serif" | "system-ui" => fontdb::Family::SansSerif,
-            "serif" => fontdb::Family::Serif,
-            "monospace" | "mono" => fontdb::Family::Monospace,
-            "cursive" => fontdb::Family::Cursive,
-            "fantasy" => fontdb::Family::Fantasy,
-            _ => fontdb::Family::Name(style.font_family.as_str()),
-        };
-        let query = fontdb::Query {
-            families: &[family],
-            weight: fontdb::Weight(style.weight),
-            stretch: fontdb::Stretch::Normal,
-            style: if style.italic {
-                fontdb::Style::Italic
-            } else {
-                fontdb::Style::Normal
-            },
-        };
-        let mut id = self.db.query(&query);
-        // If the requested family is missing, fall back to any face.
-        if id.is_none() && !matches!(family, fontdb::Family::SansSerif) {
-            let fallback = fontdb::Query {
-                families: &[fontdb::Family::SansSerif],
-                weight: fontdb::Weight(style.weight),
-                stretch: fontdb::Stretch::Normal,
-                style: if style.italic {
-                    fontdb::Style::Italic
-                } else {
-                    fontdb::Style::Normal
-                },
-            };
-            id = self.db.query(&fallback).or_else(|| self.db.faces().next().map(|f| f.id));
+        let mut id = self.query_face(&style.font_family, style.weight, style.italic);
+        // If the requested family is missing, fall back to a generic sans or
+        // any face.
+        if id.is_none() && !style.font_family.eq_ignore_ascii_case("sans-serif") {
+            id = self.query_face("sans-serif", style.weight, style.italic)
+                .or_else(|| self.db.faces().next().map(|f| f.id));
         }
         if id.is_none() {
             id = self.db.faces().next().map(|f| f.id);
@@ -407,6 +582,198 @@ impl FontStore {
         }
         self.resolve_cache.insert(key, id);
         id
+    }
+
+    /// Returns true when `face` maps `ch` to a non-zero glyph.
+    pub fn has_glyph(&self, face: fontdb::ID, ch: char) -> bool {
+        if is_invisible_char(ch) {
+            return true;
+        }
+        self.with_font(face, |font| font.charmap().map(ch) != 0)
+            .unwrap_or(false)
+    }
+
+    /// Returns true when a face contains color glyphs (COLR/CPAL or color
+    /// bitmap strikes such as Noto Color Emoji / Twemoji).
+    pub fn is_color_face(&self, face: fontdb::ID) -> bool {
+        self.with_font(face, |font| {
+            let mut palettes = font.color_palettes();
+            let has_palettes = palettes.next().is_some();
+            let mut strikes = font.color_strikes();
+            has_palettes || strikes.next().is_some()
+        })
+        .unwrap_or(false)
+    }
+
+    fn find_fallback_face(&self, style: &TextStyle, ch: char) -> Option<fontdb::ID> {
+        // Explicitly configured families take priority.
+        for family in &self.fallback_families {
+            if let Some(face) = self.query_face(family, style.weight, style.italic) {
+                if self.has_glyph(face, ch) {
+                    return Some(face);
+                }
+            }
+        }
+        let is_emoji = ch.properties().is_extended_pictographic() || (ch as u32) >= 0x1F000;
+        let script = ch.script();
+        let script_name = script.name().to_ascii_lowercase();
+        let script_hints: &[&str] = match script {
+            Script::Han | Script::Hiragana | Script::Katakana => &["cjk", "han", "japanese"],
+            Script::Hangul => &["cjk", "korean", "hangul"],
+            Script::Devanagari => &["devanagari"],
+            Script::Arabic => &["arabic"],
+            Script::Hebrew => &["hebrew"],
+            Script::Thai => &["thai"],
+            Script::Bengali => &["bengali"],
+            Script::Tamil => &["tamil"],
+            Script::Telugu => &["telugu"],
+            Script::Kannada => &["kannada"],
+            Script::Malayalam => &["malayalam"],
+            Script::Gujarati => &["gujarati"],
+            Script::Gurmukhi => &["gurmukhi"],
+            Script::Oriya => &["oriya"],
+            Script::Sinhala => &["sinhala"],
+            Script::Khmer => &["khmer"],
+            Script::Lao => &["lao"],
+            Script::Myanmar => &["myanmar"],
+            Script::Georgian => &["georgian"],
+            Script::Armenian => &["armenian"],
+            Script::Ethiopic => &["ethiopic"],
+            Script::Tibetan => &["tibetan"],
+            _ => &[],
+        };
+        let mut candidates: Vec<(i32, fontdb::ID)> = Vec::new();
+        for face in self.db.faces() {
+            let families = face
+                .families
+                .iter()
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .collect::<Vec<_>>();
+            let mut score = 0i32;
+            if is_emoji {
+                if families.iter().any(|f| f.contains("emoji")) {
+                    score += 1000;
+                }
+                if families.iter().any(|f| f.contains("symbol")) {
+                    score += 200;
+                }
+                if self.is_color_face(face.id) {
+                    score += 500;
+                }
+            } else {
+                if script.is_real() {
+                    if families.iter().any(|f| f.contains(&script_name)) {
+                        score += 600;
+                    }
+                }
+                if script_hints
+                    .iter()
+                    .any(|hint| families.iter().any(|f| f.contains(hint)))
+                {
+                    score += 400;
+                }
+                if families.iter().any(|f| f.contains("noto")) {
+                    score += 20;
+                }
+                if face.weight == fontdb::Weight(style.weight) {
+                    score += 8;
+                }
+            }
+            candidates.push((score, face.id));
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, face) in candidates {
+            if self.has_glyph(face, ch) {
+                return Some(face);
+            }
+        }
+        None
+    }
+
+    fn resolve_char_face_cached(
+        &mut self,
+        style: &TextStyle,
+        base_face: Option<fontdb::ID>,
+        ch: char,
+    ) -> Option<fontdb::ID> {
+        if is_invisible_char(ch) {
+            return base_face;
+        }
+        let key = (
+            style.font_family.to_ascii_lowercase(),
+            style.weight,
+            style.italic,
+            ch,
+        );
+        if let Some(cached) = self.char_cache.get(&key) {
+            self.char_hits += 1;
+            if let Some(pos) = self.char_order.iter().position(|k| k == &key) {
+                if let Some(k) = self.char_order.remove(pos) {
+                    self.char_order.push_back(k);
+                }
+            }
+            return *cached;
+        }
+        self.char_misses += 1;
+        let mut resolved = base_face.filter(|face| self.has_glyph(*face, ch));
+        if resolved.is_none() {
+            resolved = self.find_fallback_face(style, ch);
+        }
+        if resolved.is_none() {
+            resolved = base_face;
+        }
+        while self.char_cache.len() >= self.char_limit {
+            let Some(old) = self.char_order.pop_front() else {
+                break;
+            };
+            self.char_cache.remove(&old);
+        }
+        self.char_order.push_back(key.clone());
+        self.char_cache.insert(key, resolved);
+        resolved
+    }
+
+    fn resolve_cluster_face(
+        &mut self,
+        style: &TextStyle,
+        base_face: Option<fontdb::ID>,
+        cluster: &str,
+    ) -> Option<fontdb::ID> {
+        let base_char = cluster
+            .chars()
+            .find(|ch| !is_grapheme_extend(*ch))
+            .or_else(|| cluster.chars().next());
+        let Some(base_char) = base_char else {
+            return base_face;
+        };
+        let emojiish = cluster.contains('\u{FE0F}')
+            || base_char.properties().is_extended_pictographic()
+            || (base_char as u32) >= 0x1F000;
+        if emojiish && base_char != '\u{FE0F}' {
+            if let Some(face) = base_face {
+                if self.is_color_face(face) && self.has_glyph(face, base_char) {
+                    return Some(face);
+                }
+            }
+            for family in &self.fallback_families {
+                if let Some(face) = self.query_face(family, style.weight, style.italic) {
+                    if self.has_glyph(face, base_char) {
+                        return Some(face);
+                    }
+                }
+            }
+            for face in self.db.faces() {
+                if self.is_color_face(face.id) && self.has_glyph(face.id, base_char) {
+                    return Some(face.id);
+                }
+            }
+        }
+        if let Some(face) = base_face {
+            if self.has_glyph(face, base_char) {
+                return Some(face);
+            }
+        }
+        self.resolve_char_face_cached(style, base_face, base_char)
     }
 
     /// Metrics of a face scaled to `size` pixels.
@@ -447,6 +814,20 @@ impl FontStore {
         self.layout_with_options(style, text, None, None)
     }
 
+    /// Shapes rich text markup (or plain text when `style.rich_text` is false)
+    /// with optional width constraint (wrap/elide) and maximum line count.
+    pub fn layout_rich(
+        &mut self,
+        style: &TextStyle,
+        markup: &str,
+        max_width: Option<f32>,
+        max_lines: Option<usize>,
+    ) -> TextLayout {
+        let mut rich = style.clone();
+        rich.rich_text = true;
+        self.layout_with_options(&rich, markup, max_width, max_lines)
+    }
+
     /// Shapes `text` with optional width constraint (wrap/elide) and maximum
     /// line count. When `max_width` is `None`, explicit newlines only.
     pub fn layout_with_options(
@@ -457,8 +838,13 @@ impl FontStore {
         max_lines: Option<usize>,
     ) -> TextLayout {
         let size = style.font_size.max(0.0);
-        let lines = prepare_lines(self, style, text, max_width, max_lines);
-        let line_count = lines.len().max(1);
+        let (paragraphs, spans) = build_paragraphs(style, text);
+        let rtl = paragraphs
+            .first()
+            .map(|p| bidi::is_rtl_paragraph(&p.text))
+            .unwrap_or(false);
+        let lines_units = prepare_styled_lines(self, style, &paragraphs, max_width, max_lines);
+        let line_count = lines_units.len().max(1);
         let Some(face) = self.resolve_face(style) else {
             let metrics = FontMetrics::fallback(size);
             let line_height = style.line_height.unwrap_or(metrics.line_height);
@@ -477,87 +863,44 @@ impl FontStore {
                 glyphs: Vec::new(),
                 metrics: Some(metrics),
                 font: None,
+                spans,
+                rtl,
             };
         };
-        let metrics = self.metrics(face, size).unwrap_or_else(|| FontMetrics::fallback(size));
+        let metrics = self
+            .metrics(face, size)
+            .unwrap_or_else(|| FontMetrics::fallback(size));
         let line_height = style.line_height.unwrap_or(metrics.line_height).max(0.0);
         let mut glyphs = Vec::new();
-        let mut line_widths = Vec::with_capacity(lines.len());
+        let mut line_widths = Vec::with_capacity(lines_units.len());
         let mut max_line_width = 0.0f32;
-        for (line_index, line) in lines.iter().enumerate() {
+        for (line_index, units) in lines_units.iter().enumerate() {
+            let line = line_from_units(units);
             let baseline = metrics.ascent + line_index as f32 * line_height;
-            let mut pen_x = 0.0f32;
-            self.db.with_face_data(face, |data, index| {
-                let Some(font) = swash::FontRef::from_index(data, index as usize) else {
-                    return;
-                };
-                let mut ctx = swash::shape::ShapeContext::new();
-                let mut shaper = ctx
-                    .builder(font)
-                    .script(swash::text::Script::Latin)
-                    .direction(swash::shape::Direction::LeftToRight)
-                    .size(size)
-                    .build();
-                shaper.add_str(line);
-                shaper.shape_with(|cluster| {
-                    let cluster_start = cluster.source.start;
-                    for g in cluster.glyphs {
-                        let gx = pen_x + g.x;
-                        glyphs.push(PositionedGlyph {
-                            glyph_id: g.id,
-                            x: gx,
-                            y: baseline + g.y,
-                            advance: g.advance,
-                            cluster: cluster_start,
-                            font: face,
-                        });
-                        pen_x += g.advance + style.letter_spacing;
-                    }
-                });
-            });
-            line_widths.push(pen_x);
-            max_line_width = max_line_width.max(pen_x);
+            let width = shape_styled_line(
+                self,
+                style,
+                &line,
+                baseline,
+                Some(&mut glyphs),
+            );
+            line_widths.push(width);
+            max_line_width = max_line_width.max(width);
         }
         TextLayout {
             width: max_line_width,
-            height: metrics.ascent + (line_count.max(1) - 1) as f32 * line_height + metrics.descent,
+            height: metrics.ascent
+                + (line_count.max(1) - 1) as f32 * line_height
+                + metrics.descent,
             lines: line_count,
             line_widths,
             line_height,
             glyphs,
             metrics: Some(metrics),
             font: Some(face),
+            spans,
+            rtl,
         }
-    }
-
-    /// Width of a single line with `style`, shaping without caching glyphs.
-    fn measure_line(&self, face: fontdb::ID, style: &TextStyle, line: &str) -> f32 {
-        let size = style.font_size.max(0.0);
-        if line.is_empty() {
-            return 0.0;
-        }
-        self.db
-            .with_face_data(face, |data, index| {
-                let Some(font) = swash::FontRef::from_index(data, index as usize) else {
-                    return 0.0;
-                };
-                let mut ctx = swash::shape::ShapeContext::new();
-                let mut shaper = ctx
-                    .builder(font)
-                    .script(swash::text::Script::Latin)
-                    .direction(swash::shape::Direction::LeftToRight)
-                    .size(size)
-                    .build();
-                shaper.add_str(line);
-                let mut width = 0.0f32;
-                shaper.shape_with(|cluster| {
-                    for g in cluster.glyphs {
-                        width += g.advance + style.letter_spacing;
-                    }
-                });
-                width
-            })
-            .unwrap_or(0.0)
     }
 
     /// Runs `f` with the raw swash font data for `face`.
@@ -572,82 +915,548 @@ impl FontStore {
     }
 }
 
-fn prepare_lines(
+#[derive(Clone, Debug, PartialEq)]
+struct LineRun {
+    start: usize,
+    end: usize,
+    style: SpanStyle,
+}
+
+#[derive(Clone, Debug)]
+struct StyledUnit {
+    text: String,
+    style: SpanStyle,
+}
+
+#[derive(Clone, Debug, Default)]
+struct StyledParagraph {
+    text: String,
+    units: Vec<StyledUnit>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct StyledLine {
+    text: String,
+    runs: Vec<LineRun>,
+}
+
+fn is_grapheme_extend(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(
+        ch.category(),
+        swash::text::Category::NonspacingMark
+            | swash::text::Category::EnclosingMark
+            | swash::text::Category::SpacingMark
+            | swash::text::Category::Format
+    ) || ch == '\u{200D}'
+        || (0xFE00..=0xFE0F).contains(&code)
+        || (0xE0100..=0xE01EF).contains(&code)
+        || (0x1F3FB..=0x1F3FF).contains(&code)
+        || (0xE0020..=0xE007F).contains(&code)
+}
+
+fn is_invisible_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || is_grapheme_extend(ch)
+        || matches!(ch, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}')
+}
+
+fn grapheme_ranges(text: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut start = chars[0].0;
+    let mut prev_ch = chars[0].1;
+    let mut ri_count = if prev_ch == '\u{1F1E6}' || ('\u{1F1E6}'..='\u{1F1FF}').contains(&prev_ch) {
+        1u8
+    } else {
+        0u8
+    };
+    for idx in 1..chars.len() {
+        let (byte, ch) = chars[idx];
+        let prev_cb = prev_ch.cluster_break();
+        let cur_cb = ch.cluster_break();
+        let is_ri = ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch);
+        let mut join = false;
+        if prev_ch == '\r' && ch == '\n' {
+            join = true;
+        } else if is_grapheme_extend(ch) || prev_ch == '\u{200D}' {
+            join = true;
+        } else if prev_ch.combining_class() == 9 {
+            // Virama joins the following consonant (Indic conjuncts).
+            join = true;
+        } else if is_ri {
+            if ri_count % 2 == 1 {
+                join = true;
+                ri_count = ri_count.saturating_add(1);
+            } else {
+                ri_count = 1;
+            }
+        } else {
+            ri_count = 0;
+        }
+        if !join {
+            use swash::text::ClusterBreak::*;
+            join = matches!(
+                (prev_cb, cur_cb),
+                (CR, LF)
+                    | (L, L | V | LV | LVT)
+                    | (LV | V, V | T)
+                    | (LVT | T, T)
+            );
+        }
+        if !join && !is_ri {
+            ri_count = 0;
+        }
+        if !join {
+            ranges.push((start, byte));
+            start = byte;
+        }
+        prev_ch = ch;
+    }
+    ranges.push((start, text.len()));
+    ranges
+}
+
+fn build_paragraphs(style: &TextStyle, text: &str) -> (Vec<StyledParagraph>, Vec<RichTextSpan>) {
+    let spans = if style.rich_text {
+        parse_rich_text_styled(text, style)
+    } else {
+        vec![RichTextSpan {
+            text: text.to_string(),
+            start: 0,
+            end: text.len(),
+            style: SpanStyle::from_text_style(style),
+        }]
+    };
+    let mut raw_paragraphs: Vec<Vec<(String, SpanStyle)>> = vec![Vec::new()];
+    for span in &spans {
+        let mut parts = span.text.split('\n');
+        let mut first = true;
+        while let Some(part) = parts.next() {
+            if !first {
+                raw_paragraphs.push(Vec::new());
+            }
+            first = false;
+            if !part.is_empty() {
+                raw_paragraphs
+                    .last_mut()
+                    .unwrap()
+                    .push((part.to_string(), span.style.clone()));
+            }
+        }
+    }
+    let base_style = SpanStyle::from_text_style(style);
+    let mut paragraphs = Vec::with_capacity(raw_paragraphs.len());
+    for pieces in raw_paragraphs {
+        let mut ptext = String::new();
+        let mut pruns: Vec<LineRun> = Vec::new();
+        for (part, st) in pieces {
+            let start = ptext.len();
+            ptext.push_str(&part);
+            let end = ptext.len();
+            if let Some(last) = pruns.last_mut() {
+                if last.style == st && last.end == start {
+                    last.end = end;
+                    continue;
+                }
+            }
+            pruns.push(LineRun {
+                start,
+                end,
+                style: st,
+            });
+        }
+        let mut units = Vec::new();
+        for (s, e) in grapheme_ranges(&ptext) {
+            let st = pruns
+                .iter()
+                .find(|run| run.start <= s && s < run.end)
+                .map(|run| run.style.clone())
+                .unwrap_or_else(|| base_style.clone());
+            units.push(StyledUnit {
+                text: ptext[s..e].to_string(),
+                style: st,
+            });
+        }
+        paragraphs.push(StyledParagraph { text: ptext, units });
+    }
+    (paragraphs, spans)
+}
+
+fn line_from_units(units: &[StyledUnit]) -> StyledLine {
+    let mut text = String::new();
+    let mut runs: Vec<LineRun> = Vec::new();
+    for unit in units {
+        let start = text.len();
+        text.push_str(&unit.text);
+        let end = text.len();
+        if start == end {
+            continue;
+        }
+        if let Some(last) = runs.last_mut() {
+            if last.style == unit.style && last.end == start {
+                last.end = end;
+                continue;
+            }
+        }
+        runs.push(LineRun {
+            start,
+            end,
+            style: unit.style.clone(),
+        });
+    }
+    StyledLine { text, runs }
+}
+
+fn effective_span_style(base: &TextStyle, span: &SpanStyle) -> TextStyle {
+    let mut style = base.clone();
+    style.weight = span.weight;
+    style.italic = span.italic;
+    if let Some(size) = span.font_size {
+        style.font_size = size;
+    }
+    if let Some(family) = &span.font_family {
+        style.font_family = family.clone();
+    }
+    style.rich_text = false;
+    style
+}
+
+#[derive(Clone, Copy)]
+struct RawGlyph {
+    id: u16,
+    x: f32,
+    y: f32,
+    advance: f32,
+}
+
+struct RawCluster {
+    start: u32,
+    glyphs: Vec<RawGlyph>,
+}
+
+fn script_for_cluster(text: &str) -> Script {
+    for ch in text.chars() {
+        let script = ch.script();
+        if script.is_real() {
+            return script;
+        }
+    }
+    Script::Latin
+}
+
+fn shape_chunk(
+    store: &FontStore,
+    face: fontdb::ID,
+    script: Script,
+    rtl: bool,
+    size: f32,
+    text: &str,
+) -> Vec<RawCluster> {
+    let Some(mut clusters) = store.with_font(face, |font| {
+        let mut ctx = swash::shape::ShapeContext::new();
+        let mut shaper = ctx
+            .builder(font)
+            .script(script)
+            .direction(if rtl {
+                swash::shape::Direction::RightToLeft
+            } else {
+                swash::shape::Direction::LeftToRight
+            })
+            .size(size)
+            .build();
+        shaper.add_str(text);
+        let mut clusters: Vec<RawCluster> = Vec::new();
+        shaper.shape_with(|cluster| {
+            let start = cluster.source.start;
+            let glyphs = cluster
+                .glyphs
+                .iter()
+                .map(|g| RawGlyph {
+                    id: g.id,
+                    x: g.x,
+                    y: g.y,
+                    advance: g.advance,
+                })
+                .collect();
+            clusters.push(RawCluster { start, glyphs });
+        });
+        clusters
+    }) else {
+        return Vec::new();
+    };
+    if rtl {
+        clusters.reverse();
+    }
+    clusters
+}
+
+fn shape_styled_line(
+    store: &mut FontStore,
+    base: &TextStyle,
+    line: &StyledLine,
+    baseline: f32,
+    mut out: Option<&mut Vec<PositionedGlyph>>,
+) -> f32 {
+    if line.text.is_empty() {
+        return 0.0;
+    }
+    let bidi_runs = bidi::visual_runs(&line.text);
+    let mut pen_x = 0.0f32;
+    for bidi_run in bidi_runs {
+        let mut pieces: Vec<(usize, usize, SpanStyle)> = Vec::new();
+        for run in &line.runs {
+            let start = run.start.max(bidi_run.start);
+            let end = run.end.min(bidi_run.end);
+            if start < end {
+                pieces.push((start, end, run.style.clone()));
+            }
+        }
+        if bidi_run.rtl {
+            pieces.reverse();
+        }
+        for (piece_start, piece_end, span_style) in pieces {
+            let piece_text = &line.text[piece_start..piece_end];
+            let effective = effective_span_style(base, &span_style);
+            let size = effective.font_size.max(0.0);
+            let base_face = store.resolve_face(&effective);
+            struct ChunkGroup {
+                start: usize,
+                text: String,
+                face: Option<fontdb::ID>,
+                script: Script,
+            }
+            let mut groups: Vec<ChunkGroup> = Vec::new();
+            for (s, e) in grapheme_ranges(piece_text) {
+                let cluster = &piece_text[s..e];
+                let face = store.resolve_cluster_face(&effective, base_face, cluster);
+                let script = script_for_cluster(cluster);
+                let abs_start = piece_start + s;
+                let same = groups
+                    .last()
+                    .map(|g| g.face == face && g.script == script)
+                    .unwrap_or(false);
+                if same {
+                    groups.last_mut().unwrap().text.push_str(cluster);
+                } else {
+                    groups.push(ChunkGroup {
+                        start: abs_start,
+                        text: cluster.to_string(),
+                        face,
+                        script,
+                    });
+                }
+            }
+            if bidi_run.rtl {
+                groups.reverse();
+            }
+            let spacing = effective.letter_spacing;
+            for group in groups {
+                let Some(face) = group.face else {
+                    continue;
+                };
+                let clusters =
+                    shape_chunk(store, face, group.script, bidi_run.rtl, size, &group.text);
+                for cluster in clusters {
+                    let cluster_start_x = pen_x;
+                    let mut local_cursor = 0.0f32;
+                    for glyph in &cluster.glyphs {
+                        let gx = cluster_start_x + local_cursor + glyph.x;
+                        if let Some(out) = out.as_deref_mut() {
+                            out.push(PositionedGlyph {
+                                glyph_id: glyph.id,
+                                x: gx,
+                                y: baseline + glyph.y,
+                                advance: glyph.advance,
+                                cluster: (group.start + cluster.start as usize) as u32,
+                                font: face,
+                                color: span_style.color,
+                                underline: span_style.underline,
+                                font_size: size,
+                            });
+                        }
+                        local_cursor += glyph.advance + spacing;
+                    }
+                    pen_x += local_cursor;
+                }
+            }
+        }
+    }
+    pen_x
+}
+
+fn measure_styled_line(store: &mut FontStore, base: &TextStyle, line: &StyledLine) -> f32 {
+    shape_styled_line(store, base, line, 0.0, None)
+}
+
+fn is_break_after_unit(unit: &StyledUnit) -> bool {
+    match unit.text.chars().last() {
+        None => false,
+        Some(ch) => {
+            ch.is_whitespace()
+                || matches!(ch, '-' | '\u{2010}' | '\u{2013}' | '\u{2014}' | '/')
+                || ((ch as u32) >= 0x2E80 && (ch as u32) <= 0x9FFF)
+                || ((ch as u32) >= 0x3040 && (ch as u32) <= 0x30FF)
+                || ((ch as u32) >= 0xAC00 && (ch as u32) <= 0xD7AF)
+        }
+    }
+}
+
+fn trim_trailing_whitespace(units: &[StyledUnit]) -> &[StyledUnit] {
+    let mut end = units.len();
+    while end > 0 && units[end - 1].text.chars().all(|c| c.is_whitespace()) {
+        end -= 1;
+    }
+    &units[..end]
+}
+
+fn elide_styled_units(
+    store: &mut FontStore,
+    base: &TextStyle,
+    units: &[StyledUnit],
+    max_w: f32,
+    mode: TextElideMode,
+    tail_only: bool,
+) -> Vec<StyledUnit> {
+    let ell_style = units
+        .last()
+        .map(|u| u.style.clone())
+        .unwrap_or_else(|| SpanStyle::from_text_style(base));
+    let ellipsis = StyledUnit {
+        text: "\u{2026}".to_string(),
+        style: ell_style,
+    };
+    let ell_line = line_from_units(std::slice::from_ref(&ellipsis));
+    if measure_styled_line(store, base, &ell_line) > max_w {
+        return Vec::new();
+    }
+    if tail_only {
+        let mut candidate = units.to_vec();
+        candidate.push(ellipsis.clone());
+        let line = line_from_units(&candidate);
+        if measure_styled_line(store, base, &line) <= max_w + 1.0e-3 {
+            return candidate;
+        }
+    }
+    let fits = |store: &mut FontStore, candidate: &[StyledUnit]| -> bool {
+        let line = line_from_units(candidate);
+        measure_styled_line(store, base, &line) <= max_w + 1.0e-3
+    };
+    match mode {
+        TextElideMode::None => units.to_vec(),
+        TextElideMode::ElideRight => {
+            for keep in (0..units.len()).rev() {
+                let mut candidate = units[..keep].to_vec();
+                candidate.push(ellipsis.clone());
+                if fits(store, &candidate) {
+                    return candidate;
+                }
+            }
+            vec![ellipsis]
+        }
+        TextElideMode::ElideLeft => {
+            for drop in 1..=units.len() {
+                let mut candidate = vec![ellipsis.clone()];
+                candidate.extend_from_slice(&units[drop..]);
+                if fits(store, &candidate) {
+                    return candidate;
+                }
+            }
+            vec![ellipsis]
+        }
+        TextElideMode::ElideMiddle => {
+            for keep in (0..=units.len()).rev() {
+                let left_count = keep / 2;
+                let right_count = keep - left_count;
+                let mut candidate = units[..left_count].to_vec();
+                candidate.push(ellipsis.clone());
+                candidate.extend_from_slice(&units[units.len() - right_count..]);
+                if fits(store, &candidate) {
+                    return candidate;
+                }
+            }
+            vec![ellipsis]
+        }
+    }
+}
+
+fn prepare_styled_lines(
     store: &mut FontStore,
     style: &TextStyle,
-    text: &str,
+    paragraphs: &[StyledParagraph],
     max_width: Option<f32>,
     max_lines: Option<usize>,
-) -> Vec<String> {
-    if text.is_empty() {
-        return vec![String::new()];
-    }
+) -> Vec<Vec<StyledUnit>> {
     let width_limit = max_width.filter(|w| *w > 0.0);
-    let mut lines: Vec<String> = Vec::new();
-    for paragraph in text.split('\n') {
+    let mut lines: Vec<Vec<StyledUnit>> = Vec::new();
+    for paragraph in paragraphs {
+        let units = &paragraph.units;
+        if units.is_empty() {
+            lines.push(Vec::new());
+            continue;
+        }
         if width_limit.is_none() || style.wrap_mode == TextWrapMode::NoWrap {
-            lines.push(paragraph.to_string());
+            lines.push(units.clone());
             continue;
         }
         let max_w = width_limit.unwrap();
-        let Some(face) = store.resolve_face(style) else {
-            lines.push(paragraph.to_string());
-            continue;
-        };
         match style.wrap_mode {
+            TextWrapMode::NoWrap => lines.push(units.clone()),
             TextWrapMode::WrapAnywhere | TextWrapMode::Wrap => {
-                let mut current = String::new();
-                for ch in paragraph.chars() {
-                    let mut candidate = current.clone();
-                    candidate.push(ch);
-                    let w = store.measure_line(face, style, &candidate);
-                    if w > max_w && !current.is_empty() {
-                        lines.push(std::mem::take(&mut current));
-                        current.push(ch);
-                    } else {
-                        current = candidate;
+                let mut start = 0usize;
+                while start < units.len() {
+                    let mut end = start + 1;
+                    while end < units.len() {
+                        let candidate_units = &units[start..=end];
+                        let line = line_from_units(candidate_units);
+                        if measure_styled_line(store, style, &line) > max_w + 1.0e-3 {
+                            break;
+                        }
+                        end += 1;
                     }
+                    lines.push(units[start..end].to_vec());
+                    start = end;
                 }
-                lines.push(current);
             }
             TextWrapMode::WordWrap => {
-                let mut current = String::new();
-                for word in paragraph.split(' ') {
-                    if word.is_empty() {
-                        if !current.is_empty() {
-                            current.push(' ');
+                let mut line_start = 0usize;
+                let mut idx = 0usize;
+                let mut last_break: Option<usize> = None;
+                while idx < units.len() {
+                    let candidate = line_from_units(&units[line_start..=idx]);
+                    let width = measure_styled_line(store, style, &candidate);
+                    if idx > line_start && width > max_w + 1.0e-3 {
+                        if let Some(break_at) = last_break.filter(|b| *b > line_start) {
+                            let trimmed = trim_trailing_whitespace(&units[line_start..break_at]);
+                            lines.push(trimmed.to_vec());
+                            line_start = break_at;
+                            last_break = None;
+                            idx = line_start;
+                            continue;
                         }
+                        lines.push(units[line_start..idx].to_vec());
+                        line_start = idx;
+                        last_break = None;
                         continue;
                     }
-                    let candidate = if current.is_empty() {
-                        word.to_string()
-                    } else {
-                        format!("{current} {word}")
-                    };
-                    if store.measure_line(face, style, &candidate) <= max_w {
-                        current = candidate;
-                    } else if current.is_empty() {
-                        let mut chunk = String::new();
-                        for ch in word.chars() {
-                            let mut next = chunk.clone();
-                            next.push(ch);
-                            if store.measure_line(face, style, &next) > max_w
-                                && !chunk.is_empty()
-                            {
-                                lines.push(std::mem::take(&mut chunk));
-                            }
-                            chunk.push(ch);
-                        }
-                        current = chunk;
-                    } else {
-                        lines.push(std::mem::take(&mut current));
-                        current = word.to_string();
+                    if is_break_after_unit(&units[idx]) {
+                        last_break = Some(idx + 1);
                     }
+                    idx += 1;
                 }
-                lines.push(current);
+                if line_start < units.len() {
+                    let trimmed = trim_trailing_whitespace(&units[line_start..]);
+                    lines.push(trimmed.to_vec());
+                }
             }
-            TextWrapMode::NoWrap => lines.push(paragraph.to_string()),
         }
+    }
+    if lines.is_empty() {
+        lines.push(Vec::new());
     }
     let mut truncated = false;
     if let Some(max_lines) = max_lines {
@@ -658,73 +1467,25 @@ fn prepare_lines(
     }
     if style.elide != TextElideMode::None {
         if let Some(max_w) = width_limit {
-            if let Some(face) = store.resolve_face(style) {
-                let last_index = lines.len().saturating_sub(1);
-                for (index, line) in lines.iter_mut().enumerate() {
-                    let over_limit = store.measure_line(face, style, line) > max_w;
-                    let needs_tail_elide = truncated && index == last_index;
-                    if over_limit || needs_tail_elide {
-                        *line = elide_line(store, face, style, line, max_w, style.elide);
-                    }
+            let last_index = lines.len().saturating_sub(1);
+            for (index, units) in lines.iter_mut().enumerate() {
+                let line = line_from_units(units);
+                let width = measure_styled_line(store, style, &line);
+                let needs_tail = truncated && index == last_index;
+                if width > max_w || needs_tail {
+                    *units = elide_styled_units(
+                        store,
+                        style,
+                        units,
+                        max_w,
+                        style.elide,
+                        needs_tail && width <= max_w,
+                    );
                 }
             }
         }
     }
     lines
-}
-
-fn elide_line(
-    store: &FontStore,
-    face: fontdb::ID,
-    style: &TextStyle,
-    line: &str,
-    max_w: f32,
-    mode: TextElideMode,
-) -> String {
-    const ELLIPSIS: char = '\u{2026}';
-    let fits = |text: &str| store.measure_line(face, style, text) <= max_w;
-    let mut candidate = format!("{line}{ELLIPSIS}");
-    if fits(&candidate) {
-        return candidate;
-    }
-    let mut chars: Vec<char> = line.chars().collect();
-    // If even the ellipsis alone does not fit, return an empty string.
-    if !fits(&ELLIPSIS.to_string()) {
-        return String::new();
-    }
-    while !chars.is_empty() {
-        match mode {
-            TextElideMode::ElideLeft => {
-                chars.remove(0);
-            }
-            TextElideMode::ElideRight => {
-                chars.pop();
-            }
-            TextElideMode::ElideMiddle => {
-                if chars.len() > 1 {
-                    chars.remove(chars.len() / 2);
-                } else {
-                    chars.clear();
-                }
-            }
-            TextElideMode::None => break,
-        }
-        let text: String = chars.iter().collect();
-        candidate = match mode {
-            TextElideMode::ElideLeft => format!("{ELLIPSIS}{text}"),
-            TextElideMode::ElideMiddle => {
-                let mid = text.chars().count() / 2;
-                let left: String = text.chars().take(mid).collect();
-                let right: String = text.chars().skip(mid).collect();
-                format!("{left}{ELLIPSIS}{right}")
-            }
-            _ => format!("{text}{ELLIPSIS}"),
-        };
-        if fits(&candidate) {
-            return candidate;
-        }
-    }
-    ELLIPSIS.to_string()
 }
 
 /// Rasterized glyph mask. `left`/`top` are swash placement offsets relative
@@ -806,7 +1567,12 @@ pub fn rasterize_glyph(
             .hint(true)
             .size(size)
             .build();
-        let mut render = swash::scale::Render::new(&[swash::scale::Source::Outline]);
+        const SOURCES: &[swash::scale::Source] = &[
+            swash::scale::Source::ColorOutline(0),
+            swash::scale::Source::ColorBitmap(swash::scale::StrikeWith::BestFit),
+            swash::scale::Source::Outline,
+        ];
+        let mut render = swash::scale::Render::new(SOURCES);
         render.format(swash::zeno::Format::Alpha);
         render.offset(swash::zeno::Vector::new(
             subpixel_offset[0],
@@ -840,6 +1606,269 @@ pub fn rasterize_glyph(
             alpha,
         })
     })?
+}
+
+/// Rasterized color glyph (RGBA8, e.g. emoji from Noto Color Emoji or COLR
+/// fonts). Kept separate from [`GlyphBitmap`] so alpha-only masks remain
+/// compact.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorGlyphBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub left: i32,
+    pub top: i32,
+    pub advance: f32,
+    /// Tightly packed straight RGBA8 pixels, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+impl ColorGlyphBitmap {
+    pub fn byte_len(&self) -> usize {
+        self.rgba.len()
+    }
+
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let idx = ((y * self.width + x) * 4) as usize;
+        Some([
+            self.rgba[idx],
+            self.rgba[idx + 1],
+            self.rgba[idx + 2],
+            self.rgba[idx + 3],
+        ])
+    }
+}
+
+/// Rasterizes a glyph preserving RGBA color layers/bitmaps when the face has
+/// them, falling back to an alpha outline converted to white RGBA.
+pub fn rasterize_color_glyph(
+    fonts: &FontStore,
+    face: fontdb::ID,
+    glyph_id: u16,
+    size: f32,
+    subpixel_offset: [f32; 2],
+    advance: f32,
+) -> Option<ColorGlyphBitmap> {
+    let mut scale_ctx = swash::scale::ScaleContext::new();
+    fonts.with_font(face, |font| {
+        let mut scaler = scale_ctx
+            .builder(font)
+            .hint(true)
+            .size(size)
+            .build();
+        const SOURCES: &[swash::scale::Source] = &[
+            swash::scale::Source::ColorOutline(0),
+            swash::scale::Source::ColorBitmap(swash::scale::StrikeWith::BestFit),
+            swash::scale::Source::Outline,
+        ];
+        let mut render = swash::scale::Render::new(SOURCES);
+        render.format(swash::zeno::Format::Alpha);
+        render.offset(swash::zeno::Vector::new(
+            subpixel_offset[0],
+            subpixel_offset[1],
+        ));
+        let mut image = swash::scale::image::Image::new();
+        if !render.render_into(&mut scaler, glyph_id, &mut image) {
+            return None;
+        }
+        let width = image.placement.width;
+        let height = image.placement.height;
+        let rgba = match image.content {
+            swash::scale::image::Content::Color => {
+                let mut data = image.data;
+                data.resize((width * height * 4) as usize, 0);
+                data
+            }
+            swash::scale::image::Content::Mask => {
+                let mut data = Vec::with_capacity((width * height * 4) as usize);
+                for cov in image.data.iter().chain(std::iter::repeat(&0)) {
+                    data.extend_from_slice(&[255, 255, 255, *cov]);
+                    if data.len() >= (width * height * 4) as usize {
+                        break;
+                    }
+                }
+                data.resize((width * height * 4) as usize, 0);
+                data
+            }
+            swash::scale::image::Content::SubpixelMask => {
+                let mut data = Vec::with_capacity((width * height * 4) as usize);
+                for px in image.data.chunks_exact(4) {
+                    let a = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
+                    data.extend_from_slice(&[255, 255, 255, a]);
+                }
+                data.resize((width * height * 4) as usize, 0);
+                data
+            }
+        };
+        Some(ColorGlyphBitmap {
+            width,
+            height,
+            left: image.placement.left,
+            top: image.placement.top,
+            advance,
+            rgba,
+        })
+    })?
+}
+
+/// Bounded LRU cache for color glyph bitmaps.
+pub struct ColorGlyphCache {
+    entries: HashMap<GlyphCacheKey, Arc<ColorGlyphBitmap>>,
+    order: VecDeque<GlyphCacheKey>,
+    max_entries: usize,
+    max_bytes: usize,
+    bytes: usize,
+    peak_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+/// Default CPU color glyph cache byte budget (8 MiB).
+pub const DEFAULT_COLOR_GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+impl Default for ColorGlyphCache {
+    fn default() -> Self {
+        Self::with_budget(1024, DEFAULT_COLOR_GLYPH_CACHE_BYTES)
+    }
+}
+
+impl ColorGlyphCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self::with_budget(max_entries, DEFAULT_COLOR_GLYPH_CACHE_BYTES)
+    }
+
+    pub fn with_budget(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+            max_bytes,
+            bytes: 0,
+            peak_bytes: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn peak_bytes(&self) -> usize {
+        self.peak_bytes
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    pub fn set_budget(&mut self, max_entries: usize, max_bytes: usize) {
+        self.max_entries = max_entries.max(1);
+        self.max_bytes = max_bytes;
+        self.evict_to_fit(0);
+    }
+
+    fn touch(&mut self, key: &GlyphCacheKey) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            if let Some(k) = self.order.remove(pos) {
+                self.order.push_back(k);
+            }
+        }
+    }
+
+    pub fn get(&mut self, key: &GlyphCacheKey) -> Option<Arc<ColorGlyphBitmap>> {
+        if let Some(bitmap) = self.entries.get(key) {
+            self.hits += 1;
+            let bitmap = bitmap.clone();
+            self.touch(key);
+            Some(bitmap)
+        } else {
+            None
+        }
+    }
+
+    pub fn get_or_insert_with(
+        &mut self,
+        key: GlyphCacheKey,
+        rasterize: impl FnOnce() -> Option<ColorGlyphBitmap>,
+    ) -> Option<Arc<ColorGlyphBitmap>> {
+        if let Some(bitmap) = self.get(&key) {
+            return Some(bitmap);
+        }
+        self.misses += 1;
+        let bitmap = Arc::new(rasterize()?);
+        self.insert_arc(key, bitmap.clone());
+        Some(bitmap)
+    }
+
+    pub fn insert(
+        &mut self,
+        key: GlyphCacheKey,
+        bitmap: ColorGlyphBitmap,
+    ) -> (Arc<ColorGlyphBitmap>, bool) {
+        let bitmap = Arc::new(bitmap);
+        let cached = self.insert_arc(key, bitmap.clone());
+        (bitmap, cached)
+    }
+
+    fn insert_arc(&mut self, key: GlyphCacheKey, bitmap: Arc<ColorGlyphBitmap>) -> bool {
+        if let Some(prev) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(prev.byte_len());
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        let size = bitmap.byte_len();
+        if size > self.max_bytes {
+            return false;
+        }
+        self.evict_to_fit(size);
+        self.bytes += size;
+        self.peak_bytes = self.peak_bytes.max(self.bytes);
+        self.order.push_back(key);
+        self.entries.insert(key, bitmap);
+        true
+    }
+
+    fn evict_to_fit(&mut self, incoming: usize) {
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries || self.bytes + incoming > self.max_bytes)
+        {
+            let Some(victim) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.bytes = self.bytes.saturating_sub(removed.byte_len());
+                self.evictions += 1;
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
 }
 
 /// CPU glyph bitmap cache with hit/miss counters, an entry limit and a byte
@@ -1019,6 +2048,7 @@ pub struct GlyphAtlas {
     height: u32,
     pixels: Vec<u8>,
     entries: HashMap<GlyphCacheKey, AtlasRegion>,
+    color_keys: HashSet<GlyphCacheKey>,
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
@@ -1075,6 +2105,7 @@ impl GlyphAtlas {
             height: h,
             pixels: Vec::new(),
             entries: HashMap::new(),
+            color_keys: HashSet::new(),
             shelf_x: 0,
             shelf_y: 0,
             shelf_h: 0,
@@ -1186,6 +2217,7 @@ impl GlyphAtlas {
     fn evict_all_entries(&mut self) {
         self.evictions += self.entries.len() as u64;
         self.entries.clear();
+        self.color_keys.clear();
         self.shelf_x = 0;
         self.shelf_y = 0;
         self.shelf_h = 0;
@@ -1263,7 +2295,88 @@ impl GlyphAtlas {
             height: h,
         };
         self.entries.insert(key, region);
+        self.color_keys.remove(&key);
         Some(region)
+    }
+
+    /// Returns whether `key` was uploaded as an RGBA color glyph.
+    pub fn is_color_region(&self, key: &GlyphCacheKey) -> bool {
+        self.color_keys.contains(key)
+    }
+
+    /// Inserts an RGBA color glyph into the atlas (preserving pixel colors).
+    pub fn insert_color(
+        &mut self,
+        key: GlyphCacheKey,
+        bitmap: &ColorGlyphBitmap,
+    ) -> Option<AtlasRegion> {
+        if let Some(region) = self.entries.get(&key) {
+            return Some(*region);
+        }
+        let w = bitmap.width.max(1);
+        let h = bitmap.height.max(1);
+        if (self.width as usize) * (self.height as usize) * 4 > self.max_bytes {
+            return None;
+        }
+        const PAD: u32 = 1;
+        if w + PAD > self.width || h + PAD > self.height {
+            return None;
+        }
+        if self.shelf_x + w + PAD > self.width {
+            self.shelf_y += self.shelf_h;
+            self.shelf_x = 0;
+            self.shelf_h = 0;
+        }
+        if self.shelf_y + h + PAD > self.height {
+            return None;
+        }
+        self.ensure_storage();
+        let x = self.shelf_x;
+        let y = self.shelf_y;
+        for gy in 0..bitmap.height {
+            for gx in 0..bitmap.width {
+                let src = ((gy * bitmap.width + gx) * 4) as usize;
+                let px = x + gx;
+                let py = y + gy;
+                let idx = ((py * self.width + px) * 4) as usize;
+                if let Some(pixel) = bitmap.rgba.get(src..src + 4) {
+                    self.pixels[idx..idx + 4].copy_from_slice(pixel);
+                }
+            }
+        }
+        self.shelf_x += w + PAD;
+        self.shelf_h = self.shelf_h.max(h + PAD);
+        self.dirty = true;
+        let region = AtlasRegion {
+            uv: [
+                x as f32 / self.width as f32,
+                y as f32 / self.height as f32,
+                (x + w) as f32 / self.width as f32,
+                (y + h) as f32 / self.height as f32,
+            ],
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+        self.entries.insert(key, region);
+        self.color_keys.insert(key);
+        Some(region)
+    }
+
+    pub fn insert_color_with_reclaim(
+        &mut self,
+        key: GlyphCacheKey,
+        bitmap: &ColorGlyphBitmap,
+    ) -> Option<AtlasRegion> {
+        if let Some(region) = self.insert_color(key, bitmap) {
+            return Some(region);
+        }
+        if self.entries.is_empty() && self.shelf_y == 0 && self.shelf_x == 0 {
+            return None;
+        }
+        self.clear();
+        self.insert_color(key, bitmap)
     }
 }
 

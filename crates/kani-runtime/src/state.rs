@@ -173,6 +173,9 @@ pub struct RuntimeConfig {
     pub allow_real_processes: bool,
     /// Theme icon map for `Quickshell.iconPath` / `hasThemeIcon`.
     pub icons: BTreeMap<String, String>,
+    /// Directories scanned for Freedesktop icon themes (empty disables disk
+    /// lookup; the injected `icons` map is always checked first).
+    pub icon_search_paths: Vec<PathBuf>,
     /// Initial clipboard text (`Quickshell.clipboardText`).
     pub clipboard_text: String,
     /// Strict QML loading (default false: Headless runtime is lenient).
@@ -196,6 +199,7 @@ impl Default for RuntimeConfig {
             allowed_processes: Vec::new(),
             allow_real_processes: false,
             icons: BTreeMap::new(),
+            icon_search_paths: default_icon_search_paths(),
             clipboard_text: String::new(),
             strict: false,
             qml_cache: QmlCacheConfig::default(),
@@ -209,6 +213,7 @@ impl RuntimeConfig {
         Self {
             read_process_env: false,
             allow_real_reads: false,
+            icon_search_paths: Vec::new(),
             ..Self::default()
         }
     }
@@ -248,10 +253,51 @@ impl RuntimeConfig {
         self
     }
 
+    pub fn with_icon_search_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.icon_search_paths.push(path.into());
+        self
+    }
+
+    pub fn with_icon_theme_dir(self, path: impl Into<PathBuf>) -> Self {
+        self.with_icon_search_path(path)
+    }
+
     pub fn with_qml_cache(mut self, cache: QmlCacheConfig) -> Self {
         self.qml_cache = cache;
         self
     }
+}
+
+/// Standard XDG icon theme search directories.
+pub(crate) fn default_icon_search_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !path.as_os_str().is_empty() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    };
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        push(home.join(".local/share/icons"));
+        push(home.join(".icons"));
+    }
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+        push(PathBuf::from(data_home).join("icons"));
+    }
+    if let Some(dirs) = std::env::var_os("XDG_DATA_DIRS") {
+        for dir in std::env::split_paths(&dirs) {
+            push(dir.join("icons"));
+        }
+    } else {
+        push(PathBuf::from("/usr/local/share/icons"));
+        push(PathBuf::from("/usr/share/icons"));
+    }
+    if let Some(custom) = std::env::var_os("KANI_ICON_THEME_PATH") {
+        for dir in std::env::split_paths(&custom) {
+            push(dir);
+        }
+    }
+    paths
 }
 
 /// Mutable native state shared with QML object hooks.
