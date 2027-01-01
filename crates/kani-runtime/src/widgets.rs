@@ -129,28 +129,30 @@ pub fn install_widget_types(engine: &mut Engine) {
         ensure_method(meta, "onChildDestroyed");
     });
 
-    // ClippingRectangle ---------------------------------------------------
-    mutate_type(engine, "ClippingRectangle", |meta| {
-        for (name, kind, default) in ITEM_PROPS {
-            add_prop(meta, name, *kind, default.clone(), false);
-        }
-        for (name, kind, default) in [
-            ("color", PropertyKind::Color, QmlValue::String("transparent".into())),
-            ("radius", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("topLeftRadius", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("topRightRadius", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("bottomLeftRadius", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("bottomRightRadius", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("antialiasing", PropertyKind::Bool, QmlValue::Bool(false)),
-            ("border", PropertyKind::Var, QmlValue::Null),
-            ("contentUnderBorder", PropertyKind::Bool, QmlValue::Bool(false)),
-            ("contentInsideBorder", PropertyKind::Bool, QmlValue::Bool(true)),
-        ] {
-            add_prop(meta, name, kind, default, false);
-        }
-        add_prop(meta, "contentItem", PropertyKind::Var, QmlValue::Null, true);
-        meta.default_property = Some("data".into());
-    });
+    // ClippingRectangle / ClippingWrapperRectangleInternal -----------------
+    for type_name in ["ClippingRectangle", "ClippingWrapperRectangleInternal"] {
+        mutate_type(engine, type_name, |meta| {
+            for (name, kind, default) in ITEM_PROPS {
+                add_prop(meta, name, *kind, default.clone(), false);
+            }
+            for (name, kind, default) in [
+                ("color", PropertyKind::Color, QmlValue::String("transparent".into())),
+                ("radius", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("topLeftRadius", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("topRightRadius", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("bottomLeftRadius", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("bottomRightRadius", PropertyKind::Real, QmlValue::Number(0.0)),
+                ("antialiasing", PropertyKind::Bool, QmlValue::Bool(false)),
+                ("border", PropertyKind::Var, QmlValue::Null),
+                ("contentUnderBorder", PropertyKind::Bool, QmlValue::Bool(false)),
+                ("contentInsideBorder", PropertyKind::Bool, QmlValue::Bool(true)),
+            ] {
+                add_prop(meta, name, kind, default, false);
+            }
+            add_prop(meta, "contentItem", PropertyKind::Var, QmlValue::Null, true);
+            meta.default_property = Some("data".into());
+        });
+    }
     mutate_type(engine, "border", |meta| {
         add_prop(meta, "width", PropertyKind::Real, QmlValue::Number(0.0), false);
         add_prop(meta, "color", PropertyKind::Color, QmlValue::String("black".into()), false);
@@ -449,7 +451,11 @@ fn register_wrapper_factories(engine: &mut Engine, reg: WidgetReg) {
 }
 
 fn register_clipping_factories(engine: &mut Engine, reg: WidgetReg) {
-    for clip_type in ["ClippingRectangle", "ClippingWrapperRectangle", "ClippingWrapperRectangleInternal"] {
+    for clip_type in [
+        "ClippingRectangle",
+        "ClippingWrapperRectangleInternal",
+        "ClippingWrapperRectangle",
+    ] {
     let reg = reg.clone();
     engine.register_native_factory(clip_type, move |engine, object| {
         let border = engine.create_object("border", Some(object));
@@ -695,7 +701,9 @@ fn run_widget_flush(engine: &mut Engine, reg: &WidgetReg) {
         }
         match engine.type_name(*id) {
             Some(name) if is_wrapper_type(name) => wrapper_ids.push(*id),
-            Some("ClippingRectangle") | Some("ClippingWrapperRectangle") | Some("ClippingWrapperRectangleInternal") => clip_ids.push(*id),
+            Some("ClippingRectangle")
+            | Some("ClippingWrapperRectangleInternal")
+            | Some("ClippingWrapperRectangle") => clip_ids.push(*id),
             Some("IconImage") => icon_images.push(*id),
             Some("IconLabel") => icon_labels.push(*id),
             _ => {}

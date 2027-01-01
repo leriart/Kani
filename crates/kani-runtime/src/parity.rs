@@ -24,13 +24,10 @@ pub(crate) fn install_parity_types(engine: &mut Engine) {
         "Edges",
         &[
             ("None", 0.0),
+            ("Top", 4.0),
             ("Left", 1.0),
             ("Right", 2.0),
-            ("Top", 4.0),
             ("Bottom", 8.0),
-            ("Horizontal", 3.0),
-            ("Vertical", 12.0),
-            ("All", 15.0),
         ],
     );
     install_enum_object(
@@ -41,9 +38,6 @@ pub(crate) fn install_parity_types(engine: &mut Engine) {
             ("Subtract", 1.0),
             ("Intersect", 2.0),
             ("Xor", 3.0),
-            ("Replace", 1.0),
-            ("Include", 0.0),
-            ("Exclude", 1.0),
         ],
     );
     install_enum_object(
@@ -90,8 +84,6 @@ pub(crate) fn install_parity_types(engine: &mut Engine) {
             ("Expired", 1.0),
             ("Dismissed", 2.0),
             ("CloseRequested", 3.0),
-            ("ClosedByCall", 3.0),
-            ("Undefined", 4.0),
         ],
     );
     install_enum_object(
@@ -213,7 +205,6 @@ pub(crate) fn install_parity_types(engine: &mut Engine) {
             ("Wearable", 26.0),
             ("Toy", 27.0),
             ("BluetoothGeneric", 28.0),
-            ("Display", 17.0),
         ],
     );
     install_enum_object(
@@ -293,7 +284,6 @@ pub(crate) fn install_parity_types(engine: &mut Engine) {
             ("AudioInStream", 13.0),
             ("VideoSource", 10.0),
             ("VideoSink", 18.0),
-            ("Midi", 32.0),
         ],
     );
     install_enum_object(
@@ -423,7 +413,6 @@ pub(crate) fn install_parity_types(engine: &mut Engine) {
             ("Hours", 0.0),
             ("Minutes", 1.0),
             ("Seconds", 2.0),
-            ("Milliseconds", 3.0),
         ],
     );
 
@@ -524,6 +513,10 @@ fn install_enum_object(engine: &mut Engine, name: &str, entries: &[(&str, f64)])
 pub(crate) fn register_parity_hooks(engine: &mut Engine, shared: SharedState) {
     parity_service_hooks(engine, shared.clone());
     parity_io_hooks(engine, shared);
+    // All type-registration modules have run by now. Reassert the generated
+    // Quickshell 0.3.2 contract (property kinds/readonly/list, signals/method
+    // params, inherited members) without discarding runtime-only extras.
+    parity_meta::align_fixture_metadata(engine);
 }
 
 fn parity_service_hooks(engine: &mut Engine, shared: SharedState) {
@@ -604,7 +597,13 @@ fn parity_service_hooks(engine: &mut Engine, shared: SharedState) {
         }
     });
     mutate_type(engine, "PowerProfiles", |meta| {
-        add_prop(meta, "degradationReason", PropertyKind::Int, QmlValue::Number(0.0), true);
+        add_prop(
+            meta,
+            "degradationReason",
+            PropertyKind::String,
+            QmlValue::String(String::new()),
+            true,
+        );
         add_prop(meta, "hasPerformanceProfile", PropertyKind::Bool, QmlValue::Bool(false), true);
         add_prop(meta, "holds", PropertyKind::List, QmlValue::Array(Vec::new()), true);
         add_prop(meta, "profile", PropertyKind::Int, QmlValue::Number(1.0), false);

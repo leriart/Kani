@@ -13,6 +13,29 @@ use qml_syntax::PropertyKind;
 
 use crate::state::{LoadedFont, SharedState};
 
+pub use crate::parity_meta::{
+    ApiEnumContract, ApiMethodContract, ApiParamContract, ApiPropertyContract,
+    ApiSignalContract, ApiTypeContract,
+};
+
+/// Generated Quickshell 0.3.2 API contract (mirrors the conformance fixture).
+pub fn quickshell_api_types() -> &'static [ApiTypeContract] {
+    crate::parity_meta::API_TYPES
+}
+
+/// Expected contract-level `PropertyKind` derived from qmltypes type metadata.
+pub fn expected_property_kind(property: &ApiPropertyContract) -> PropertyKind {
+    crate::parity_meta::contract_kind(property)
+}
+
+/// Effective runtime `PropertyKind` after documented metadata limitations.
+pub fn runtime_property_kind(
+    type_name: &str,
+    property: &ApiPropertyContract,
+) -> PropertyKind {
+    crate::parity_meta::runtime_property_kind(type_name, property)
+}
+
 pub fn coerce_kind(kind: PropertyKind) -> QmlValue {
     QmlValue::default_for_kind(kind)
 }
@@ -217,6 +240,7 @@ pub fn register_qtquick_types(engine: &mut Engine) {
         "PathCubic",
         "PathQuad",
         "ClippingRectangle",
+        "ClippingWrapperRectangleInternal",
         "IconImage",
         "SystemClock",
         "VideoOutput",
