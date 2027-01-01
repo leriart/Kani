@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased — Quickshell 0.3.2 semantic completion pass
+
+- **Live input and interaction**: Wayland pointer/touch/wheel/keyboard and X11
+  input now route through host hit-testing (z-order, clipping, transforms,
+  visibility/enabled) into QML `MouseArea`, pointer handlers, `Shortcut`,
+  focus/`TextInput`, `Flickable`/views and QtQuick Controls.
+- **Live services and auth**: production `Kani` auto-detects session/system
+  D-Bus and Greetd, runs split session/system workers with signal
+  subscriptions plus bounded fallback polling, notification daemon, live PAM
+  helper and polkit agent; `RuntimeConfig::isolated()` stays offline.
+- **Live Wayland and WM**: bound `wl_data_device`/primary/DnD,
+  `zwp_text_input_v3`, session-lock, screencopy/ext-image-copy, idle
+  inhibit/notify, shortcut inhibit, background-effect and ext-workspace with
+  runtime action/event hooks and reload cleanup. QML `Hyprland`/`I3` use live
+  Unix-socket workers and `WindowManager`/`ToplevelManager` are updated live.
+  Live X11 adds RandR 1.2–1.4 and XInput2 with EWMH/core events.
+- **Reload lifecycle**: `Quickshell.reload()`/`watchFiles` drive transactional
+  host/SDK reloads with `reloadCompleted`/`reloadFailed`, preserved
+  IPC/services/state, and header-less initial loads keep protocol actions.
+- **IO/CLI**: real `Socket`/`SocketServer`/`DataStream`/parsers over
+  Process/Socket bytes, automatic `Kani ipc listen` re-subscribe across reload
+  generations, per-frame JSONL `Kani frames start FILE`, and a deterministic
+  `memory reclaim` pass.
+- **Rendering and audio**: visual Widgets/Controls/ListView/GridView/Flickable
+  mapping with culling and input scrolling; `ShaderEffectSource` captures and
+  shader texture bindings, tight `MultiEffect` layers/padding, advanced
+  graphical effects, software PCM audio in `kani-media`; SVG gradients/
+  transforms/CSS/clip/text; bidi brackets/isolates, rich inline CSS, dirty-rect
+  glyph atlas uploads and FontLoader→renderer propagation.
+- **JS/Canvas**: Canvas true clipping, partial `clearRect`, composite modes and
+  gradients/patterns verified; MiniJs adds generators, synchronous async/await
+  Promises, tagged templates, regex backreferences/groups/lookarounds, local
+  TZ-aware Date, ordered Map/Set and enforced freeze/seal; `Proxy`/`Symbol`/
+  dynamic import return explicit unsupported errors.
+- **Conformance**: schema v2 self-contained API matrix (30 modules, 157 types,
+  672 properties, 554 signals, 304 methods, 35 enums, 224 values, QML/qmldir
+  exports incl. `ClippingWrapperRectangleInternal`), generator tool and
+  runtime contract validation of types/readonly/list/params/enums/prototypes.
+
 ## v0.2.0 — Completion pass
 
 - **Quickshell 0.3.2 parity**: checked-in API matrix now covers 145/145 types
