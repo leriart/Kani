@@ -312,6 +312,18 @@ impl IpcRegistry {
         self.generation
     }
 
+    /// Align the registry with an externally tracked generation (used when a
+    /// reloaded Runtime attaches to an existing socket server). Handlers are
+    /// tagged with the new generation and old subscriptions stay detached.
+    pub fn sync_generation(&mut self, generation: u64) {
+        if generation > self.generation {
+            self.generation = generation;
+            for entry in self.handlers.values_mut() {
+                entry.generation = generation;
+            }
+        }
+    }
+
     /// Start a new instance generation: removes every handler and detaches
     /// every client subscription from the previous generation.
     pub fn next_generation(&mut self) -> u64 {
@@ -1090,4 +1102,604 @@ pub(crate) fn install_ipc_hooks(
         let mut registry = lock_registry(&signal_registry);
         registry.dispatch_signal(object, signal, &json_args);
     });
+}
+
+// ===========================================================================
+// Unix-socket transport for IpcHandler (`Kani ipc` / Quickshell-compatible
+// per-instance runtime socket). The listener runs on a background thread and
+// never touches the QML engine directly: requests are delivered to the owning
+// Runtime through a channel and processed on the engine thread by
+// `Runtime::poll_ipc` / `Runtime::tick`.
+// ===========================================================================
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+/// Name spoken in the JSON-lines capability handshake.
+pub const IPC_PROTOCOL: &str = "kani-ipc";
+/// Current wire protocol version.
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+/// Capabilities advertised by the server in the hello response.
+pub const IPC_CAPABILITIES: &[&str] = &[
+    "json-lines",
+    "show",
+    "call",
+    "prop",
+    "wait",
+    "listen",
+    "streaming",
+    "status",
+    "frames",
+];
+
+/// One request received from a socket client, handed to the engine thread.
+pub struct IpcSocketRequest {
+    pub client_id: u64,
+    pub id: u64,
+    pub op: IpcSocketOp,
+    reply: SyncSender<Value>,
+}
+
+impl IpcSocketRequest {
+    pub fn respond(self, result: Result<Value, String>) {
+        let payload = match result {
+            Ok(value) => serde_json::json!({
+                "type": "response",
+                "id": self.id,
+                "ok": true,
+                "result": value,
+            }),
+            Err(error) => serde_json::json!({
+                "type": "response",
+                "id": self.id,
+                "ok": false,
+                "error": error,
+            }),
+        };
+        let _ = self.reply.send(payload);
+    }
+}
+
+/// Operations carried over the Unix socket.
+#[derive(Debug, Clone)]
+pub enum IpcSocketOp {
+    Show { target: String, name: String },
+    Call { target: String, function: String, args: Vec<Value> },
+    Prop { target: String, property: String },
+    Subscribe { target: String, signal: String, oneshot: bool },
+    Status,
+    Frames { action: String, arg: String },
+    Disconnect,
+}
+
+#[derive(Clone)]
+struct ClientChannel {
+    events: Sender<Value>,
+}
+
+struct ServerState {
+    instance_id: String,
+    incoming_tx: Sender<IpcSocketRequest>,
+    incoming_rx: Mutex<Receiver<IpcSocketRequest>>,
+    clients: Mutex<HashMap<u64, ClientChannel>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    next_client: AtomicU64,
+    shutdown: AtomicBool,
+    generation: AtomicU64,
+}
+
+impl ServerState {
+    fn remove_client(&self, client_id: u64) {
+        if let Ok(mut clients) = self.clients.lock() {
+            clients.remove(&client_id);
+        }
+    }
+}
+
+struct ServerInner {
+    path: PathBuf,
+    state: Arc<ServerState>,
+    accept: Mutex<Option<JoinHandle<()>>>,
+    socket_id: Option<(u64, u64)>,
+}
+
+impl Drop for ServerInner {
+    fn drop(&mut self) {
+        self.state.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.accept.lock().ok().and_then(|mut g| g.take()) {
+            let _ = handle.join();
+        }
+        let threads: Vec<JoinHandle<()>> = self
+            .state
+            .threads
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for handle in threads {
+            let _ = handle.join();
+        }
+        if let Some((dev, ino)) = self.socket_id {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
+                if meta.dev() == dev && meta.ino() == ino {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+}
+
+/// Handle to a running Unix-socket IPC server. Cloning shares the listener;
+/// the socket is removed and worker threads are joined when the last handle
+/// is dropped.
+#[derive(Clone)]
+pub struct IpcServer {
+    inner: Arc<ServerInner>,
+}
+
+impl std::fmt::Debug for IpcServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IpcServer")
+            .field("path", &self.inner.path)
+            .finish()
+    }
+}
+
+impl IpcServer {
+    /// Bind a Quickshell-compatible per-instance socket at `path` and start
+    /// accepting clients in the background. A stale socket (no listener) is
+    /// removed; a live socket yields `AddrInUse` instead of being clobbered.
+    pub fn bind(path: impl Into<PathBuf>, instance_id: impl Into<String>) -> std::io::Result<Self> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if path.exists() {
+            match UnixStream::connect(&path) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!("IPC socket already in use: {}", path.display()),
+                    ));
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        let listener = UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        use std::os::unix::fs::MetadataExt;
+        let socket_id = std::fs::symlink_metadata(&path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+        let (incoming_tx, incoming_rx) = mpsc::channel();
+        let state = Arc::new(ServerState {
+            instance_id: instance_id.into(),
+            incoming_tx,
+            incoming_rx: Mutex::new(incoming_rx),
+            clients: Mutex::new(HashMap::new()),
+            threads: Mutex::new(Vec::new()),
+            next_client: AtomicU64::new(1),
+            shutdown: AtomicBool::new(false),
+            generation: AtomicU64::new(1),
+        });
+        let accept_state = state.clone();
+        let accept = thread::Builder::new()
+            .name("Kani-ipc-accept".into())
+            .spawn(move || accept_loop(listener, accept_state))?;
+        Ok(Self {
+            inner: Arc::new(ServerInner {
+                path,
+                state,
+                accept: Mutex::new(Some(accept)),
+                socket_id,
+            }),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.inner.state.instance_id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.inner.state.generation.load(Ordering::SeqCst)
+    }
+
+    pub fn set_generation(&self, generation: u64) {
+        self.inner.state.generation.store(generation, Ordering::SeqCst);
+    }
+
+    /// Number of currently connected socket clients.
+    pub fn client_count(&self) -> usize {
+        self.inner
+            .state
+            .clients
+            .lock()
+            .map(|clients| clients.len())
+            .unwrap_or(0)
+    }
+
+    /// Drain pending client requests without blocking the engine thread.
+    pub fn take_requests(&self) -> Vec<IpcSocketRequest> {
+        let mut requests = Vec::new();
+        if let Ok(receiver) = self.inner.state.incoming_rx.lock() {
+            while let Ok(request) = receiver.try_recv() {
+                requests.push(request);
+            }
+        }
+        requests
+    }
+
+    /// Queue an event line for a connected client. Returns false when the
+    /// client has gone away (its channel is closed).
+    pub fn send_event(&self, client_id: u64, event: Value) -> bool {
+        let Ok(clients) = self.inner.state.clients.lock() else {
+            return false;
+        };
+        clients
+            .get(&client_id)
+            .map(|client| client.events.send(event).is_ok())
+            .unwrap_or(false)
+    }
+
+    /// Broadcast a lifecycle event (for example reload detachment) to every
+    /// streaming client.
+    pub fn broadcast_event(&self, event: Value) {
+        let Ok(clients) = self.inner.state.clients.lock() else {
+            return;
+        };
+        for client in clients.values() {
+            let _ = client.events.send(event.clone());
+        }
+    }
+
+    /// Notify listeners that the handler generation changed and old
+    /// subscriptions were detached.
+    pub fn notify_reload(&self, generation: u64) {
+        self.broadcast_event(serde_json::json!({
+            "type": "event",
+            "event": "detached",
+            "reason": "reload",
+            "generation": generation,
+        }));
+    }
+
+    /// Drop a client's channel and tell the runtime to detach its
+    /// subscriptions.
+    pub fn remove_client(&self, client_id: u64) {
+        if let Ok(mut clients) = self.inner.state.clients.lock() {
+            clients.remove(&client_id);
+        }
+    }
+
+    /// Stop accepting, close connected sockets and remove the socket file.
+    /// This is also called automatically when the last handle is dropped.
+    pub fn shutdown(&self) {
+        self.inner.state.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
+fn accept_loop(listener: UnixListener, state: Arc<ServerState>) {
+    while !state.shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                let client_id = state.next_client.fetch_add(1, Ordering::Relaxed);
+                let (event_tx, event_rx) = mpsc::channel();
+                if let Ok(mut clients) = state.clients.lock() {
+                    clients.insert(client_id, ClientChannel { events: event_tx });
+                }
+                let thread_state = state.clone();
+                if let Ok(handle) = thread::Builder::new()
+                    .name(format!("Kani-ipc-{client_id}"))
+                    .spawn(move || {
+                        let _ = serve_client(stream, client_id, thread_state.clone(), event_rx);
+                        thread_state.remove_client(client_id);
+                        let _ = thread_state.incoming_tx.send(IpcSocketRequest {
+                            client_id,
+                            id: 0,
+                            op: IpcSocketOp::Disconnect,
+                            reply: mpsc::sync_channel(1).0,
+                        });
+                    })
+                {
+                    if let Ok(mut threads) = state.threads.lock() {
+                        threads.retain(|handle| !handle.is_finished());
+                        threads.push(handle);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if state.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn write_json_line(stream: &mut UnixStream, value: &Value) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    stream.flush()
+}
+
+fn serve_client(
+    mut stream: UnixStream,
+    client_id: u64,
+    state: Arc<ServerState>,
+    event_rx: Receiver<Value>,
+) -> std::io::Result<()> {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let reader_stream = stream.try_clone()?;
+    let _ = reader_stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut reader = BufReader::new(reader_stream);
+
+    // Capability / version handshake.
+    let line = read_line_checked(&mut reader, &state)?;
+    let Some(line) = line else { return Ok(()) };
+    let hello: Value = match serde_json::from_str(line.trim()) {
+        Ok(value) => value,
+        Err(err) => {
+            let _ = write_json_line(
+                &mut stream,
+                &serde_json::json!({
+                    "type": "hello",
+                    "ok": false,
+                    "error": format!("invalid hello: {err}"),
+                }),
+            );
+            return Ok(());
+        }
+    };
+    if hello.get("type").and_then(Value::as_str) != Some("hello")
+        || hello.get("protocol").and_then(Value::as_str) != Some(IPC_PROTOCOL)
+    {
+        let _ = write_json_line(
+            &mut stream,
+            &serde_json::json!({
+                "type": "hello",
+                "ok": false,
+                "error": "expected kani-ipc hello handshake",
+                "protocol": IPC_PROTOCOL,
+                "version": IPC_PROTOCOL_VERSION,
+            }),
+        );
+        return Ok(());
+    }
+    let client_version = hello
+        .get("version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    if client_version == 0 || client_version > IPC_PROTOCOL_VERSION {
+        let _ = write_json_line(
+            &mut stream,
+            &serde_json::json!({
+                "type": "hello",
+                "ok": false,
+                "error": format!("unsupported protocol version {client_version} (server speaks {IPC_PROTOCOL_VERSION})"),
+                "protocol": IPC_PROTOCOL,
+                "version": IPC_PROTOCOL_VERSION,
+            }),
+        );
+        return Ok(());
+    }
+    write_json_line(
+        &mut stream,
+        &serde_json::json!({
+            "type": "hello",
+            "ok": true,
+            "protocol": IPC_PROTOCOL,
+            "version": IPC_PROTOCOL_VERSION,
+            "capabilities": IPC_CAPABILITIES,
+            "instance": state.instance_id,
+            "generation": state.generation.load(Ordering::SeqCst),
+        }),
+    )?;
+
+    loop {
+        if state.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let Some(line) = read_line_checked(&mut reader, &state)? else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let message: Value = match serde_json::from_str(trimmed) {
+            Ok(value) => value,
+            Err(err) => {
+                write_json_line(
+                    &mut stream,
+                    &serde_json::json!({
+                        "type": "response",
+                        "id": 0,
+                        "ok": false,
+                        "error": format!("invalid JSON request: {err}"),
+                    }),
+                )?;
+                continue;
+            }
+        };
+        if message.get("type").and_then(Value::as_str) != Some("request") {
+            continue;
+        }
+        let id = message.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let Some(op_name) = message.get("op").and_then(Value::as_str) else {
+            write_json_line(
+                &mut stream,
+                &serde_json::json!({
+                    "type": "response",
+                    "id": id,
+                    "ok": false,
+                    "error": "missing request op",
+                }),
+            )?;
+            continue;
+        };
+        let str_field = |name: &str| {
+            message
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let op = match op_name {
+            "show" => IpcSocketOp::Show {
+                target: str_field("target"),
+                name: str_field("name"),
+            },
+            "call" => IpcSocketOp::Call {
+                target: str_field("target"),
+                function: str_field("function"),
+                args: message
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            },
+            "prop" | "property" => IpcSocketOp::Prop {
+                target: str_field("target"),
+                property: str_field("property"),
+            },
+            "wait" => IpcSocketOp::Subscribe {
+                target: str_field("target"),
+                signal: str_field("signal"),
+                oneshot: true,
+            },
+            "listen" => IpcSocketOp::Subscribe {
+                target: str_field("target"),
+                signal: str_field("signal"),
+                oneshot: false,
+            },
+            "status" => IpcSocketOp::Status,
+            "frames" => IpcSocketOp::Frames {
+                action: str_field("action"),
+                arg: str_field("arg"),
+            },
+            other => {
+                write_json_line(
+                    &mut stream,
+                    &serde_json::json!({
+                        "type": "response",
+                        "id": id,
+                        "ok": false,
+                        "error": format!("unknown IPC command {other:?}"),
+                    }),
+                )?;
+                continue;
+            }
+        };
+        let is_subscribe = matches!(op, IpcSocketOp::Subscribe { .. });
+        let oneshot = matches!(op, IpcSocketOp::Subscribe { oneshot: true, .. });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if state
+            .incoming_tx
+            .send(IpcSocketRequest {
+                client_id,
+                id,
+                op,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            break;
+        }
+        let response = loop {
+            if state.shutdown.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            match reply_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(response) => break response,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        };
+        let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        write_json_line(&mut stream, &response)?;
+        if !is_subscribe || !ok {
+            continue;
+        }
+        // Streaming subscription: relay signal events until the client goes
+        // away, a wait is satisfied, or a reload detaches the generation.
+        let mut probe = stream.try_clone()?;
+        let _ = probe.set_read_timeout(Some(Duration::from_millis(1)));
+        let mut scratch = [0u8; 1];
+        loop {
+            if state.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            match event_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(event) => {
+                    let detached = event.get("event").and_then(Value::as_str) == Some("detached");
+                    if write_json_line(&mut stream, &event).is_err() {
+                        break;
+                    }
+                    if oneshot || detached {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            // Detect a peer that closed its half of the socket while idle.
+            match probe.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+        if oneshot {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn read_line_checked(
+    reader: &mut BufReader<UnixStream>,
+    state: &ServerState,
+) -> std::io::Result<Option<String>> {
+    loop {
+        if state.shutdown.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(line)),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }

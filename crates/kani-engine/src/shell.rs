@@ -206,7 +206,7 @@ impl ShellRuntime {
 
     /// Advance the QML runtime clock by `dt_ms`.
     pub fn tick(&mut self, dt_ms: f64) {
-        self.runtime.engine_mut().tick(dt_ms);
+        self.runtime.tick(dt_ms);
         self.refresh_video_revision();
     }
 

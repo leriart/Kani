@@ -2,9 +2,11 @@
 //! Process with collectors/parsers, and the pure `RawLevelSource` model.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use kani_shell::io::fileview::{FileError, FileSystem};
 use qml_runtime::{Engine, ObjectId, QmlValue};
@@ -79,6 +81,15 @@ pub fn install_io_types(engine: &mut Engine) {
                 });
             }
         }
+        for method in ["kill", "terminate", "closeStdin"] {
+            if !meta.methods.iter().any(|m| m.name == method) {
+                meta.methods.push(qml_runtime::MethodMeta {
+                    name: method.into(),
+                    params: vec![],
+                    description: String::new(),
+                });
+            }
+        }
     });
     with_props(
         engine,
@@ -106,6 +117,37 @@ pub fn install_io_types(engine: &mut Engine) {
         ],
     );
     mutate_type(engine, "SplitParser", |meta| {
+        if !meta.signals.iter().any(|s| s.name == "read") {
+            meta.signals.push(qml_runtime::SignalMeta {
+                name: "read".into(),
+                params: vec!["line".into()],
+            });
+        }
+    });
+    mutate_type(engine, "DataStream", |meta| {
+        add_prop(meta, "parser", PropertyKind::Var, QmlValue::Undefined, false);
+        add_prop(
+            meta,
+            "data",
+            PropertyKind::String,
+            QmlValue::String(String::new()),
+            true,
+        );
+        if !meta.signals.iter().any(|s| s.name == "read") {
+            meta.signals.push(qml_runtime::SignalMeta {
+                name: "read".into(),
+                params: vec!["line".into()],
+            });
+        }
+    });
+    mutate_type(engine, "DataStreamParser", |meta| {
+        add_prop(
+            meta,
+            "data",
+            PropertyKind::String,
+            QmlValue::String(String::new()),
+            true,
+        );
         if !meta.signals.iter().any(|s| s.name == "read") {
             meta.signals.push(qml_runtime::SignalMeta {
                 name: "read".into(),
@@ -264,6 +306,182 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), FileError> {
 struct FileNative {
     model: kani_shell::io::FileView,
     block_all_reads: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WatchStamp {
+    len: u64,
+    modified_ns: u128,
+    hash: u64,
+}
+
+fn watch_stamp(path: &str) -> Option<WatchStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let hash = if len <= 4 * 1024 * 1024 {
+        std::fs::read(path)
+            .ok()
+            .map(|bytes| {
+                let mut hash: u64 = 0xcbf29ce484222325;
+                for byte in bytes {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+                hash
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    Some(WatchStamp {
+        len,
+        modified_ns,
+        hash,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct WatchEntry {
+    path: String,
+    active: bool,
+    generation: u64,
+    baseline: Option<WatchStamp>,
+}
+
+#[derive(Default)]
+struct WatchState {
+    shutdown: bool,
+    entries: HashMap<u64, WatchEntry>,
+    dirty: HashSet<u64>,
+}
+
+/// One shared polling thread per runtime detects real filesystem changes for
+/// every watching `FileView`. It only touches filesystem metadata/bytes and
+/// marks paths dirty; the QML engine and signals stay on the runtime thread.
+struct FileWatchHub {
+    state: Arc<Mutex<WatchState>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FileWatchHub {
+    fn new() -> Self {
+        let state = Arc::new(Mutex::new(WatchState::default()));
+        let worker = state.clone();
+        let thread = std::thread::Builder::new()
+            .name("Kani-filewatch".into())
+            .spawn(move || loop {
+                let snapshot: Vec<(u64, WatchEntry)> = {
+                    let Ok(guard) = worker.lock() else {
+                        break;
+                    };
+                    if guard.shutdown {
+                        break;
+                    }
+                    guard
+                        .entries
+                        .iter()
+                        .map(|(key, entry)| (*key, entry.clone()))
+                        .collect()
+                };
+                for (key, entry) in snapshot {
+                    if !entry.active || entry.path.is_empty() {
+                        continue;
+                    }
+                    let stamp = watch_stamp(&entry.path);
+                    if stamp != entry.baseline {
+                        if let Ok(mut guard) = worker.lock() {
+                            if guard.shutdown {
+                                return;
+                            }
+                            if let Some(current) = guard.entries.get_mut(&key) {
+                                if current.active
+                                    && current.path == entry.path
+                                    && current.generation == entry.generation
+                                {
+                                    current.baseline = stamp;
+                                    guard.dirty.insert(key);
+                                }
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            })
+            .ok();
+        Self { state, thread }
+    }
+
+    fn update(&self, object: ObjectId, path: &str, active: bool) {
+        let key = object.0 as u64;
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if !active || path.is_empty() {
+            if let Some(entry) = guard.entries.get_mut(&key) {
+                entry.active = false;
+                entry.generation = entry.generation.wrapping_add(1);
+            }
+            guard.dirty.remove(&key);
+            return;
+        }
+        match guard.entries.get_mut(&key) {
+            Some(entry) if entry.path == path => {
+                if !entry.active {
+                    entry.active = true;
+                    entry.generation = entry.generation.wrapping_add(1);
+                }
+            }
+            _ => {
+                let entry = guard.entries.entry(key).or_insert(WatchEntry {
+                    path: String::new(),
+                    active: false,
+                    generation: 0,
+                    baseline: None,
+                });
+                entry.generation = entry.generation.wrapping_add(1);
+                entry.path = path.to_string();
+                entry.active = true;
+                entry.baseline = watch_stamp(path);
+                guard.dirty.remove(&key);
+            }
+        }
+    }
+
+    fn remove(&self, object: ObjectId) {
+        let key = object.0 as u64;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.entries.remove(&key);
+            guard.dirty.remove(&key);
+        }
+    }
+
+    fn take_dirty(&self) -> Vec<u64> {
+        let Ok(mut guard) = self.state.lock() else {
+            return Vec::new();
+        };
+        let dirty: Vec<u64> = guard.dirty.drain().collect();
+        dirty
+    }
+}
+
+impl Drop for FileWatchHub {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.shutdown = true;
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 fn json_to_qml(value: &serde_json::Value) -> QmlValue {
@@ -537,6 +755,44 @@ fn file_poll(engine: &mut Engine, object: ObjectId, native: &Rc<RefCell<FileNati
     changed
 }
 
+fn file_background_poll(
+    engine: &mut Engine,
+    object: ObjectId,
+    native: &Rc<RefCell<FileNative>>,
+) -> bool {
+    if engine.object(object).is_none() {
+        return false;
+    }
+    let now = engine.clock_ms() as u64;
+    let (changed, events, snapshot) = {
+        let Ok(mut state) = native.try_borrow_mut() else {
+            return false;
+        };
+        sync_file_model_from_props(engine, object, &mut state);
+        state.block_all_reads = engine
+            .get_property(object, "blockAllReads")
+            .map(|v| v.is_truthy())
+            .unwrap_or(false);
+        if state.block_all_reads
+            || !state.model.watch_changes()
+            || !state.model.loaded()
+            || state.model.path().is_empty()
+        {
+            return false;
+        }
+        let changed = state.model.poll_now(now);
+        let events = state.model.drain_events();
+        let snapshot = file_snapshot(&state);
+        (changed, events, snapshot)
+    };
+    if !changed && events.is_empty() {
+        return false;
+    }
+    apply_file_snapshot(engine, object, &snapshot);
+    emit_file_events(engine, object, events, &snapshot.text);
+    changed
+}
+
 fn run_file_write(
     engine: &mut Engine,
     object: ObjectId,
@@ -576,6 +832,7 @@ fn register_fileview_factory(
     engine: &mut Engine,
     shared: SharedState,
     registry: FileViewRegistry,
+    watch_hub: Rc<FileWatchHub>,
 ) {
     engine.register_native_factory("FileView", move |engine, object| {
         let model = kani_shell::io::FileView::new()
@@ -656,33 +913,56 @@ fn register_fileview_factory(
         engine.register_native_method(object, "waitForJob", |_engine, _object, _args| {
             Ok(QmlValue::Undefined)
         });
-        for property in ["path", "preload", "watchChanges", "blockWrites", "atomicWrites", "blockAllReads"] {
+        for property in ["path", "preload", "watchChanges", "blockWrites", "atomicWrites", "blockAllReads", "blockLoading"] {
             let native = native.clone();
+            let watch_hub = watch_hub.clone();
             engine.register_native_property_listener(object, property, move |engine, object, name, _value| {
-                let mut state = native.borrow_mut();
-                sync_file_model_from_props(engine, object, &mut state);
-                if name == "blockAllReads" {
-                    state.block_all_reads = engine
-                        .get_property(object, "blockAllReads")
-                        .map(|v| v.is_truthy())
-                        .unwrap_or(false);
-                }
+                let (path, active, block_all) = {
+                    let mut state = native.borrow_mut();
+                    sync_file_model_from_props(engine, object, &mut state);
+                    if name == "blockAllReads" {
+                        state.block_all_reads = engine
+                            .get_property(object, "blockAllReads")
+                            .map(|v| v.is_truthy())
+                            .unwrap_or(false);
+                    }
+                    let path = state.model.path().to_string();
+                    let active = state.model.watch_changes()
+                        && !state.block_all_reads
+                        && !path.is_empty();
+                    (path, active, state.block_all_reads)
+                };
+                watch_hub.update(object, &path, active);
                 if name == "path" || name == "preload" {
                     let preload = engine
                         .get_property(object, "preload")
                         .map(|v| v.is_truthy())
                         .unwrap_or(false);
-                    let path = state.model.path().to_string();
-                    if preload && !path.is_empty() && !state.block_all_reads {
-                        drop(state);
+                    let block_loading = engine
+                        .get_property(object, "blockLoading")
+                        .map(|v| v.is_truthy())
+                        .unwrap_or(false);
+                    if preload && !block_loading && !path.is_empty() && !block_all {
                         let _ = file_reload(engine, object, &native, false);
+                        let (path, active) = {
+                            let state = native.borrow();
+                            (
+                                state.model.path().to_string(),
+                                state.model.watch_changes()
+                                    && !state.block_all_reads
+                                    && !state.model.path().is_empty(),
+                            )
+                        };
+                        watch_hub.update(object, &path, active);
                     }
                 }
             });
         }
         {
             let registry = registry.clone();
+            let watch_hub = watch_hub.clone();
             engine.register_native_destroy_hook(object, move |_engine, object| {
+                watch_hub.remove(object);
                 registry.borrow_mut().retain(|(id, _)| *id != object);
             });
         }
@@ -860,10 +1140,26 @@ fn process_allowed(shared: &SharedState, command: &[String]) -> bool {
 }
 
 fn stream_target(engine: &Engine, object: ObjectId, prop: &str) -> Option<ObjectId> {
-    engine
+    let target = engine
         .get_property(object, prop)
         .ok()
-        .and_then(|value| value.as_object())
+        .and_then(|value| value.as_object())?;
+    resolve_stream_parser(engine, target)
+}
+
+/// `DataStream { parser: SplitParser { ... } }` wraps a stream parser; forward
+/// output to the nested parser while also keeping the wrapper's `data` in sync.
+fn resolve_stream_parser(engine: &Engine, target: ObjectId) -> Option<ObjectId> {
+    if engine.type_name(target) == Some("DataStream") {
+        if let Some(parser) = engine
+            .get_property(target, "parser")
+            .ok()
+            .and_then(|value| value.as_object())
+        {
+            return Some(parser);
+        }
+    }
+    Some(target)
 }
 
 fn split_marker(engine: &Engine, target: ObjectId) -> String {
@@ -890,7 +1186,7 @@ fn deliver_process_output(
                 let _ = engine.set_property(target, "data", QmlValue::String(output.to_string()));
                 let _ = engine.emit_signal(target, "streamFinished", vec![]);
             }
-            Some("SplitParser") => {
+            Some("SplitParser") | Some("DataStreamParser") => {
                 let _ = engine.set_property(target, "data", QmlValue::String(output.to_string()));
                 let marker = split_marker(engine, target);
                 if marker == "\n" {
@@ -936,7 +1232,7 @@ fn deliver_stream_chunk(
             let _ = engine.set_property(target, "text", QmlValue::String(full.to_string()));
             let _ = engine.set_property(target, "data", QmlValue::String(full.to_string()));
         }
-        Some("SplitParser") => {
+        Some("SplitParser") | Some("DataStreamParser") => {
             let _ = engine.set_property(target, "data", QmlValue::String(full.to_string()));
             let marker = split_marker(engine, target);
             parser_buffer.push_str(chunk);
@@ -975,7 +1271,7 @@ fn finish_stream(
             let _ = engine.set_property(target, "data", QmlValue::String(full.to_string()));
             let _ = engine.emit_signal(target, "streamFinished", vec![]);
         }
-        Some("SplitParser") => {
+        Some("SplitParser") | Some("DataStreamParser") => {
             let _ = engine.set_property(target, "data", QmlValue::String(full.to_string()));
             if !parser_buffer.is_empty() {
                 let line = std::mem::take(parser_buffer);
@@ -1141,6 +1437,7 @@ fn start_process(
         let mut state = native.borrow_mut();
         state.stop_process();
     }
+    shared.borrow_mut().process_log.push(command.clone());
     let config = build_process_config(engine, object, command);
     let mut process = kani_shell::io::Process::with_config(config);
     match process.start() {
@@ -1186,6 +1483,7 @@ fn exec_process(
         let mut state = native.borrow_mut();
         state.stop_process();
     }
+    shared.borrow_mut().process_log.push(command.clone());
     let config = build_process_config(engine, object, command);
     let mut process = kani_shell::io::Process::with_config(config);
     match process.start() {
@@ -1274,6 +1572,36 @@ fn register_process_factory(
                     }
                 },
             );
+        }
+        {
+            let native = native.clone();
+            engine.register_native_method(object, "kill", move |_engine, _object, _args| {
+                let mut state = native.borrow_mut();
+                if let Some(process) = state.process.as_mut() {
+                    let _ = process.send_signal(9);
+                }
+                Ok(QmlValue::Undefined)
+            });
+        }
+        {
+            let native = native.clone();
+            engine.register_native_method(object, "terminate", move |_engine, _object, _args| {
+                let mut state = native.borrow_mut();
+                if let Some(process) = state.process.as_mut() {
+                    let _ = process.send_signal(15);
+                }
+                Ok(QmlValue::Undefined)
+            });
+        }
+        {
+            let native = native.clone();
+            engine.register_native_method(object, "closeStdin", move |_engine, _object, _args| {
+                let mut state = native.borrow_mut();
+                if let Some(process) = state.process.as_mut() {
+                    process.close_stdin();
+                }
+                Ok(QmlValue::Undefined)
+            });
         }
         {
             let native = native.clone();
@@ -1436,7 +1764,8 @@ fn register_raw_level_factory(engine: &mut Engine, shared: SharedState) {
 
 pub(crate) fn register_io_hooks(engine: &mut Engine, shared: SharedState) {
     let files: FileViewRegistry = Rc::new(RefCell::new(Vec::new()));
-    register_fileview_factory(engine, shared.clone(), files.clone());
+    let watch_hub = Rc::new(FileWatchHub::new());
+    register_fileview_factory(engine, shared.clone(), files.clone(), watch_hub.clone());
     let processes: ProcessRegistry = Rc::new(RefCell::new(Vec::new()));
     register_process_factory(engine, shared.clone(), processes.clone());
     engine.register_native_flush_hook(move |engine| {
@@ -1448,8 +1777,30 @@ pub(crate) fn register_io_hooks(engine: &mut Engine, shared: SharedState) {
                 .filter_map(|(object, weak)| weak.upgrade().map(|native| (*object, native)))
                 .collect()
         };
-        for (object, native) in file_entries {
-            file_poll(engine, object, &native);
+        // Real filesystem changes noticed by the background watcher wake the
+        // matching FileView immediately without waiting for the poll tick.
+        let dirty = watch_hub.take_dirty();
+        if !dirty.is_empty() {
+            for key in dirty {
+                if let Some((object, native)) = file_entries
+                    .iter()
+                    .find(|(object, _)| object.0 as u64 == key)
+                {
+                    file_background_poll(engine, *object, native);
+                }
+            }
+        }
+        for (object, native) in &file_entries {
+            file_poll(engine, *object, native);
+            let (path, active) = {
+                let state = native.borrow();
+                let path = state.model.path().to_string();
+                let active = state.model.watch_changes()
+                    && !state.block_all_reads
+                    && !path.is_empty();
+                (path, active)
+            };
+            watch_hub.update(*object, &path, active);
         }
         let entries: Vec<(ObjectId, Rc<RefCell<ProcessNative>>)> = {
             let mut registry = processes.borrow_mut();

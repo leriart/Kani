@@ -178,6 +178,9 @@ fn check_shell(root_file: &Path) -> i32 {
 
 fn headless_shell(
     root_file: &Path,
+    config: &Path,
+    shell_id: &str,
+    app_id: Option<&str>,
     screens: &[ScreenInfo],
     ticks: u32,
     verbose: bool,
@@ -193,6 +196,34 @@ fn headless_shell(
             log::emit(log::Level::Warn, "kani.qml", diagnostic.to_string());
         }
     }
+    // Headless sessions get the same per-instance runtime socket/log layout as
+    // Wayland sessions, and clean it up before exiting.
+    let info = instance::new_info(&config.to_string_lossy(), shell_id, app_id);
+    let instance_dir = match instance::create(info.clone()) {
+        Ok(dir) => {
+            log::init_file(dir.join("log.log"));
+            Some(dir)
+        }
+        Err(e) => {
+            eprintln!("kani: could not create instance runtime dir: {e}");
+            None
+        }
+    };
+    let ipc_server = instance_dir.as_ref().and_then(|dir| {
+        match kani_runtime::IpcServer::bind(dir.join("ipc.sock"), info.instance_id.clone()) {
+            Ok(server) => {
+                headless
+                    .runtime_mut()
+                    .runtime_mut()
+                    .attach_ipc_server(server.clone());
+                Some(server)
+            }
+            Err(e) => {
+                eprintln!("kani: could not start IPC server: {e}");
+                None
+            }
+        }
+    });
     headless.run_ticks(ticks);
     let report = headless.report();
     println!(
@@ -216,6 +247,14 @@ fn headless_shell(
         }
     }
     let _ = headless.shutdown();
+    drop(headless);
+    if let Some(server) = ipc_server {
+        server.shutdown();
+        drop(server);
+    }
+    if instance_dir.is_some() {
+        crate::ipc::cleanup_instance(&info);
+    }
     if verbose {
         log::emit(
             log::Level::Info,
@@ -418,12 +457,19 @@ fn run_wayland(
     let mut popup_ids = open_live_popups(&mut host, &plan, &window_objects);
 
     let info = instance::new_info(&config.to_string_lossy(), shell_id, app_id);
-    match instance::create(info) {
+    let mut ipc_server = None;
+    let mut instance_created = false;
+    match instance::create(info.clone()) {
         Ok(dir) => {
+            instance_created = true;
             let log_path = dir.join("log.log");
             log::init_file(log_path);
-            if let Err(e) = crate::ipc::start_server(dir.join("ipc.sock")) {
-                eprintln!("kani: could not start IPC server: {e}");
+            match kani_runtime::IpcServer::bind(dir.join("ipc.sock"), info.instance_id.clone()) {
+                Ok(server) => {
+                    runtime.runtime_mut().attach_ipc_server(server.clone());
+                    ipc_server = Some(server);
+                }
+                Err(e) => eprintln!("kani: could not start IPC server: {e}"),
             }
         }
         Err(e) => eprintln!("kani: could not create instance runtime dir: {e}"),
@@ -512,6 +558,7 @@ fn run_wayland(
         last = Instant::now();
         runtime.tick(elapsed.as_secs_f64() * 1000.0);
         runtime.flush();
+        runtime.runtime_mut().poll_ipc();
 
         if last_reload_check.elapsed() >= Duration::from_millis(250) {
             last_reload_check = Instant::now();
@@ -530,6 +577,13 @@ fn run_wayland(
                         ) {
                             Ok(()) => {
                                 runtime = new_runtime;
+                                if let Some(server) = &ipc_server {
+                                    let next_generation = server.generation().saturating_add(1);
+                                    server.set_generation(next_generation);
+                                    server.notify_reload(next_generation);
+                                    runtime.runtime_mut().attach_ipc_server(server.clone());
+                                }
+                                runtime.runtime_mut().poll_ipc();
                                 plan = new_plan;
                                 popup_ids = open_live_popups(&mut host, &plan, &window_objects);
                                 log::emit(
@@ -595,6 +649,14 @@ fn run_wayland(
         let _ = host.adapter_mut().session_mut().close_popup(popup);
     }
     let _ = host.shutdown();
+    if let Some(server) = &ipc_server {
+        server.shutdown();
+    }
+    runtime.runtime_mut().shutdown_ipc_server();
+    drop(ipc_server);
+    if instance_created {
+        crate::ipc::cleanup_instance(&info);
+    }
     Ok(0)
 }
 
@@ -674,5 +736,5 @@ pub fn run_shell(cli: &Cli, config: PathBuf, started: Instant) -> i32 {
 
     let ticks = launch::kani_env("TICKS").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(3);
     let screens = screens_from_env();
-    headless_shell(&root_file, &screens, ticks, verbose, started)
+    headless_shell(&root_file, &config, &shell_id, pragmas.app_id.as_deref(), &screens, ticks, verbose, started)
 }

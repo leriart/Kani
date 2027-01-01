@@ -332,7 +332,7 @@ impl Parser {
         let max = match self.level {
             Level::Log | Level::Memory => 1,
             Level::IpcCall | Level::Msg | Level::Ui => usize::MAX,
-            Level::IpcWait | Level::IpcListen | Level::PropGet | Level::Frames => 2,
+            Level::IpcShow | Level::IpcWait | Level::IpcListen | Level::PropGet | Level::Frames => 2,
             _ => 0,
         };
         if self.positionals.len() >= max {
@@ -409,7 +409,11 @@ impl Parser {
                 dry_run: self.cli.dry_run,
             },
             Level::Doctor => Command::Doctor,
-            Level::IpcShow => Command::Ipc(Ipc::Show { target: String::new(), name: String::new() }),
+            Level::IpcShow => {
+                let target = next();
+                let name = next();
+                Command::Ipc(Ipc::Show { target, name })
+            }
             Level::IpcCall => Command::Ipc(Ipc::Call { target: next(), function: next(), args: pos.collect() }),
             Level::IpcWait => Command::Ipc(Ipc::Wait { target: next(), signal: next() }),
             Level::IpcListen => Command::Ipc(Ipc::Listen { target: next(), signal: next() }),

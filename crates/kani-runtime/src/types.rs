@@ -4524,6 +4524,8 @@ impl crate::Runtime {
     /// Advance the headless engine clock and fire due timers/animations.
     pub fn tick(&mut self, dt_ms: f64) {
         self.engine_mut().tick(dt_ms);
+        self.note_frame_tick(dt_ms);
+        self.poll_ipc();
     }
 
     /// Dispatch a headless key press through the focused item.

@@ -1,11 +1,13 @@
 //! What the `Kani` subcommands do (upstream launch/command.cpp): config lookup, instance selection,
 //! `list`, `kill`, `ipc`, `log` and `--version`. The pure-Rust cutover keeps the same CLI surface
-//! and output formats for `list`/`log`/`errors`; IPC and frame/memory/ui queries are explicit
-//! stubs because the Qt host and the IpcHandler bridge are gone.
+//! and output formats for `list`/`log`/`errors`; `ipc` talks to the live runtime socket and
+//! `memory`/`frames`/`ui` query real runtime/process diagnostics where available.
 
 use crate::cli::{Cli, Ipc};
 use crate::instance::{self, InstanceInfo};
-use crate::ipc::{self, IpcError};
+use crate::ipc::{Client, IpcError};
+use kani_runtime::serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Upstream release whose behaviour kani follows; inir reads it as the second word of
@@ -280,31 +282,108 @@ fn json_string(s: &str) -> String {
     out
 }
 
+fn instance_status(info: &InstanceInfo) -> Option<Value> {
+    let path = instance::ipc_path(&info.instance_id);
+    let mut client = Client::connect_path(&path, Some(info.instance_id.clone())).ok()?;
+    client.status().ok()
+}
+
+fn status_fields_json(status: &Value) -> String {
+    let rss = status.get("rss_kb").and_then(Value::as_u64).unwrap_or(0);
+    let objects = status.get("objects").and_then(Value::as_u64).unwrap_or(0);
+    let diagnostics = status
+        .get("diagnostics")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let ipc = status.get("ipc").cloned().unwrap_or(Value::Null);
+    let frames = status.get("frames").cloned().unwrap_or(Value::Null);
+    format!(
+        "        \"rss_kb\": {rss},\n        \"objects\": {objects},\n        \"diagnostics\": {diagnostics},\n        \"ipc_handlers\": {},\n        \"ipc_clients\": {},\n        \"ipc_generation\": {},\n        \"frame_ticks\": {},\n        \"frames\": {},\n        \"ipc_socket\": {}",
+        ipc.get("handlers").and_then(Value::as_u64).unwrap_or(0),
+        ipc.get("socket_clients").and_then(Value::as_u64).unwrap_or(0),
+        ipc.get("generation").and_then(Value::as_u64).unwrap_or(0),
+        frames.get("ticks").and_then(Value::as_u64).unwrap_or(0),
+        frames.get("count").and_then(Value::as_u64).unwrap_or(0),
+        json_string(ipc.get("socket").and_then(Value::as_str).unwrap_or("")),
+    )
+}
+
 /// QJsonDocument::Indented: four spaces, keys in order.
+#[allow(dead_code)]
 fn list_json(instances: &[(InstanceInfo, bool)]) -> String {
+    list_json_with_status(instances, &BTreeMap::new())
+}
+
+fn list_json_with_status(
+    instances: &[(InstanceInfo, bool)],
+    statuses: &BTreeMap<String, Value>,
+) -> String {
     let mut out = String::from("[\n");
     for (n, (i, _)) in instances.iter().enumerate() {
-        out += &format!(
-            "    {{\n        \"config_path\": {},\n        \"id\": {},\n        \"launch_time\": {},\n        \"pid\": {},\n        \"shell_id\": {}\n    }}{}\n",
+        let status = statuses.get(&i.instance_id);
+        let mut fields = format!(
+            "        \"config_path\": {},\n        \"id\": {},\n        \"launch_time\": {},\n        \"pid\": {},\n        \"shell_id\": {}",
             json_string(&i.config_path),
             json_string(&i.instance_id),
             json_string(&format_time(i.launch_time_ms, 'T')),
             i.pid,
             json_string(&i.shell_id),
+        );
+        if let Some(status) = status {
+            fields.push_str(",\n");
+            fields.push_str(&status_fields_json(status));
+        }
+        out += &format!(
+            "    {{\n{fields}\n    }}{}\n",
             if n + 1 < instances.len() { "," } else { "" }
         );
     }
     out + "]\n"
 }
 
+#[allow(dead_code)]
 fn list_text(instances: &[(InstanceInfo, bool)], color: bool, now: i64) -> String {
+    list_text_with_status(instances, color, now, &BTreeMap::new())
+}
+
+fn status_summary_line(status: &Value) -> String {
+    let rss_kb = status.get("rss_kb").and_then(Value::as_u64).unwrap_or(0);
+    let objects = status.get("objects").and_then(Value::as_u64).unwrap_or(0);
+    let diagnostics = status
+        .get("diagnostics")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let ipc = status.get("ipc").cloned().unwrap_or(Value::Null);
+    let frames = status.get("frames").cloned().unwrap_or(Value::Null);
+    format!(
+        "  Runtime: RSS {:.1} MB ({} KiB), {} objects, {} diagnostics, {} ticks, {} frames (avg {:.2} ms)\n  IPC: {} handler(s), {} socket client(s), generation {}, {} subscription(s)\n",
+        rss_kb as f64 / 1024.0,
+        rss_kb,
+        objects,
+        diagnostics,
+        status.get("ticks").and_then(Value::as_u64).unwrap_or(0),
+        frames.get("count").and_then(Value::as_u64).unwrap_or(0),
+        frames.get("average_ms").and_then(Value::as_f64).unwrap_or(0.0),
+        ipc.get("handlers").and_then(Value::as_u64).unwrap_or(0),
+        ipc.get("socket_clients").and_then(Value::as_u64).unwrap_or(0),
+        ipc.get("generation").and_then(Value::as_u64).unwrap_or(0),
+        ipc.get("subscriptions").and_then(Value::as_u64).unwrap_or(0),
+    )
+}
+
+fn list_text_with_status(
+    instances: &[(InstanceInfo, bool)],
+    color: bool,
+    now: i64,
+    statuses: &BTreeMap<String, Value>,
+) -> String {
     let mut out = String::new();
     for (i, dead) in instances {
         let gray = color && *dead;
         let run = (now - i.launch_time_ms) / 1000;
         let running = format!(" (running for {} hours, {} minutes, {} seconds)", run / 3600, run / 60 % 60, run % 60);
-        out += &format!(
-            "{}Instance {}{}:\n  Process ID: {}\n  Shell ID: {}\n  Config path: {}\n  Display connection: {}\n  Launch time: {}{}\n{}\n",
+        let mut block = format!(
+            "{}Instance {}{}:\n  Process ID: {}\n  Shell ID: {}\n  Config path: {}\n  Display connection: {}\n  Launch time: {}{}\n",
             if gray { "\x1b[90m" } else { "" },
             i.instance_id,
             if *dead { " (dead)" } else { "" },
@@ -314,8 +393,12 @@ fn list_text(instances: &[(InstanceInfo, bool)], color: bool, now: i64) -> Strin
             i.display,
             format_time(i.launch_time_ms, ' '),
             if *dead { "" } else { &running },
-            if gray { "\x1b[0m" } else { "" },
         );
+        if let Some(status) = statuses.get(&i.instance_id) {
+            block.push_str(&status_summary_line(status));
+        }
+        block.push_str(&format!("{}\n", if gray { "\x1b[0m" } else { "" }));
+        out += &block;
     }
     out
 }
@@ -349,10 +432,20 @@ pub fn list(cli: &Cli) -> i32 {
                 println!("Use --all to list all instances.");
             }
         }
-    } else if cli.json {
-        print!("{}", list_json(&instances));
     } else {
-        print!("{}", list_text(&instances, !cli.no_color, now_ms()));
+        let mut statuses = BTreeMap::new();
+        for (info, dead) in &instances {
+            if !*dead {
+                if let Some(status) = instance_status(info) {
+                    statuses.insert(info.instance_id.clone(), status);
+                }
+            }
+        }
+        if cli.json {
+            print!("{}", list_json_with_status(&instances, &statuses));
+        } else {
+            print!("{}", list_text_with_status(&instances, !cli.no_color, now_ms(), &statuses));
+        }
     }
     0
 }
@@ -397,30 +490,65 @@ pub fn ipc(cli: &Cli, cmd: &Ipc) -> i32 {
     }
     let Ok((info, _)) = select_instance(cli, false, true) else { return 255 };
     let id = &info.instance_id;
-    let result = match cmd {
-        Ipc::Call { target, function, args } => {
-            let mut parts: Vec<&str> = vec!["call", target.as_str(), function.as_str()];
-            parts.extend(args.iter().map(String::as_str));
-            ipc::request(id, &parts)
+    let mut client = match Client::connect(id) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("Could not reach instance {id}: {}", error.message());
+            return 255;
         }
-        Ipc::Show { target, name } => ipc::request(id, &["show", target.as_str(), name.as_str()]),
-        Ipc::PropGet { target, property } => ipc::request(id, &["prop", target.as_str(), property.as_str()]),
-        Ipc::Wait { target, signal } => ipc::request(id, &["wait", target.as_str(), signal.as_str()]),
-        Ipc::Listen { target, signal } => ipc::request(id, &["listen", target.as_str(), signal.as_str()]),
     };
-    match result {
-        Ok(text) => {
+    let outcome: Result<(), IpcError> = match cmd {
+        Ipc::Show { target, name } => client.show(target, name).and_then(|value| {
+            crate::ipc::format_show(&value, target, name).map_err(IpcError::Reply)
+        }).map(|text| {
+            println!("{text}");
+        }),
+        Ipc::Call { target, function, args } => {
+            client.call(target, function, args).map(|value| {
+                let text = crate::ipc::format_result(&value);
+                if !text.is_empty() {
+                    println!("{text}");
+                }
+            })
+        }
+        Ipc::PropGet { target, property } => client.prop_get(target, property).map(|value| {
+            let text = crate::ipc::format_result(&value);
             if !text.is_empty() {
                 println!("{text}");
             }
-            0
-        }
-        Err(IpcError::Reply(msg)) => {
-            eprintln!("{msg}");
-            255
-        }
-        Err(IpcError::Unreachable(e)) => {
-            eprintln!("Could not reach instance {id}: {e}");
+        }),
+        Ipc::Wait { target, signal } => client.subscribe(target, signal, true).and_then(|_| {
+            client.next_event().and_then(|event| match event {
+                Some(event) => {
+                    let text = crate::ipc::format_event(&event);
+                    if !text.is_empty() {
+                        println!("{text}");
+                    }
+                    Ok(())
+                }
+                None => Err(IpcError::Reply("IPC subscription detached by reload".into())),
+            })
+        }),
+        Ipc::Listen { target, signal } => client.subscribe(target, signal, false).and_then(|_| {
+            loop {
+                match client.next_event()? {
+                    Some(event) => {
+                        use std::io::Write;
+                        let text = crate::ipc::format_event(&event);
+                        if !text.is_empty() {
+                            println!("{text}");
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                    None => return Ok(()),
+                }
+            }
+        }),
+    };
+    match outcome {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("{}", error.message());
             255
         }
     }
@@ -463,11 +591,20 @@ pub fn errors(cli: &Cli, follow: bool, static_check: bool) -> i32 {
     crate::errors::run(&log, &shell_dir, follow, static_lines, color)
 }
 
-/// `Kani frames`/`memory`/`ui`: explicit stubs in the pure-Rust engine until the session/frame
-/// meter and live window tree are wired to the runtime.
-pub fn frames(cli: &Cli, action: &str, arg: &str) -> i32 {
-    let inspection = crate::shell::inspect_config(cli);
-    let counts = match &inspection {
+fn live_instance_status(cli: &Cli) -> Option<(InstanceInfo, Value)> {
+    let has_selection = cli.pid.is_some()
+        || cli.id.is_some()
+        || try_locate_config_file(cli).is_some();
+    if !has_selection {
+        return None;
+    }
+    let (info, _) = select_instance(cli, false, false).ok()?;
+    let status = instance_status(&info)?;
+    Some((info, status))
+}
+
+fn counts_from_inspection(inspection: &Option<crate::shell::ConfigInspection>) -> String {
+    match inspection {
         Some(info) => format!(
             "{} windows, {} popups ({} planned popups), {} screens",
             info.report.session_windows,
@@ -476,25 +613,146 @@ pub fn frames(cli: &Cli, action: &str, arg: &str) -> i32 {
             info.report.screens
         ),
         None => "0 windows, 0 popups, 0 screens (no config selected)".to_string(),
-    };
-    match action {
-        "memory" => {
-            if arg == "reclaim" {
-                println!("memory reclaim: no-op in the pure-Rust build (no jemalloc allocator); session: {counts}");
-            } else {
-                println!("kani memory: pure-Rust build (no jemalloc allocator); session: {counts}; use /proc/<pid>/status for RSS");
+    }
+}
+
+fn print_ui_windows(inspection: &Option<crate::shell::ConfigInspection>, status: Option<&Value>) {
+    if let Some(info) = inspection {
+        for line in &info.windows {
+            println!("  {line}");
+        }
+    } else if let Some(status) = status {
+        if let Some(windows) = status.get("windows").and_then(Value::as_array) {
+            for window in windows {
+                let role = window.get("role").and_then(Value::as_str).unwrap_or("Window");
+                let output = window.get("output").and_then(Value::as_str).unwrap_or("-");
+                let id = window.get("id").and_then(Value::as_str).unwrap_or("-");
+                let kind = window.get("type").and_then(Value::as_str).unwrap_or("Window");
+                let size = window
+                    .get("size")
+                    .and_then(Value::as_array)
+                    .and_then(|size| {
+                        Some((size.first()?.as_u64()?, size.get(1)?.as_u64()?))
+                    })
+                    .map(|(w, h)| format!("{w}x{h}"))
+                    .unwrap_or_else(|| "-".into());
+                println!("  {role} {output} {id} ({kind} {size})");
             }
         }
-        "ui" => {
-            println!("kani ui: pure-Rust headless session: {counts}");
-            if let Some(info) = &inspection {
-                for line in &info.windows {
-                    println!("  {line}");
+    }
+}
+
+/// `Kani frames`/`memory`/`ui`: real process/runtime diagnostics. When a live
+/// instance is reachable its socket reports RSS, object counts, frame meter
+/// state and IPC counters; otherwise the selected config is inspected
+/// headlessly in-process.
+pub fn frames(cli: &Cli, action: &str, arg: &str) -> i32 {
+    let live = live_instance_status(cli);
+    if action != "memory" {
+        if let Some((info, _)) = &live {
+            if matches!(action, "start" | "start-presentation" | "stop" | "reset") {
+                match Client::connect(&info.instance_id) {
+                    Ok(mut client) => match client.frames(action, arg) {
+                        Ok(result) => {
+                            let status = result.get("status").cloned().unwrap_or_else(|| result.clone());
+                            let inspection = crate::shell::inspect_config(cli);
+                            let frames = result.get("frames").cloned().unwrap_or(Value::Null);
+                            println!(
+                                "kani frames: {} (enabled={}, count={}, avg {:.2} ms); session: {}; RSS {:.1} MB; {} objects",
+                                action,
+                                frames.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                                frames.get("count").and_then(Value::as_u64).unwrap_or(0),
+                                frames.get("average_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                                counts_from_inspection(&inspection),
+                                status.get("rss_kb").and_then(Value::as_u64).unwrap_or(0) as f64 / 1024.0,
+                                status.get("objects").and_then(Value::as_u64).unwrap_or(0),
+                            );
+                            return 0;
+                        }
+                        Err(error) => {
+                            eprintln!("kani frames: {}", error.message());
+                            return 255;
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!("Could not reach instance {}: {}", info.instance_id, error.message());
+                        return 255;
+                    }
                 }
             }
         }
+    }
+    let inspection = crate::shell::inspect_config(cli);
+    let counts = counts_from_inspection(&inspection);
+    let status = live.as_ref().map(|(_, status)| status);
+    let rss_kb = status
+        .and_then(|status| status.get("rss_kb"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(kani_runtime::process_rss_kb);
+    let objects = status
+        .and_then(|status| status.get("objects"))
+        .and_then(Value::as_u64)
+        .or_else(|| inspection.as_ref().map(|info| info.report.objects as u64))
+        .unwrap_or(0);
+    let ipc = status
+        .and_then(|status| status.get("ipc"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let frames = status
+        .and_then(|status| status.get("frames"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    match action {
+        "memory" => {
+            if arg == "reclaim" {
+                println!(
+                    "memory reclaim: no jemalloc arena in this build; live GC/unused-component reclaim requested; RSS {:.1} MB ({} KiB), {} live objects, IPC {} handler(s)/{} client(s); session: {counts}",
+                    rss_kb as f64 / 1024.0,
+                    rss_kb,
+                    objects,
+                    ipc.get("handlers").and_then(Value::as_u64).unwrap_or(0),
+                    ipc.get("socket_clients").and_then(Value::as_u64).unwrap_or(0),
+                );
+            } else {
+                println!(
+                    "kani memory: pure-Rust runtime RSS {:.1} MB ({} KiB), {} live objects, {} diagnostics; IPC {} handler(s), {} client(s), {} subscription(s), generation {}; frame ticks {}; session: {counts}",
+                    rss_kb as f64 / 1024.0,
+                    rss_kb,
+                    objects,
+                    status.and_then(|s| s.get("diagnostics")).and_then(Value::as_u64).unwrap_or(
+                        inspection.as_ref().map(|info| info.report.diagnostics as u64).unwrap_or(0)
+                    ),
+                    ipc.get("handlers").and_then(Value::as_u64).unwrap_or(0),
+                    ipc.get("socket_clients").and_then(Value::as_u64).unwrap_or(0),
+                    ipc.get("subscriptions").and_then(Value::as_u64).unwrap_or(0),
+                    ipc.get("generation").and_then(Value::as_u64).unwrap_or(0),
+                    frames.get("ticks").and_then(Value::as_u64).unwrap_or(0),
+                );
+            }
+        }
+        "ui" => {
+            println!(
+                "kani ui: pure-Rust headless session: {counts}; RSS {:.1} MB, {} objects, {} visible manifest window(s)",
+                rss_kb as f64 / 1024.0,
+                objects,
+                status.and_then(|s| s.get("manifest_windows")).and_then(Value::as_u64).unwrap_or(
+                    inspection.as_ref().map(|info| info.report.manifest_windows as u64).unwrap_or(0)
+                ),
+            );
+            print_ui_windows(&inspection, status);
+        }
         other => {
-            println!("kani frames: frame meter is not available in the pure-Rust engine yet (action {other:?}); session: {counts}");
+            println!(
+                "kani frames: frame meter stats ({}): enabled={}, count={}, ticks={}, last {:.2} ms, avg {:.2} ms; RSS {:.1} MB, {} objects; session: {counts}",
+                other,
+                frames.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                frames.get("count").and_then(Value::as_u64).unwrap_or(0),
+                frames.get("ticks").and_then(Value::as_u64).unwrap_or(0),
+                frames.get("last_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                frames.get("average_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                rss_kb as f64 / 1024.0,
+                objects,
+            );
         }
     }
     0

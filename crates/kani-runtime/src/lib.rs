@@ -25,7 +25,7 @@ pub mod types;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -33,12 +33,14 @@ pub use kani_shell::window::{
     Anchors, KeyboardInteractivity, Layer, Margins, WindowSpec,
 };
 pub use qml_runtime::{Diagnostic, Engine, EngineConfig, LoadError, ObjectId, QmlCacheConfig, QmlValue};
+pub use serde_json;
 pub use quickshell::{
     ManifestWindow, RuntimeManifest, WindowKind, build_manifest,
 };
 pub use ipc::{
     IpcError, IpcFunctionSpec, IpcHandlerInfo, IpcParam, IpcPropertySpec, IpcRegistry,
-    IpcSignalEvent, IpcSignalSpec, IpcStats, IpcType,
+    IpcServer, IpcSignalEvent, IpcSignalSpec, IpcSocketOp, IpcSocketRequest, IpcStats, IpcType,
+    IPC_CAPABILITIES, IPC_PROTOCOL, IPC_PROTOCOL_VERSION,
 };
 pub use state::{parse_screens, RuntimeConfig, Screen};
 
@@ -52,7 +54,14 @@ pub struct Runtime {
     hyprland: ObjectId,
     service_singletons: BTreeMap<&'static str, ObjectId>,
     ipc: Arc<Mutex<IpcRegistry>>,
+    ipc_server: Option<ipc::IpcServer>,
     root: Option<ObjectId>,
+    ticks: u64,
+    frame_meter_enabled: bool,
+    frame_meter_started_ms: u64,
+    frame_meter_count: u64,
+    frame_meter_last_ms: f64,
+    frame_meter_total_ms: f64,
 }
 
 impl Default for Runtime {
@@ -134,7 +143,14 @@ impl Runtime {
             hyprland,
             service_singletons,
             ipc,
+            ipc_server: None,
             root: None,
+            ticks: 0,
+            frame_meter_enabled: false,
+            frame_meter_started_ms: 0,
+            frame_meter_count: 0,
+            frame_meter_last_ms: 0.0,
+            frame_meter_total_ms: 0.0,
         }
     }
 
@@ -188,9 +204,13 @@ impl Runtime {
     }
 
     fn begin_reload(&mut self) {
-        {
+        let generation = {
             let mut registry = ipc::lock_registry(&self.ipc);
-            registry.next_generation();
+            registry.next_generation()
+        };
+        if let Some(server) = &self.ipc_server {
+            server.set_generation(generation);
+            server.notify_reload(generation);
         }
         if let Some(old_root) = self.root.take() {
             self.engine.destroy_object(old_root);
@@ -207,16 +227,369 @@ impl Runtime {
         self.root
     }
 
-    /// Shared handle to the thread-safe IPC registry (for a future socket
-    /// transport / CLI server thread).
+    /// Shared handle to the thread-safe IPC registry.
     pub fn ipc_handle(&self) -> Arc<Mutex<IpcRegistry>> {
         self.ipc.clone()
+    }
+
+    /// Attach an already-bound Unix-socket IPC server to this runtime. The
+    /// server survives runtime replacement on reload as long as the caller
+    /// keeps another handle; this runtime only polls and answers requests.
+    pub fn attach_ipc_server(&mut self, server: ipc::IpcServer) {
+        {
+            let mut registry = ipc::lock_registry(&self.ipc);
+            registry.sync_generation(server.generation());
+        }
+        self.ipc_server = Some(server);
+        self.ipc_sync();
+    }
+
+    /// Bind and attach a Unix-socket IPC server on `path`.
+    pub fn start_ipc_server(&mut self, path: impl Into<PathBuf>) -> std::io::Result<()> {
+        let path = path.into();
+        let instance = path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let server = ipc::IpcServer::bind(path, instance)?;
+        self.attach_ipc_server(server);
+        Ok(())
+    }
+
+    /// Detach (and, if this was the last handle, close) the IPC socket server.
+    pub fn shutdown_ipc_server(&mut self) {
+        if let Some(server) = self.ipc_server.take() {
+            server.shutdown();
+        }
+    }
+
+    pub fn ipc_server(&self) -> Option<&ipc::IpcServer> {
+        self.ipc_server.as_ref()
+    }
+
+    /// Register handlers created by the last load and process pending socket
+    /// requests plus queued signal events. Safe to call every frame; never
+    /// blocks on client I/O.
+    pub fn poll_ipc(&mut self) {
+        let Some(server) = self.ipc_server.clone() else {
+            return;
+        };
+        let requests = server.take_requests();
+        for request in requests {
+            let client_id = request.client_id;
+            let op = request.op.clone();
+            let result = match op {
+                ipc::IpcSocketOp::Show { target, name } => {
+                    self.ipc_sync();
+                    Ok(self.ipc_show_json(&target, &name))
+                }
+                ipc::IpcSocketOp::Call {
+                    target,
+                    function,
+                    args,
+                } => {
+                    self.ipc_sync();
+                    let coerced = self.coerce_call_args(&target, &function, &args);
+                    self.ipc_call(&target, &function, &coerced)
+                        .map_err(|error| error.to_string())
+                }
+                ipc::IpcSocketOp::Prop { target, property } => self
+                    .ipc_prop_get(&target, &property)
+                    .map_err(|error| error.to_string()),
+                ipc::IpcSocketOp::Subscribe {
+                    target,
+                    signal,
+                    oneshot,
+                } => {
+                    self.ipc_connect_client(client_id);
+                    self.ipc_sync();
+                    let result = if oneshot {
+                        self.ipc_subscribe_wait(client_id, &target, &signal)
+                    } else {
+                        self.ipc_subscribe(client_id, &target, &signal)
+                    };
+                    result
+                        .map(|subscription| {
+                            serde_json::json!({
+                                "subscription": subscription,
+                                "target": target,
+                                "signal": signal,
+                                "oneshot": oneshot,
+                            })
+                        })
+                        .map_err(|error| error.to_string())
+                }
+                ipc::IpcSocketOp::Status => Ok(self.status_json()),
+                ipc::IpcSocketOp::Frames { action, arg } => {
+                    Ok(self.frames_action_json(&action, &arg))
+                }
+                ipc::IpcSocketOp::Disconnect => {
+                    let removed = self.ipc_disconnect_client(client_id);
+                    server.remove_client(client_id);
+                    Ok(serde_json::json!({ "disconnected": true, "subscriptions": removed }))
+                }
+            };
+            request.respond(result);
+        }
+        // Route queued signal events to their client's streaming thread.
+        let events = {
+            let mut registry = ipc::lock_registry(&self.ipc);
+            registry.take_events(None)
+        };
+        for event in events {
+            let payload = serde_json::json!({
+                "type": "event",
+                "event": "signal",
+                "subscription": event.subscription_id,
+                "target": event.target,
+                "signal": event.signal,
+                "args": event.args,
+            });
+            if !server.send_event(event.client_id, payload) {
+                let mut registry = ipc::lock_registry(&self.ipc);
+                registry.disconnect_client(event.client_id);
+                server.remove_client(event.client_id);
+            }
+        }
+    }
+
+    fn ipc_show_json(&self, target: &str, name: &str) -> serde_json::Value {
+        let handlers = self.ipc_handlers();
+        let mut out = Vec::new();
+        for handler in handlers {
+            if !target.is_empty() && handler.target != target {
+                continue;
+            }
+            let matches_name = |value: &str| name.is_empty() || value == name;
+            let functions: Vec<serde_json::Value> = handler
+                .functions
+                .iter()
+                .filter(|f| matches_name(&f.name))
+                .map(|f| {
+                    serde_json::json!({
+                        "name": f.name,
+                        "returns": f.returns.as_str(),
+                        "params": f.params.iter().map(|p| serde_json::json!({
+                            "name": p.name,
+                            "type": p.ty.as_str(),
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            let properties: Vec<serde_json::Value> = handler
+                .properties
+                .iter()
+                .filter(|p| matches_name(&p.name))
+                .map(|p| {
+                    serde_json::json!({
+                        "name": p.name,
+                        "type": p.ty.as_str(),
+                        "readonly": p.readonly,
+                    })
+                })
+                .collect();
+            let signals: Vec<serde_json::Value> = handler
+                .signals
+                .iter()
+                .filter(|s| matches_name(&s.name))
+                .map(|s| {
+                    serde_json::json!({
+                        "name": s.name,
+                        "params": s.params.iter().map(|p| serde_json::json!({
+                            "name": p.name,
+                            "type": p.ty.as_str(),
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            if !name.is_empty() && functions.is_empty() && properties.is_empty() && signals.is_empty() {
+                continue;
+            }
+            out.push(serde_json::json!({
+                "target": handler.target,
+                "enabled": handler.enabled,
+                "generation": handler.generation,
+                "functions": functions,
+                "properties": properties,
+                "signals": signals,
+            }));
+        }
+        serde_json::json!({ "handlers": out })
+    }
+
+    fn coerce_call_args(
+        &self,
+        target: &str,
+        function: &str,
+        args: &[serde_json::Value],
+    ) -> Vec<serde_json::Value> {
+        use serde_json::Value;
+        let handler = self
+            .ipc_handlers()
+            .into_iter()
+            .find(|handler| handler.target == target);
+        let spec = handler
+            .as_ref()
+            .and_then(|handler| handler.functions.iter().find(|f| f.name == function))
+            .cloned();
+        args.iter()
+            .enumerate()
+            .map(|(index, arg)| {
+                let Value::String(text) = arg else {
+                    return arg.clone();
+                };
+                let ty = spec
+                    .as_ref()
+                    .and_then(|spec| spec.params.get(index))
+                    .map(|param| param.ty)
+                    .unwrap_or(IpcType::Any);
+                match ty {
+                    IpcType::String | IpcType::Color => Value::String(text.clone()),
+                    IpcType::Int => text
+                        .trim()
+                        .parse::<i64>()
+                        .map(|n| Value::Number(n.into()))
+                        .unwrap_or_else(|_| Value::String(text.clone())),
+                    IpcType::Real => text
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .and_then(serde_json::Number::from_f64)
+                        .map(Value::Number)
+                        .unwrap_or_else(|| Value::String(text.clone())),
+                    IpcType::Bool => match text.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" | "on" => Value::Bool(true),
+                        "false" | "0" | "no" | "off" => Value::Bool(false),
+                        _ => Value::String(text.clone()),
+                    },
+                    IpcType::Void => Value::Null,
+                    IpcType::Any => {
+                        let trimmed = text.trim();
+                        if trimmed.starts_with(['[', '{', '"'])
+                            || matches!(trimmed, "true" | "false" | "null")
+                            || trimmed.parse::<f64>().is_ok()
+                        {
+                            serde_json::from_str(trimmed)
+                                .unwrap_or_else(|_| Value::String(text.clone()))
+                        } else {
+                            Value::String(text.clone())
+                        }
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Live runtime status snapshot used by diagnostics commands.
+    pub fn status_json(&self) -> serde_json::Value {
+        let stats = self.ipc_stats();
+        let manifest = self.manifest();
+        let handlers: Vec<String> = self
+            .ipc_handlers()
+            .into_iter()
+            .map(|handler| handler.target)
+            .collect();
+        serde_json::json!({
+            "pid": std::process::id(),
+            "rss_kb": process_rss_kb(),
+            "objects": self.engine.object_ids().len(),
+            "diagnostics": self.engine.diagnostics().len(),
+            "ticks": self.ticks,
+            "screens": self.screens().iter().map(|screen| serde_json::json!({
+                "name": screen.name,
+                "width": screen.width,
+                "height": screen.height,
+                "scale": screen.scale,
+                "primary": screen.primary,
+            })).collect::<Vec<_>>(),
+            "manifest_windows": manifest.windows.len(),
+            "windows": manifest.windows.iter().map(|window| serde_json::json!({
+                "type": window.type_name,
+                "id": window.id_name,
+                "role": window.role,
+                "namespace": window.spec.namespace,
+                "output": window.spec.output,
+                "size": window.spec.size.map(|(w, h)| serde_json::json!([w, h])),
+                "visible": window.spec.visible,
+            })).collect::<Vec<_>>(),
+            "ipc": {
+                "generation": stats.generation,
+                "handlers": stats.handlers,
+                "functions": stats.functions,
+                "properties": stats.properties,
+                "signals": stats.signals,
+                "clients": stats.clients,
+                "socket_clients": self.ipc_server.as_ref().map(|s| s.client_count()).unwrap_or(0),
+                "subscriptions": stats.subscriptions,
+                "pending_events": stats.pending_events,
+                "registered_handlers": stats.registered_handlers,
+                "unregistered_handlers": stats.unregistered_handlers,
+                "subscribed_signals": stats.subscribed_signals,
+                "removed_subscriptions": stats.removed_subscriptions,
+                "dispatched_signals": stats.dispatched_signals,
+                "delivered_events": stats.delivered_events,
+                "targets": handlers,
+                "socket": self.ipc_server.as_ref().map(|s| s.path().to_string_lossy().into_owned()),
+            },
+            "frames": self.frames_json(),
+        })
+    }
+
+    fn frames_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.frame_meter_enabled,
+            "count": self.frame_meter_count,
+            "ticks": self.ticks,
+            "last_ms": self.frame_meter_last_ms,
+            "total_ms": self.frame_meter_total_ms,
+            "average_ms": if self.frame_meter_count > 0 {
+                self.frame_meter_total_ms / self.frame_meter_count as f64
+            } else { 0.0 },
+        })
+    }
+
+    fn frames_action_json(&mut self, action: &str, arg: &str) -> serde_json::Value {
+        match action {
+            "start" | "start-presentation" => {
+                self.frame_meter_enabled = true;
+                self.frame_meter_started_ms = self.ticks.saturating_mul(16);
+                self.frame_meter_count = 0;
+                self.frame_meter_last_ms = 0.0;
+                self.frame_meter_total_ms = 0.0;
+            }
+            "reset" => {
+                self.frame_meter_count = 0;
+                self.frame_meter_last_ms = 0.0;
+                self.frame_meter_total_ms = 0.0;
+            }
+            "stop" => {
+                self.frame_meter_enabled = false;
+            }
+            "stats" | "" => {}
+            _ => {}
+        }
+        serde_json::json!({
+            "action": if action.is_empty() { "stats" } else { action },
+            "arg": arg,
+            "frames": self.frames_json(),
+            "status": self.status_json(),
+        })
     }
 
     /// Flush pending bindings and sync newly created/updated `IpcHandler`s
     /// into the registry.
     pub fn ipc_sync(&mut self) {
         self.engine.flush();
+    }
+
+    pub(crate) fn note_frame_tick(&mut self, dt_ms: f64) {
+        self.ticks = self.ticks.saturating_add(1);
+        if self.frame_meter_enabled {
+            self.frame_meter_count = self.frame_meter_count.saturating_add(1);
+            self.frame_meter_last_ms = dt_ms.max(0.0);
+            self.frame_meter_total_ms += dt_ms.max(0.0);
+        }
     }
 
     /// Call an IPC handler function. The registry lock is not held while the
@@ -391,8 +764,24 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         // Engine drop detaches every handler/subscription even if an external
-        // registry handle outlives this runtime.
+        // registry handle outlives this runtime. Detaching the server handle
+        // leaves a shared listener alive across reloads; the server closes and
+        // unlinks its socket when its last handle is dropped.
+        self.ipc_server.take();
         let mut registry = ipc::lock_registry(&self.ipc);
         registry.clear();
     }
+}
+
+/// Resident set size of this process in KiB from `/proc/self/status`.
+pub fn process_rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let rest = line.strip_prefix("VmRSS:")?;
+                rest.split_whitespace().next()?.parse::<u64>().ok()
+            })
+        })
+        .unwrap_or(0)
 }

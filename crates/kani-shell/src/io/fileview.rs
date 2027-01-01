@@ -344,33 +344,55 @@ impl FileView {
             return false;
         }
         self.last_poll_ms = Some(now_ms);
+        self.poll_change(false)
+    }
+
+    /// Poll immediately, bypassing the monotonic poll interval. The runtime
+    /// background watcher calls this after observing a real filesystem change
+    /// so `watchChanges` reacts without waiting for a slow timer tick. The
+    /// content is read even when the coarse filesystem timestamp did not move.
+    pub fn poll_now(&mut self, now_ms: u64) -> bool {
+        if !self.watch_changes || self.path.as_os_str().is_empty() {
+            return false;
+        }
+        self.last_poll_ms = Some(now_ms);
+        self.poll_change(true)
+    }
+
+    fn poll_change(&mut self, force: bool) -> bool {
         let path = self.path.to_string_lossy().into_owned();
-        match self.fs.modified(&path) {
-            Ok(modified) => {
-                if self.last_modified == Some(modified) && self.loaded {
+        if !force {
+            match self.fs.modified(&path) {
+                Ok(modified) => {
+                    if self.last_modified == Some(modified) && self.loaded {
+                        return false;
+                    }
+                    self.last_modified = Some(modified);
+                }
+                Err(_) => return false,
+            }
+        }
+        match self.fs.read(&path) {
+            Ok(data) => {
+                if data == self.data && self.loaded {
+                    if self.last_modified.is_none() {
+                        self.last_modified = self.fs.modified(&path).ok();
+                    }
                     return false;
                 }
-                self.last_modified = Some(modified);
-                match self.fs.read(&path) {
-                    Ok(data) => {
-                        if data == self.data && self.loaded {
-                            return false;
-                        }
-                        self.data = data;
-                        self.refresh_text_from_data();
-                        self.loaded = true;
-                        self.last_error = None;
-                        self.events.push(FileEvent::FileChanged);
-                        true
-                    }
-                    Err(err) => {
-                        self.last_error = Some(err);
-                        self.events.push(FileEvent::LoadFailed(err));
-                        false
-                    }
-                }
+                self.data = data;
+                self.refresh_text_from_data();
+                self.loaded = true;
+                self.last_error = None;
+                self.last_modified = self.fs.modified(&path).ok();
+                self.events.push(FileEvent::FileChanged);
+                true
             }
-            Err(_) => false,
+            Err(err) => {
+                self.last_error = Some(err);
+                self.events.push(FileEvent::LoadFailed(err));
+                false
+            }
         }
     }
 
