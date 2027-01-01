@@ -2612,18 +2612,23 @@ pub fn register_service_runtime_hooks(engine: &mut Engine, shared: SharedState) 
             let (request_tx, request_rx) = mpsc::channel::<PipeWireRequest>();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_flag = stop.clone();
-            let interval = Duration::from_millis(poll_ms.max(100));
+            let interval = Duration::from_millis(poll_ms.max(250));
             let join = thread::Builder::new()
                 .name("kani-runtime-pipewire".into())
                 .spawn(move || {
                     let mut client = PipeWireClient::system();
                     let mut last = PipeWireSnapshot::default();
                     let mut last_refresh = std::time::Instant::now() - interval;
+                    // Adaptive: pw-dump is a subprocess, so back off ×2 up
+                    // to 30s while the snapshot is unchanged; commands and
+                    // changes reset to the base interval.
+                    let mut current_interval = interval;
                     while !stop_flag.load(Ordering::Relaxed) {
-                        let wait = interval.saturating_sub(last_refresh.elapsed());
+                        let wait = current_interval.saturating_sub(last_refresh.elapsed());
                         match request_rx.recv_timeout(wait.max(Duration::from_millis(5))) {
                             Ok(request) => {
                                 let _ = client.apply_request(&request);
+                                current_interval = interval;
                                 if client.snapshot() != &last {
                                     last = client.snapshot().clone();
                                     if tx.send(ServiceEvent::PipeWire(last.clone())).is_err() {
@@ -2635,13 +2640,19 @@ pub fn register_service_runtime_hooks(engine: &mut Engine, shared: SharedState) 
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => return,
                         }
-                        if last_refresh.elapsed() >= interval {
+                        if last_refresh.elapsed() >= current_interval {
                             last_refresh = std::time::Instant::now();
+                            let before = client.snapshot().clone();
                             if client.refresh().is_ok() && client.snapshot() != &last {
                                 last = client.snapshot().clone();
+                                current_interval = interval;
                                 if tx.send(ServiceEvent::PipeWire(last.clone())).is_err() {
                                     return;
                                 }
+                            } else {
+                                let _ = before;
+                                current_interval =
+                                    (current_interval * 2).min(Duration::from_secs(30));
                             }
                         }
                     }
@@ -2665,10 +2676,12 @@ pub fn register_service_runtime_hooks(engine: &mut Engine, shared: SharedState) 
                         kani_shell::services::UnixGreetdClient,
                     >> = None;
                     while !stop_flag.load(Ordering::Relaxed) {
-                        let command = match command_rx.recv_timeout(Duration::from_millis(50)) {
+                        // Purely command-driven: block until a command
+                        // arrives (shutdown drops the sender side in
+                        // `GreetdWorker::stop`), no 50ms polling loop.
+                        let command = match command_rx.recv() {
                             Ok(command) => command,
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                            Err(_) => return,
                         };
                         if session.is_none() {
                             match GreetdSession::connect(&socket) {

@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kani_shell::services::{
-    spawn_live_notification_server, spawn_live_worker, spawn_live_workers, CloseReason,
-    LiveCommand, LiveWorkerRole, MprisCommand, ServiceEvent,
+    live_worker_thread_count, spawn_live_notification_server, spawn_live_worker,
+    spawn_live_workers, CloseReason, LiveCommand, LiveWorkerRole, MprisCommand, ServiceEvent,
 };
 use zbus::zvariant::{DynamicTuple, OwnedObjectPath, OwnedValue};
 
@@ -631,4 +631,100 @@ fn live_notification_server_handles_notify_action_close_and_inline_reply() {
     let _ = close_conn.close();
     let _ = signal_thread.join();
     drop(daemon);
+}
+
+#[test]
+fn split_workers_use_bounded_threads_on_shared_connections() {
+    let Some(session_bus) = IsolatedBus::spawn() else {
+        eprintln!("skipping thread bound test: dbus-daemon not available");
+        return;
+    };
+    let Some(system_bus) = IsolatedBus::spawn() else {
+        eprintln!("skipping thread bound test: dbus-daemon not available");
+        return;
+    };
+    let before = live_worker_thread_count();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = spawn_live_workers(
+        Some(session_bus.address.clone()),
+        Some(system_bus.address.clone()),
+        Duration::from_secs(30),
+        tx,
+    );
+    assert_eq!(worker.worker_count(), 2);
+    // Wait until both workers (and their signal bridges, which share each
+    // worker's connection) are up: at most 4 threads for session+system.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let now = live_worker_thread_count();
+        if now >= before + 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let live = live_worker_thread_count();
+    assert!(
+        live >= before + 2 && live <= before + 4,
+        "expected 2 workers + at most 2 signal bridges, got {live} (before {before})"
+    );
+    // Clean shutdown from a fully idle (30s fallback) worker must be prompt.
+    let start = Instant::now();
+    drop(worker);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "worker drop took {:?} while idle",
+        start.elapsed()
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while live_worker_thread_count() > before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        live_worker_thread_count(),
+        before,
+        "all live worker threads must exit on drop"
+    );
+    let _ = rx;
+}
+
+#[test]
+fn properties_changed_signal_updates_state_without_polling() {
+    let Some(bus) = IsolatedBus::spawn() else {
+        eprintln!("skipping PropertiesChanged test: dbus-daemon not available");
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    // 30s fallback: only a signal (or command) can deliver the update in time.
+    let worker = spawn_live_worker(bus.address.clone(), Duration::from_secs(30), tx);
+    wait_for(&rx, |event| matches!(event, ServiceEvent::Mpris(_)), Duration::from_secs(2));
+
+    let conn = connect(&bus.address);
+    conn.object_server()
+        .at("/org/mpris/MediaPlayer2", MockRoot)
+        .unwrap();
+    conn.object_server()
+        .at(
+            "/org/mpris/MediaPlayer2",
+            MockPlayer {
+                played: Arc::new(AtomicBool::new(false)),
+            },
+        )
+        .unwrap();
+    conn.request_name("org.mpris.MediaPlayer2.props").unwrap();
+
+    // NameOwnerChanged (player appeared) must invalidate immediately.
+    let start = Instant::now();
+    wait_for(
+        &rx,
+        |event| {
+            matches!(event, ServiceEvent::Mpris(players) if players.iter().any(|p| p.bus_name == "org.mpris.MediaPlayer2.props"))
+        },
+        Duration::from_secs(2),
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "signal-driven update took {:?}",
+        start.elapsed()
+    );
+    drop(worker);
 }

@@ -405,8 +405,11 @@ pub struct RuntimeConfig {
     pub service_session_bus_address: Option<String>,
     /// System-bus address for UPower/PowerProfiles, NetworkManager and BlueZ.
     pub service_system_bus_address: Option<String>,
-    /// Polling fallback interval for the live D-Bus worker (signal updates
-    /// invalidate immediately; this bounds fallback refresh latency).
+    /// Adaptive fallback interval for the live D-Bus workers. Signal
+    /// subscriptions (`PropertiesChanged`, `NameOwnerChanged`,
+    /// `InterfacesAdded/Removed`, tray/notification signals) are the primary
+    /// refresh path and reset this timer; the value only bounds how often a
+    /// quiet service is re-read, backing off ×2 up to 30s while unchanged.
     pub service_poll_interval_ms: u64,
     /// Enables the live polkit authentication agent on the configured system
     /// bus when a PAM helper backend is available.
@@ -461,7 +464,7 @@ impl Default for RuntimeConfig {
             service_bus_address: None,
             service_session_bus_address: None,
             service_system_bus_address: None,
-            service_poll_interval_ms: 250,
+            service_poll_interval_ms: 2000,
             polkit_agent_enabled: false,
             pam_helper: None,
             pam_helper_args: Vec::new(),

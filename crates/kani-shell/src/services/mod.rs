@@ -60,10 +60,11 @@ pub use live_notifications::{
     spawn_live_notification_server, LiveNotificationServer,
 };
 pub use live::{
-    spawn_live_worker, spawn_live_workers, spawn_role_worker, BluetoothSnapshot, LiveCommand,
-    LiveValue, LiveWorkerHandle, LiveWorkerRole, NetworkDeviceInfo, NetworkSettingInfo,
-    NetworkSnapshot, NotificationEventInfo, NotificationsSnapshot, PowerProfilesInfo,
-    ServiceEvent, TraySnapshot, UPowerSnapshot, WifiNetworkInfo,
+    live_worker_thread_count, spawn_live_worker, spawn_live_workers, spawn_role_worker,
+    BluetoothSnapshot, LiveCommand, LiveValue, LiveWorkerHandle, LiveWorkerRole,
+    NetworkDeviceInfo, NetworkSettingInfo, NetworkSnapshot, NotificationEventInfo,
+    NotificationsSnapshot, PowerProfilesInfo, ServiceEvent, TraySnapshot, UPowerSnapshot,
+    WifiNetworkInfo,
 };
 pub use live_auth::{
     current_uid, pam_helper_args_from_env, resolve_pam_helper, LiveAuthFlowSnapshot,

@@ -48,7 +48,9 @@ pub enum LivePamEvent {
 }
 
 /// Owned external PAM helper subprocess with a framed JSON reader thread.
-/// Dropping or aborting kills the child and joins the reader thread.
+/// Dropping or aborting kills the child and joins the reader thread. The
+/// reader notifies `wake` whenever a frame (or channel close) arrives so the
+/// owning worker can block instead of polling.
 pub struct LivePamSession {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -60,12 +62,26 @@ pub struct LivePamSession {
 
 impl LivePamSession {
     /// Spawns `program` with `args`, then sends the protocol `start` frame.
+    /// `wake`, when supplied, receives a unit notification for every frame
+    /// the reader thread delivers.
     pub fn start(
         program: &Path,
         args: &[String],
         user: &str,
         service: &str,
         config_dir: Option<String>,
+    ) -> Result<Self, String> {
+        Self::start_with_wake(program, args, user, service, config_dir, None)
+    }
+
+    /// Like [`Self::start`] but invokes `wake` on every helper frame.
+    pub fn start_with_wake(
+        program: &Path,
+        args: &[String],
+        user: &str,
+        service: &str,
+        config_dir: Option<String>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, String> {
         let mut command = Command::new(program);
         command.args(args.iter().map(OsString::from));
@@ -85,6 +101,7 @@ impl LivePamSession {
             .take()
             .ok_or_else(|| "PAM helper stdout unavailable".to_string())?;
         let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        let wake_reader = wake.clone();
         let reader = thread::Builder::new()
             .name("kani-pam-helper-reader".into())
             .spawn(move || {
@@ -92,27 +109,42 @@ impl LivePamSession {
                 loop {
                     if let Err(err) = stdout.read_exact(&mut len_buf) {
                         let _ = tx.send(Err(format!("PAM helper closed stdout: {err}")));
+                        if let Some(wake) = &wake_reader {
+                            wake();
+                        }
                         return;
                     }
                     let len = u32::from_be_bytes(len_buf) as usize;
                     if len == 0 || len > 1024 * 1024 {
                         let _ = tx.send(Err(format!("invalid PAM helper frame length {len}")));
+                        if let Some(wake) = &wake_reader {
+                            wake();
+                        }
                         return;
                     }
                     let mut payload = vec![0u8; len];
                     if let Err(err) = stdout.read_exact(&mut payload) {
                         let _ = tx.send(Err(format!("short PAM helper frame: {err}")));
+                        if let Some(wake) = &wake_reader {
+                            wake();
+                        }
                         return;
                     }
                     let text = match String::from_utf8(payload) {
                         Ok(text) => text,
                         Err(_) => {
                             let _ = tx.send(Err("PAM helper frame is not UTF-8".into()));
+                            if let Some(wake) = &wake_reader {
+                                wake();
+                            }
                             return;
                         }
                     };
                     if tx.send(Ok(text)).is_err() {
                         return;
+                    }
+                    if let Some(wake) = &wake_reader {
+                        wake();
                     }
                 }
             })
@@ -630,6 +662,8 @@ enum WorkerMessage {
     Interface(InterfaceMessage),
     Submit(String),
     CancelUser,
+    /// A PAM helper frame arrived (reader thread wake); poll the session.
+    PamWake,
     Shutdown,
 }
 
@@ -700,6 +734,8 @@ struct AgentWorker {
     helper_args: Vec<String>,
     pam_service: String,
     events: Sender<LivePolkitEvent>,
+    /// Sender for PAM reader wakeups, merged into the command channel.
+    pam_wake: Sender<WorkerMessage>,
     active: Option<ActiveFlow>,
     queue: VecDeque<PendingRequest>,
     registered: bool,
@@ -719,12 +755,17 @@ impl AgentWorker {
             .get(flow.selected_index)
             .cloned()
             .ok_or_else(|| "no selected polkit identity".to_string())?;
-        let session = LivePamSession::start(
+        let pam_wake = self.pam_wake.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = pam_wake.send(WorkerMessage::PamWake);
+        });
+        let session = LivePamSession::start_with_wake(
             &self.helper,
             &self.helper_args,
             &selected.name,
             &self.pam_service,
             None,
+            Some(wake),
         )?;
         flow.session = Some(session);
         Ok(())
@@ -1003,6 +1044,10 @@ impl AgentWorker {
                 }
                 true
             }
+            WorkerMessage::PamWake => {
+                self.poll_active();
+                true
+            }
             WorkerMessage::CancelUser => {
                 if let Some(cookie) = self.active.as_ref().map(|flow| flow.cookie.clone()) {
                     let _ = self.cancel_cookie(&cookie, false);
@@ -1234,22 +1279,36 @@ fn agent_worker_main(
         helper_args,
         pam_service,
         events: event_tx.clone(),
+        pam_wake: command_tx.clone(),
         active: None,
         queue: VecDeque::new(),
         registered: true,
     };
 
     loop {
-        match command_rx.recv_timeout(Duration::from_millis(20)) {
+        // Block indefinitely when idle: interface calls, submits and PAM
+        // reader wakeups all arrive on the same channel. A slow 1s safety
+        // poll runs only while a PAM session is active (missed-wake guard),
+        // replacing the previous constant 20ms poll.
+        let timeout = if worker.active.is_some() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(3600)
+        };
+        match command_rx.recv_timeout(timeout) {
             Ok(message) => {
                 if !worker.handle_message(message) {
                     break;
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                worker.poll_active();
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        worker.poll_active();
+        if worker.active.is_some() {
+            worker.poll_active();
+        }
     }
 
     if let Some(mut active) = worker.active.take() {

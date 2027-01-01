@@ -1089,6 +1089,7 @@ fn extract_default_name(text: &str) -> Option<String> {
 pub struct PipeWirePoller {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    wake: Option<Sender<()>>,
 }
 
 impl PipeWirePoller {
@@ -1100,9 +1101,16 @@ impl PipeWirePoller {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let interval = interval.max(Duration::from_millis(10));
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let wake_thread = wake_tx.clone();
         let handle = thread::Builder::new()
             .name("kani-pw-poll".into())
             .spawn(move || {
+                // Adaptive interval (doubles up to 30s while unchanged);
+                // recv_timeout blocks instead of a 5ms sleep spin, and the
+                // stop handle wakes us via channel drop in `stop()`.
+                let mut current = interval;
+                let mut last_snapshot = client.snapshot().clone();
                 while !stop_flag.load(Ordering::Relaxed) {
                     match client.refresh() {
                         Ok(new_events) => {
@@ -1116,21 +1124,33 @@ impl PipeWirePoller {
                             let _ = events.send(PipeWireEvent::Error(err));
                         }
                     }
-                    let start = Instant::now();
-                    while start.elapsed() < interval {
-                        if stop_flag.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(5).min(interval));
+                    if client.snapshot() == &last_snapshot {
+                        current = (current * 2).min(Duration::from_secs(30));
+                    } else {
+                        last_snapshot = client.snapshot().clone();
+                        current = interval;
+                    }
+                    match wake_rx.recv_timeout(current) {
+                        Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
+                let _ = wake_thread;
             })
             .ok();
-        Self { stop, handle }
+        let wake_tx_keep = wake_tx;
+        Self {
+            stop,
+            handle,
+            wake: Some(wake_tx_keep),
+        }
     }
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(tx) = self.wake.take() {
+            let _ = tx.send(());
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -1205,8 +1225,10 @@ pub fn spawn_pipewire_worker<R: CommandRunner + 'static>(
         .name("kani-pw-worker".into())
         .spawn(move || {
             let mut last_refresh = Instant::now() - interval;
+            let mut current = interval;
+            let mut last_snapshot = client.snapshot().clone();
             while !stop_flag.load(Ordering::Relaxed) {
-                let wait = interval.saturating_sub(last_refresh.elapsed());
+                let wait = current.saturating_sub(last_refresh.elapsed());
                 match rx.recv_timeout(wait) {
                     Ok(request) => {
                         match client.apply_request(&request) {
@@ -1221,16 +1243,28 @@ pub fn spawn_pipewire_worker<R: CommandRunner + 'static>(
                                 let _ = events.send(PipeWireEvent::Error(err));
                             }
                         }
+                        current = interval;
+                        if client.snapshot() != &last_snapshot {
+                            last_snapshot = client.snapshot().clone();
+                        }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
-                if last_refresh.elapsed() >= interval {
+                if last_refresh.elapsed() >= current {
                     let _ = client.refresh();
+                    let mut any = false;
                     for event in client.drain_events() {
+                        any = true;
                         if events.send(event).is_err() {
                             return;
                         }
+                    }
+                    if any || client.snapshot() != &last_snapshot {
+                        last_snapshot = client.snapshot().clone();
+                        current = interval;
+                    } else {
+                        current = (current * 2).min(Duration::from_secs(30));
                     }
                     last_refresh = Instant::now();
                 }
@@ -1242,6 +1276,7 @@ pub fn spawn_pipewire_worker<R: CommandRunner + 'static>(
         PipeWirePoller {
             stop,
             handle: if handle.is_some() { handle } else { None },
+            wake: None,
         },
     )
 }

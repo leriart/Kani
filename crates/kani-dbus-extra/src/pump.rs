@@ -5,19 +5,72 @@
 //! The thread owns the signal match-rule streams and forwards decoded events
 //! over a `std::sync::mpsc` channel. Callers drain events with `tick()` on
 //! their own thread (typically the QML/shell thread), so model mutation stays
-//! single-threaded. Dropping the pump raises a stop flag and joins the thread
-//! (the loop wakes at least every 100 ms, also when the bus is silent).
+//! single-threaded. Dropping the pump wakes the executor immediately via a
+//! waker-based stop signal (no periodic timer poll): the pump thread blocks
+//! in the executor until a signal arrives or stop is triggered.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::task::Poll;
+use std::task::{Poll, Waker};
+#[cfg(test)]
 use std::time::Duration;
 
 use futures_lite::stream::Stream;
 use zbus::message::Message;
+
+/// Waker-based stop signal: `wait()` completes only when `trigger()` is
+/// called, so a silent pump blocks in the executor instead of polling a
+/// timer every 100ms.
+#[derive(Default)]
+pub(crate) struct StopSignal {
+    state: Mutex<StopState>,
+}
+
+#[derive(Default)]
+struct StopState {
+    triggered: bool,
+    waker: Option<Waker>,
+}
+
+impl StopSignal {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn trigger(&self) {
+        let waker = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.triggered = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    pub(crate) fn is_triggered(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .triggered
+    }
+
+    pub(crate) async fn wait(self: &Arc<Self>) {
+        futures_lite::future::poll_fn(|cx| {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.triggered {
+                Poll::Ready(())
+            } else {
+                state.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
 
 /// Type-erased signal stream returned by [`open_signal_stream`].
 pub(crate) type BoxedMessageStream = Pin<Box<dyn Stream<Item = zbus::Result<Message>> + Send>>;
@@ -25,30 +78,34 @@ pub(crate) type BoxedMessageStream = Pin<Box<dyn Stream<Item = zbus::Result<Mess
 /// Handle to a background pump thread.
 pub(crate) struct EventPump<T> {
     stop: Arc<AtomicBool>,
+    stop_signal: Arc<StopSignal>,
     rx: Receiver<std::result::Result<T, String>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl<T: Send + 'static> EventPump<T> {
     /// Spawns a named pump thread. `task` receives the async connection, a
-    /// sender for decoded events and the stop flag. When `task` returns an
-    /// error (or panics) an error item is queued to the channel.
+    /// sender for decoded events and the stop signal (which completes when
+    /// the pump is dropped/stopped, waking the executor immediately).
+    /// When `task` returns an error (or panics) an error item is queued.
     pub(crate) fn spawn<F, Fut>(name: &str, conn: zbus::Connection, task: F) -> Self
     where
-        F: FnOnce(zbus::Connection, Sender<std::result::Result<T, String>>, Arc<AtomicBool>) -> Fut
+        F: FnOnce(zbus::Connection, Sender<std::result::Result<T, String>>, Arc<StopSignal>) -> Fut
             + Send
             + 'static,
         Fut: Future<Output = std::result::Result<(), String>> + 'static,
     {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_signal = StopSignal::new();
         let stop_thread = stop.clone();
+        let stop_signal_thread = stop_signal.clone();
         let tx_thread = tx.clone();
         let join = std::thread::Builder::new()
             .name(name.to_string())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    async_io::block_on(task(conn, tx.clone(), stop_thread))
+                    async_io::block_on(task(conn, tx.clone(), stop_signal_thread.clone()))
                 }));
                 let outcome = match result {
                     Ok(Ok(())) => Ok(()),
@@ -58,9 +115,15 @@ impl<T: Send + 'static> EventPump<T> {
                 if let Err(err) = outcome {
                     let _ = tx_thread.send(Err(err));
                 }
+                let _ = stop_thread;
             })
             .ok();
-        Self { stop, rx, join }
+        Self {
+            stop,
+            stop_signal,
+            rx,
+            join,
+        }
     }
 
     /// Drains all queued pump items without blocking.
@@ -83,6 +146,7 @@ impl<T: Send + 'static> EventPump<T> {
 impl<T> EventPump<T> {
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.stop_signal.trigger();
         if let Some(join) = self.join.take()
             && std::thread::current().id() != join.thread().id()
         {
@@ -124,21 +188,18 @@ async fn next_any(
     .await
 }
 
-async fn wait_for_stop(stop: Arc<AtomicBool>) {
-    loop {
-        async_io::Timer::after(Duration::from_millis(100)).await;
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-    }
+async fn wait_for_stop(stop: Arc<StopSignal>) {
+    stop.wait().await;
 }
 
 /// Runs all signal streams for `interfaces`, decoding each message with
-/// `on_message` and forwarding events to `tx` until `stop` is raised.
+/// `on_message` and forwarding events to `tx` until stop is triggered. The
+/// stop race is waker-based: a silent bus blocks the executor indefinitely
+/// instead of waking every 100ms.
 pub(crate) async fn run_signal_pump<E, F>(
     conn: &zbus::Connection,
     interfaces: &[&str],
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     tx: Sender<std::result::Result<E, String>>,
     mut on_message: F,
 ) -> std::result::Result<(), String>
@@ -235,7 +296,7 @@ mod tests {
 
     #[test]
     fn stop_flag_wakes_silent_loop() {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = StopSignal::new();
         let stop_thread = stop.clone();
         let (tx, _rx) = mpsc::channel::<std::result::Result<u32, String>>();
         let started = Arc::new(AtomicBool::new(false));
@@ -259,8 +320,9 @@ mod tests {
         while !started.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-        stop.store(true, Ordering::Release);
+        stop.trigger();
         join.join().unwrap();
         assert!(started.load(Ordering::Acquire));
+        assert!(stop.is_triggered());
     }
 }

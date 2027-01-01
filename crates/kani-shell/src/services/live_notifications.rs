@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use zbus::zvariant::OwnedValue;
 
@@ -165,6 +165,7 @@ pub struct LiveNotificationServer {
     connection: zbus::blocking::Connection,
     server: Arc<Mutex<NotificationServer<BusTransport>>>,
     stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -227,6 +228,12 @@ impl LiveNotificationServer {
 
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        {
+            let (lock, cvar) = &*self.wake;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
         let _ = self
             .connection
             .release_name(NOTIFICATIONS_NAME);
@@ -304,11 +311,21 @@ pub fn spawn_live_notification_server(
     }
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
+    let wake = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let wake_thread = wake.clone();
     let join = thread::Builder::new()
         .name("kani-notifications-daemon".into())
         .spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(25));
+            // The blocking connection's internal executor already serves
+            // incoming method calls; this thread only needs to stay alive
+            // until shutdown. Block on a condvar instead of polling every
+            // 25ms so an idle daemon costs no wakeups.
+            let (lock, cvar) = &*wake_thread;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !stop_flag.load(Ordering::Relaxed) && !*stopped {
+                stopped = cvar
+                    .wait(stopped)
+                    .unwrap_or_else(|e| e.into_inner());
             }
         })
         .map_err(|err| format!("failed to spawn notification daemon thread: {err}"))?;
@@ -316,6 +333,7 @@ pub fn spawn_live_notification_server(
         connection,
         server,
         stop,
+        wake,
         join: Some(join),
     })
 }

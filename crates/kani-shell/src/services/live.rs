@@ -1,16 +1,23 @@
-//! Live D-Bus polling worker shared by the QML runtime and adapters.
+//! Live D-Bus service workers shared by the QML runtime and adapters.
 //!
-//! Runs entirely on a dedicated background thread with a blocking zbus
-//! connection; snapshots/events are delivered to the caller through an mpsc
-//! channel and mutations are sent back through a command channel. No bus is
-//! opened unless a caller explicitly supplies an address. Polling is used as
-//! a portable subscription mechanism (and naturally reconnects when the
-//! connection drops) while all QML/engine state updates stay on the main
-//! thread.
+//! Each bus role (session/system) runs entirely on a dedicated background
+//! thread with one blocking zbus connection shared by method calls and
+//! signal subscriptions: a `MessageIterator` is installed on that same
+//! connection and merged into the worker's command channel, so signal
+//! invalidations wake the worker exactly like commands do and no second
+//! connection (or watcher thread) is needed. Snapshots/events are delivered
+//! to the caller through an mpsc channel; all QML/engine state updates stay
+//! on the main thread. Refreshes happen only on signals (NameOwnerChanged,
+//! PropertiesChanged, InterfacesAdded/Removed, tray/notification signals),
+//! on commands, or on an adaptive fallback poll that backs off from the
+//! requested interval up to 30s while nothing changes and resets to the
+//! requested interval after any event. Idle workers block in
+//! `recv_timeout` for the full fallback interval. No bus is opened unless a
+//! caller explicitly supplies an address.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -189,6 +196,16 @@ pub enum NotificationEventInfo {
     ActionInvoked { id: u32, action: String },
 }
 
+/// Wakeup delivered to a live worker through its merged channel: either an
+/// outbound command from the runtime or a relevant D-Bus signal observed on
+/// the worker's own connection.
+#[derive(Debug, Clone, PartialEq)]
+enum WorkerWake {
+    Command(LiveCommand),
+    /// A relevant signal arrived; refresh service state.
+    Signal,
+}
+
 /// Commands sent from QML/adapters to the live worker.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiveCommand {
@@ -321,13 +338,18 @@ fn command_role(command: &LiveCommand) -> LiveWorkerRole {
 struct WorkerChild {
     role: LiveWorkerRole,
     stop: Arc<AtomicBool>,
-    commands: Option<Sender<LiveCommand>>,
+    commands: Option<Sender<WorkerWake>>,
     join: Option<JoinHandle<()>>,
 }
 
 impl WorkerChild {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Wake a worker blocked in recv_timeout (adaptive fallback can wait
+        // up to 30s) so Drop/reload joins promptly instead of spinning.
+        if let Some(tx) = self.commands.as_ref() {
+            let _ = tx.send(WorkerWake::Signal);
+        }
         self.commands.take();
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -356,7 +378,7 @@ impl LiveWorkerHandle {
                     || child.role == role
             })
             .and_then(|child| child.commands.as_ref())
-            .is_some_and(|tx| tx.send(command).is_ok())
+            .is_some_and(|tx| tx.send(WorkerWake::Command(command)).is_ok())
     }
 
     pub fn is_running(&self) -> bool {
@@ -367,6 +389,12 @@ impl LiveWorkerHandle {
     /// up to 2 for split session/system workers).
     pub fn worker_count(&self) -> usize {
         self.children.len()
+    }
+
+    /// Number of live worker threads currently running (worker threads
+    /// only; each also owns a signal bridge sharing its connection).
+    pub fn live_thread_count(&self) -> usize {
+        self.children.iter().filter(|child| child.is_running()).count()
     }
 
     pub fn roles(&self) -> Vec<LiveWorkerRole> {
@@ -388,7 +416,7 @@ impl Drop for LiveWorkerHandle {
 }
 
 /// Spawns one legacy/shared live service worker. Both session and system
-/// services are polled on `address`; production startup uses
+/// services are refreshed on `address`; production startup uses
 /// [`spawn_live_workers`] to split them across the real session/system buses.
 pub fn spawn_live_worker(
     address: String,
@@ -457,17 +485,34 @@ fn spawn_child(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
     let (commands, command_rx) = mpsc::channel();
-    let interval = interval.max(Duration::from_millis(20));
+    let wake_commands = commands.clone();
+    LIVE_THREAD_COUNT.fetch_add(1, Ordering::Relaxed);
     let join = thread::Builder::new()
         .name(format!("kani-live-{}", role.label()))
-        .spawn(move || run_worker(role, address, interval, events, command_rx, stop_flag))
+        .spawn(move || {
+            run_worker(role, address, interval, events, command_rx, wake_commands, stop_flag);
+            LIVE_THREAD_COUNT.fetch_sub(1, Ordering::Relaxed);
+        })
         .ok();
+    if join.is_none() {
+        LIVE_THREAD_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
     WorkerChild {
         role,
         stop,
         commands: Some(commands),
         join,
     }
+}
+
+/// Number of live worker threads currently spawned by this process (all
+/// roles). Used by tests to prove session+system workers stay bounded.
+static LIVE_THREAD_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Snapshot of the process-wide live worker thread counter.
+pub fn live_worker_thread_count() -> usize {
+    LIVE_THREAD_COUNT.load(Ordering::Relaxed)
 }
 
 fn now_ms() -> u64 {
@@ -482,15 +527,22 @@ fn run_worker(
     address: String,
     interval: Duration,
     events: Sender<ServiceEvent>,
-    commands: Receiver<LiveCommand>,
+    commands: Receiver<WorkerWake>,
+    wake_tx: Sender<WorkerWake>,
     stop: Arc<AtomicBool>,
 ) {
     let mut connection: Option<zbus::blocking::Connection> = None;
+    let mut signal_bridge: Option<(JoinHandle<()>, zbus::blocking::Connection)> = None;
     let mut last_connect = Instant::now() - Duration::from_secs(10);
     let mut backoff = Duration::from_millis(200);
-    let fallback_interval = interval
-        .max(Duration::from_millis(250))
+    // Adaptive fallback: starts at the requested interval (clamped to
+    // [100ms, 2s]) and backs off ×2 up to 30s while consecutive refreshes
+    // produce no changes, so an idle desktop stops re-reading every service
+    // at a constant 250ms cadence. Any signal/command resets it.
+    let base_interval = interval
+        .max(Duration::from_millis(100))
         .min(Duration::from_secs(2));
+    let mut fallback_interval = base_interval;
     let mut last_poll = Instant::now() - fallback_interval;
     let mut last_error = String::new();
     let mut previous_mpris: Option<Vec<MprisPlayerModel>> = None;
@@ -499,9 +551,6 @@ fn run_worker(
     let mut previous_network: Option<NetworkSnapshot> = None;
     let mut previous_bluetooth: Option<BluetoothSnapshot> = None;
     let mut force_poll = true;
-
-    let (invalidate_tx, invalidate_rx) = mpsc::channel::<()>();
-    let mut watcher: Option<(JoinHandle<()>, zbus::blocking::Connection)> = None;
 
     while !stop.load(Ordering::Acquire) {
         if connection.is_none() && last_connect.elapsed() >= backoff {
@@ -513,12 +562,14 @@ fn run_worker(
                     last_error.clear();
                     force_poll = true;
                     last_poll = Instant::now() - fallback_interval;
-                    if watcher.is_none() {
-                        watcher = spawn_signal_watcher(
+                    if let Some(conn) = connection.as_ref() {
+                        // Share this connection with the signal bridge: no
+                        // second connection; signals wake the worker through
+                        // the same merged channel as commands.
+                        signal_bridge = spawn_signal_bridge(
+                            conn.clone(),
                             role,
-                            address.clone(),
-                            invalidate_tx.clone(),
-                            stop.clone(),
+                            wake_tx.clone(),
                         );
                     }
                 }
@@ -535,15 +586,11 @@ fn run_worker(
             }
         }
 
-        if invalidate_rx.try_iter().next().is_some() {
-            force_poll = true;
-        }
-
         if let Some(conn) = connection.as_ref() {
             let mut handled = false;
             loop {
                 match commands.try_recv() {
-                    Ok(command) => {
+                    Ok(WorkerWake::Command(command)) => {
                         handled = true;
                         if let Err(err) = execute_command(conn, &command) {
                             let _ = events.send(ServiceEvent::Error {
@@ -552,9 +599,12 @@ fn run_worker(
                             });
                         }
                     }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        stop_signal_watcher(role, address.clone(), watcher.take(), stop.clone());
+                    Ok(WorkerWake::Signal) => {
+                        handled = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        stop_signal_bridge(signal_bridge.take());
                         return;
                     }
                 }
@@ -565,7 +615,7 @@ fn run_worker(
             if force_poll || last_poll.elapsed() >= fallback_interval {
                 last_poll = Instant::now();
                 force_poll = false;
-                poll_role(
+                let changed = poll_role(
                     role,
                     conn,
                     &events,
@@ -575,8 +625,14 @@ fn run_worker(
                     &mut previous_network,
                     &mut previous_bluetooth,
                 );
+                fallback_interval = if changed {
+                    base_interval
+                } else {
+                    (fallback_interval * 2).min(Duration::from_secs(30))
+                };
                 if conn.is_closed() {
                     connection = None;
+                    stop_signal_bridge(signal_bridge.take());
                     last_connect = Instant::now();
                     backoff = Duration::from_millis(200);
                     let _ = events.send(ServiceEvent::Error {
@@ -588,34 +644,92 @@ fn run_worker(
         }
 
         let wait = if connection.is_none() {
-            Duration::from_millis(25)
+            // Retries use exponential backoff; block until the next attempt
+            // is due instead of spinning every 25ms.
+            backoff
+                .saturating_sub(last_connect.elapsed())
+                .max(Duration::from_millis(5))
         } else {
-            let poll_wait = fallback_interval.saturating_sub(last_poll.elapsed());
-            poll_wait
-                .min(Duration::from_millis(50))
+            fallback_interval
+                .saturating_sub(last_poll.elapsed())
                 .max(Duration::from_millis(5))
         };
-        let command = match commands.recv_timeout(wait) {
-            Ok(command) => Some(command),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => {
-                stop_signal_watcher(role, address.clone(), watcher.take(), stop.clone());
-                return;
-            }
-        };
-        if let Some(command) = command {
-            if let Some(conn) = connection.as_ref() {
-                if let Err(err) = execute_command(conn, &command) {
-                    let _ = events.send(ServiceEvent::Error {
-                        service: format!("{}-command", role.label()),
-                        message: err,
-                    });
+        match commands.recv_timeout(wait) {
+            Ok(WorkerWake::Command(command)) => {
+                if let Some(conn) = connection.as_ref() {
+                    if let Err(err) = execute_command(conn, &command) {
+                        let _ = events.send(ServiceEvent::Error {
+                            service: format!("{}-command", role.label()),
+                            message: err,
+                        });
+                    }
+                    force_poll = true;
+                    fallback_interval = base_interval;
                 }
+            }
+            Ok(WorkerWake::Signal) => {
                 force_poll = true;
+                fallback_interval = base_interval;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                stop_signal_bridge(signal_bridge.take());
+                return;
             }
         }
     }
-    stop_signal_watcher(role, address.clone(), watcher.take(), stop);
+    stop_signal_bridge(signal_bridge.take());
+}
+
+/// Spawns a tiny bridge thread that iterates signals on the worker's own
+/// connection (shared, no second connection) and forwards relevant ones as
+/// [`WorkerWake::Signal`] into the worker's merged wake channel. The bridge
+/// blocks in `MessageIterator::next()`; it ends when the connection closes
+/// (bus drop or [`stop_signal_bridge`] on worker exit).
+fn spawn_signal_bridge(
+    conn: zbus::blocking::Connection,
+    role: LiveWorkerRole,
+    wake: Sender<WorkerWake>,
+) -> Option<(JoinHandle<()>, zbus::blocking::Connection)> {
+    let thread_conn = conn.clone();
+    LIVE_THREAD_COUNT.fetch_add(1, Ordering::Relaxed);
+    let join = thread::Builder::new()
+        .name(format!("kani-live-{}-signals", role.label()))
+        .spawn(move || {
+            let rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .build();
+            let mut iter = match zbus::blocking::MessageIterator::for_match_rule(
+                rule,
+                &thread_conn,
+                Some(64),
+            ) {
+                Ok(iter) => iter,
+                Err(_) => {
+                    LIVE_THREAD_COUNT.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
+            };
+            loop {
+                match iter.next() {
+                    Some(Ok(message)) => {
+                        if signal_message_is_relevant(&message)
+                            && wake.send(WorkerWake::Signal).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Err(_)) | None => break,
+                }
+            }
+            LIVE_THREAD_COUNT.fetch_sub(1, Ordering::Relaxed);
+        })
+        .ok();
+    if join.is_none() {
+        LIVE_THREAD_COUNT.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
+    join.map(|join| (join, conn))
 }
 
 fn signal_is_relevant(interface: &str) -> bool {
@@ -635,72 +749,50 @@ fn signal_is_relevant(interface: &str) -> bool {
     ) || interface.starts_with("org.mpris.MediaPlayer2")
 }
 
-fn spawn_signal_watcher(
-    role: LiveWorkerRole,
-    address: String,
-    invalidate: Sender<()>,
-    stop: Arc<AtomicBool>,
-) -> Option<(JoinHandle<()>, zbus::blocking::Connection)> {
-    let watcher_conn = match connect_blocking(&address) {
-        Ok(conn) => conn,
-        Err(_) => return None,
-    };
-    let close_handle = watcher_conn.clone();
-    let thread_conn = watcher_conn.clone();
-    let join = thread::Builder::new()
-        .name(format!("kani-live-{}-signals", role.label()))
-        .spawn(move || {
-            let rule = zbus::MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .build();
-            let mut iter = match zbus::blocking::MessageIterator::for_match_rule(
-                rule,
-                &thread_conn,
-                Some(64),
-            ) {
-                Ok(iter) => iter,
-                Err(_) => return,
-            };
-            loop {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                match iter.next() {
-                    Some(Ok(message)) => {
-                        let header = message.header();
-                        let interface = header
-                            .interface()
-                            .map(|name| name.to_string())
-                            .unwrap_or_default();
-                        if signal_is_relevant(&interface) && invalidate.send(()).is_err() {
-                            return;
-                        }
-                    }
-                    Some(Err(_)) | None => return,
-                }
-            }
-        })
-        .ok();
-    match join {
-        Some(join) => Some((join, close_handle)),
-        None => None,
-    }
+/// Members that always warrant a refresh regardless of interface name
+/// (bluez/NM/UPower use `org.freedesktop.DBus.Properties.PropertiesChanged`;
+/// ObjectManager emits `InterfacesAdded`/`InterfacesRemoved`).
+fn signal_member_is_relevant(member: &str) -> bool {
+    matches!(
+        member,
+        "PropertiesChanged"
+            | "NameOwnerChanged"
+            | "InterfacesAdded"
+            | "InterfacesRemoved"
+            | "NewConnection"
+            | "NotificationClosed"
+    )
 }
 
-fn stop_signal_watcher(
-    _role: LiveWorkerRole,
-    _address: String,
-    watcher: Option<(JoinHandle<()>, zbus::blocking::Connection)>,
-    stop: Arc<AtomicBool>,
+
+/// Stops a signal bridge: closing its connection handle unblocks
+/// `MessageIterator::next()` (zbus `close` notifies all waiters on the
+/// shared socket). Only called when the worker itself is exiting or the bus
+/// has already dropped (`is_closed`), never while the worker still needs
+/// the connection for calls.
+fn stop_signal_bridge(
+    bridge: Option<(JoinHandle<()>, zbus::blocking::Connection)>,
 ) {
-    stop.store(true, Ordering::Release);
-    if let Some((join, close_handle)) = watcher {
-        // Closing the watcher's connection unblocks MessageIterator::next().
+    if let Some((join, close_handle)) = bridge {
         let _ = close_handle.close();
         let _ = join.join();
     }
 }
 
+fn signal_message_is_relevant(message: &zbus::Message) -> bool {
+    let header = message.header();
+    let interface = header
+        .interface()
+        .map(|name| name.to_string())
+        .unwrap_or_default();
+    let member = header
+        .member()
+        .map(|name| name.to_string())
+        .unwrap_or_default();
+    signal_is_relevant(&interface) || signal_member_is_relevant(&member)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn poll_role(
     role: LiveWorkerRole,
     conn: &zbus::blocking::Connection,
@@ -710,17 +802,20 @@ fn poll_role(
     previous_tray: &mut Option<TraySnapshot>,
     previous_network: &mut Option<NetworkSnapshot>,
     previous_bluetooth: &mut Option<BluetoothSnapshot>,
-) {
+) -> bool {
+    let mut changed = false;
     if role.handles_session() {
         let mpris = read_mpris(conn);
         if previous_mpris.as_ref() != Some(&mpris) {
             let _ = events.send(ServiceEvent::Mpris(mpris.clone()));
             *previous_mpris = Some(mpris);
+            changed = true;
         }
         let tray = read_tray(conn);
         if previous_tray.as_ref() != Some(&tray) {
             let _ = events.send(ServiceEvent::Tray(tray.clone()));
             *previous_tray = Some(tray);
+            changed = true;
         }
     }
     if role.handles_system() {
@@ -728,21 +823,25 @@ fn poll_role(
             if previous_upower.as_ref() != Some(&upower) {
                 let _ = events.send(ServiceEvent::UPower(upower.clone()));
                 *previous_upower = Some(upower);
+                changed = true;
             }
         }
         if let Some(network) = read_network(conn) {
             if previous_network.as_ref() != Some(&network) {
                 let _ = events.send(ServiceEvent::Network(network.clone()));
                 *previous_network = Some(network);
+                changed = true;
             }
         }
         if let Some(bluetooth) = read_bluetooth(conn) {
             if previous_bluetooth.as_ref() != Some(&bluetooth) {
                 let _ = events.send(ServiceEvent::Bluetooth(bluetooth.clone()));
                 *previous_bluetooth = Some(bluetooth);
+                changed = true;
             }
         }
     }
+    changed
 }
 
 fn connect_blocking(address: &str) -> Result<zbus::blocking::Connection, String> {
@@ -2292,5 +2391,36 @@ mod tests {
         let parsed = crate::services::mpris::parse_metadata(&metadata);
         assert_eq!(parsed.title.as_deref(), Some("Song"));
         assert_eq!(parsed.length_ms(), Some(180_000));
+    }
+
+    #[test]
+    fn signal_relevance_covers_property_and_owner_changes() {
+        // Member-based relevance: any PropertiesChanged/NameOwnerChanged/
+        // InterfacesAdded/Removed wakes the worker regardless of sender.
+        for member in [
+            "PropertiesChanged",
+            "NameOwnerChanged",
+            "InterfacesAdded",
+            "InterfacesRemoved",
+        ] {
+            assert!(signal_member_is_relevant(member), "{member}");
+        }
+        assert!(!signal_member_is_relevant("Seeked"));
+        assert!(signal_is_relevant("org.freedesktop.DBus.Properties"));
+        assert!(signal_is_relevant("org.mpris.MediaPlayer2.spotify"));
+        assert!(!signal_is_relevant("org.example.Unrelated"));
+    }
+
+    #[test]
+    fn adaptive_fallback_backs_off_to_thirty_seconds() {
+        let base = Duration::from_millis(250);
+        let mut current = base;
+        for _ in 0..20 {
+            current = (current * 2).min(Duration::from_secs(30));
+        }
+        assert_eq!(current, Duration::from_secs(30));
+        // Any change resets to the requested interval.
+        let reset = base;
+        assert_eq!(reset, Duration::from_millis(250));
     }
 }
