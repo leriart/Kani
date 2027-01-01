@@ -8,7 +8,7 @@
 set -eu
 
 REPO="leriart/Kani"
-FALLBACK_VERSION="${KANI_FALLBACK_VERSION:-0.1.1}"
+FALLBACK_VERSION="${KANI_FALLBACK_VERSION:-0.2.0}"
 API_URL="${KANI_API_URL:-https://api.github.com/repos/$REPO/releases/latest}"
 LATEST_URL="${KANI_LATEST_URL:-https://github.com/$REPO/releases/latest}"
 RELEASE_BASE="${KANI_RELEASE_BASE:-https://github.com/$REPO/releases/download}"

@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.1.1 — Completion pass
+## v0.2.0 — Completion pass
 
 - **Quickshell 0.3.2 parity**: checked-in API matrix now covers 145/145 types
   and 1373/1373 members; `ShellRoot`/`ShellScreen`/models, windows, `QsMenu`/

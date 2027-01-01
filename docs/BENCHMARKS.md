@@ -37,7 +37,7 @@ Options: `--json`, `--quick`, `--runs N`, `--frames N`, `--output FILE`,
 
 | Field | Value |
 | --- | --- |
-| Tool | `kani-bench 0.1.1`, schema `1`, mode `full` |
+| Tool | `kani-bench 0.2.0`, schema `1`, mode `full` |
 | OS / arch | Freedesktop SDK 26.08 (Flatpak runtime), x86_64 |
 | Kernel | `7.2.15-valve-stable3.9-3-1-neptune-72-g113d0e79f3b2` |
 | CPU | AMD Ryzen Z1 Extreme, 16 threads |
