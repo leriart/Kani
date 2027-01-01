@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — Quickshell 0.3.2 semantic completion pass
+## v0.1.1 — Quickshell 0.3.2 semantic completion pass
 
 - **Live input and interaction**: Wayland pointer/touch/wheel/keyboard and X11
   input now route through host hit-testing (z-order, clipping, transforms,
@@ -39,7 +39,7 @@
   exports incl. `ClippingWrapperRectangleInternal`), generator tool and
   runtime contract validation of types/readonly/list/params/enums/prototypes.
 
-## v0.2.0 — Completion pass
+## Pre-release history — 0.2.0 completion pass
 
 - **Quickshell 0.3.2 parity**: checked-in API matrix now covers 145/145 types
   and 1373/1373 members; `ShellRoot`/`ShellScreen`/models, windows, `QsMenu`/
@@ -61,7 +61,7 @@
   multi-monitor/DPI/locale tests, full-stack soak, shared GPU layer pool,
   batched renderer arena and bounded caches with zero-growth soak.
 
-## v0.1.1 — Pure-Rust engine rewrite
+## Pre-release history — Pure-Rust engine rewrite
 
 Kani is now a pure-Rust desktop runtime for QML shells implementing the
 Quickshell 0.3.2 API, CLI and IPC contract without Qt, cxx-qt, QRhi or a Qt
@@ -136,4 +136,4 @@ bundle.
 ## v0.1.29 — Previous Qt-based Kani line
 
 Historical release of the Qt 6 / QRhi Kani runtime, superseded by the
-pure-Rust engine in v0.1.1.
+pure-Rust engine rewrite.

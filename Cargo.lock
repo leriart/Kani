@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "kani"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "kani-engine",
  "kani-host",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "kani-bench"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "kani-render",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "kani-canvas"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "fontdb",
  "image",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "kani-conformance"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "kani-render",
  "kani-runtime",
@@ -916,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "kani-dbus-extra"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "async-io",
  "futures-lite",
@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "kani-dbus-services"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "kani-shell",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "kani-engine"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "kani-render",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "kani-host"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "kani-engine",
  "kani-render",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "kani-media"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "gif",
  "image",
@@ -972,11 +972,11 @@ dependencies = [
 
 [[package]]
 name = "kani-quick"
-version = "0.2.0"
+version = "0.1.1"
 
 [[package]]
 name = "kani-render"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "fontdb",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "kani-runtime"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "kani-shell",
  "qml-runtime",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "kani-sdk"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "kani-engine",
  "kani-host",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "kani-session"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "kani-shell",
  "kani-wayland",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "kani-shell"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "qml-runtime",
  "qml-syntax",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "kani-system-services"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "kani-shell",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "kani-wayland"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "raw-window-handle",
@@ -1055,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "kani-wm"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1428,7 +1428,7 @@ checksum = "740e594f0899d249fa3a476bb2bdb6e1854ab64aa7729113a19b16db138a0a1c"
 
 [[package]]
 name = "qml-runtime"
-version = "0.2.0"
+version = "0.1.1"
 dependencies = [
  "kani-quick",
  "qml-syntax",
@@ -1438,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "qml-syntax"
-version = "0.2.0"
+version = "0.1.1"
 
 [[package]]
 name = "quick-error"

@@ -157,33 +157,64 @@ stable textures 13 -> max 13, texture bytes 39,007,908 -> same, VRAM
 
 The binary links only system libc/libm/libgcc/vdso and no Qt.
 
-## Live Kabuto Shell comparison (historical isolated session)
+## Live Kabuto Shell comparison — Quickshell 0.3.2 vs Kani 0.1.1
 
-A live Kabuto Shell run was compared against Quickshell 0.3.2 (C++) in an
-isolated virtual Wayland session on older hardware (`kwin_wayland --virtual`,
-two 1920x1080 outputs, scale 1.25, private session bus, copied Kabuto config/
-cache, 8 s `/proc` sampling). These live numbers are retained as historical
-integration diagnostics and were **not** re-run in the current headless
-environment (no compositor). They predate the Phase 2-5 completion of video,
-Canvas/effects, text shaping, services and Qt adapters.
+Measured on the live SteamOS 3.9.10 KDE Wayland session (KWin 6.7.3, one
+Wayland display, AMD Ryzen Z1 Extreme / RADV PHOENIX, Mesa 26.2.0-devel,
+12,191,735,808 B RAM) using the installed Kabuto Shell configuration
+(`/home/deck/.config/quickshell/kabuto/shell.qml`, 193 QML files). Both
+runtimes were started as the `kabuto-shell.service` user service and sampled
+for 10 s at 0.5 s intervals with Kabuto's `/proc` harness
+(`scripts/bench-kani.py`); the same wallpaper/video and desktop session were
+active. Raw reports and a machine-readable summary are published in
+[`benchmarks/`](benchmarks/): `quickshell-vs-kani-0.1.1.json`,
+`quickshell-0.3.2-live-fresh.json`, `quickshell-0.3.2-live-longrun.json` and
+`kani-0.1.1-live.json`.
 
-| Metric | Quickshell 0.3.2 C++ | Kani 0.1.1 historical |
-| --- | ---: | ---: |
-| Startup to `Configuration Loaded` | 1.98 s | 8.57 s |
-| RSS mean / max | 1637 / 1930 MiB | 741 / 742 MiB |
-| PSS mean | 1514 MiB | 691 MiB |
-| Threads | 121 | 13 |
-| CPU (1 core, 8 s window) | 47.2% | 9.3% |
-| Open media FDs | 4 | 0 |
-| Rendered output | full Kabuto UI | bars/dock/corners/labels; video incomplete at the time |
+| Metric | Quickshell 0.3.2 C++ (fresh, 48 s) | Quickshell 0.3.2 C++ (long-run, 1 h 28 min) | Kani 0.1.1 (live, 95 s / 57 s after ready) |
+| --- | ---: | ---: | ---: |
+| Startup to ready | 1.214 s to `Configuration Loaded` | — | 35.846 s service restart → IPC ready (35.8–38.5 s across restarts) |
+| Process spawn after service restart | 0.652 s | — | 0.261 s (QML/renderer readiness dominates) |
+| RSS mean / max | 898.5 / 908.2 MiB | 355.4 / 359.8 MiB | 412.1 / 413.6 MiB |
+| PSS mean | 870.5 MiB | 335.0 MiB | 404.1 MiB |
+| VmHWM peak | 1155.8 MiB | 747.2 MiB | 413.6 MiB |
+| Threads (peak) | 127 | 130 | 41 (39 steady) |
+| CPU (1 core, 10 s window) | 32.30% | 33.91% | 108.10% |
+| Open video/image FDs | 2 | 2 | 0 |
+| Kabuto surface | full live Quickshell UI | full live Quickshell UI | live instance registered, 6720 QML objects, 0 load diagnostics |
 
-Current Phase 6 measurements: headless QML startup 417.6 ms cold (target
-< 1.98 s), debug Kabuto full-shell load 2.08-2.23 s, `Kani check` 0.591 s,
-renderer 9.2 ms/frame on software/integrated RADV and zero growth in the soak
-(test environment has no live Wayland compositor or session bus, so a fresh
-live-shell CPU/RSS run and GitHub release publication remain environment-gated).
-The reproducible headless `kani-bench` results above are the published
-baseline.
+Interpretation of this run:
+
+- **Memory / threads**: at comparable fresh uptime Kani uses ~2.2× less mean
+  RSS (412 vs 899 MiB), ~2.2× less PSS and ~3.1× fewer threads; peak RSS is
+  ~2.8× lower. Quickshell's long-running process settles to ~355 MiB RSS, so
+  the long-run baseline is included to avoid overstating the fresh delta.
+- **CPU**: Kani used ~108% of one core versus ~32–34% for Quickshell (~3.2×
+  more CPU) on this live render loop.
+- **Startup**: Quickshell reached `Configuration Loaded` in ~1.2 s; Kani's
+  live service restart took ~36 s to create the IPC-ready instance (Kani's
+  headless release load remains ~0.4 s, so this live path is a known
+  startup-performance gap to investigate).
+- **Media**: Quickshell opens 2 video-wallpaper FDs; Kani reported 0 open
+  media FDs during the sample.
+- **Scope**: this is a single-host live desktop measurement, not a virtual
+  isolated session; the machine also ran the normal KDE session and Kabuto
+  backend/helper processes. A fresh live E2E pixel comparison and CPU/RSS
+  profiling of the 36 s Kani startup remain follow-up work.
+
+Historical isolated-session reference (older hardware, `kwin_wayland
+--virtual`, two 1920x1080 outputs, scale 1.25, private bus, 8 s sampling;
+predates the semantic completion pass and windows/rendering changes): Kani
+previously reported 8.57 s startup, 741 MiB RSS, 13 threads and 9.3% CPU versus
+Quickshell 1.98 s / 1637 MiB / 121 threads / 47.2% CPU. It is retained only as
+context and is superseded by the live table above.
+
+Headless Phase 6/7 measurements remain: QML startup 417.6 ms cold (target
+< 1.98 s), debug Kabuto full-shell load 2.08–2.23 s, `Kani check` 0.591 s,
+renderer 9.2 ms/frame on integrated RADV and zero growth in the soak. The
+reproducible headless `kani-bench` results above are the published baseline;
+`cargo test --workspace` and the Kabuto headless check (193 files, 0 errors)
+pass in this release.
 
 ## JSON schema and reproducibility notes
 

@@ -36,24 +36,39 @@ El arranque QML headless completo de Kabuto bajó de 1.68 s/1.42 s a
 `qmldir`, metadata `Rc` y precarga paralela determinista. La carga debug de
 Kabuto full-shell está en ~2.08-2.23 s y `Kani check` en ~0.591 s.
 
-## Comparativa real con Kabuto Shell (histórica)
+## Comparativa real con Kabuto Shell — Quickshell 0.3.2 vs Kani 0.1.1
 
-La comparativa en sesión Wayland virtual aislada (`kwin_wayland --virtual`,
-2x1920x1080, escala 1.25, bus privado, muestreo `/proc` de 8 s) se realizó en
-hardware anterior y **no se ha re-medido** en el entorno headless actual (sin
-compositor). Los valores se conservan como diagnóstico histórico:
+Medida en la sesión Wayland viva de SteamOS 3.9.10 (KDE Wayland, KWin 6.7.3,
+un display, AMD Ryzen Z1 Extreme / RADV PHOENIX, Mesa 26.2.0-devel, 12.2 GB
+RAM) con la configuración instalada de Kabuto Shell
+(`/home/deck/.config/quickshell/kabuto/shell.qml`, 193 ficheros QML). Ambos
+runtimes se arrancaron como `kabuto-shell.service` y se muestrearon 10 s cada
+0.5 s con el arnés `/proc` de Kabuto (`scripts/bench-kani.py`). Los JSON
+crudos y el resumen están en [`../benchmarks/`](../benchmarks/):
+`quickshell-vs-kani-0.1.1.json`, `quickshell-0.3.2-live-fresh.json`,
+`quickshell-0.3.2-live-longrun.json` y `kani-0.1.1-live.json`.
 
-| Métrica | Quickshell 0.3.2 | Kani 0.1.1 histórico |
-| --- | ---: | ---: |
-| Arranque hasta `Configuration Loaded` | 1.98 s | 8.57 s |
-| RSS media / máx | 1637 / 1930 MiB | 741 / 742 MiB |
-| PSS media | 1514 MiB | 691 MiB |
-| Hilos | 121 | 13 |
-| CPU (un núcleo, 8 s) | 47.2% | 9.3% |
-| FDs de medios | 4 | 0 |
+| Métrica | Quickshell 0.3.2 C++ (fresco, 48 s) | Quickshell 0.3.2 C++ (larga, 1 h 28 min) | Kani 0.1.1 (vivo, 95 s / 57 s tras listo) |
+| --- | ---: | ---: | ---: |
+| Arranque a listo | 1.214 s a `Configuration Loaded` | — | 35.846 s reinicio → IPC lista (35.8–38.5 s) |
+| Spawn tras reinicio | 0.652 s | — | 0.261 s |
+| RSS media / máx | 898.5 / 908.2 MiB | 355.4 / 359.8 MiB | 412.1 / 413.6 MiB |
+| PSS media | 870.5 MiB | 335.0 MiB | 404.1 MiB |
+| Pico VmHWM | 1155.8 MiB | 747.2 MiB | 413.6 MiB |
+| Hilos (pico) | 127 | 130 | 41 (39 estables) |
+| CPU (1 núcleo, 10 s) | 32.30% | 33.91% | 108.10% |
+| FDs de vídeo/imagen | 2 | 2 | 0 |
 
-Los objetivos de arranque (< 1.98 s) se cumplen en el arnés headless release
-(417.6 ms frío). Las fases 2-7 completaron además vídeo real, Canvas/efectos,
-shaping, servicios, adaptadores Qt, GPU compartida y soak sin fugas. La tabla
-headless anterior es la base reproducible; detalles completos en
-[`../BENCHMARKS.md`](../BENCHMARKS.md).
+Lectura: a tiempo de vida fresco comparable Kani usa ~2.2× menos RSS/PSS y
+~3.1× menos hilos (pico RSS ~2.8× menor), pero ~3.2× más CPU (~108% de un
+núcleo vs ~32–34%) y un arranque vivo mucho más lento (~36 s vs ~1.2 s;
+la carga headless release sigue en ~0.4 s). Quickshell de larga duración baja a
+~355 MiB RSS, por eso se incluye esa referencia. Es una medición de una sola
+máquina con la sesión KDE normal activa; falta comparación visual E2E y
+perfilar el arranque de ~36 s de Kani. La referencia histórica en sesión
+virtual aislada (1.98 s vs 8.57 s; 1637 vs 741 MiB; 47.2% vs 9.3% CPU) queda
+superada por esta tabla viva.
+
+Los objetivos de arranque headless (< 1.98 s) se cumplen (417.6 ms frío),
+`cargo test --workspace` pasa y `Kani check` sobre Kabuto da 193 ficheros, 0
+errores. Detalles completos en [`../BENCHMARKS.md`](../BENCHMARKS.md).

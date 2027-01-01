@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-31",
+  "environment": {
+    "os": "SteamOS 3.9.10",
+    "kernel": "7.2.15-valve-stable3.9-3-1-neptune-72-g113d0e79f3b2",
+    "cpu": "AMD Ryzen Z1 Extreme (16 threads)",
+    "ram_bytes": 12191735808,
+    "gpu": "AMD Ryzen Z1 Extreme (RADV PHOENIX)",
+    "mesa": "26.2.0-devel (git-794b26a23d)",
+    "compositor": "kwin_wayland / KWin 6.7.3, Wayland session",
+    "shell": "Kabuto Shell (/home/deck/.config/quickshell/kabuto/shell.qml, 193 QML files)",
+    "quickshell": "Quickshell 0.3.2 C++",
+    "kani": "Kani 0.1.1 (pure Rust, revision d3033e0 build)",
+    "method": "10 s /proc sampling at 0.5 s interval using Kabuto scripts/bench-kani.py; same live Kabuto Shell session/config"
+  },
+  "startup": {
+    "quickshell_to_configuration_loaded_s": 1.214,
+    "quickshell_service_restart_to_process_s": 0.652,
+    "kani_service_restart_to_process_s": 0.261,
+    "kani_restart_to_ipc_ready_s": 35.846,
+    "kani_restart_to_ipc_ready_range_s": [
+      35.8,
+      38.5
+    ]
+  },
+  "results": {
+    "quickshell_fresh_48s": {
+      "source": "quickshell-0.3.2-live-fresh.json",
+      "rss_mean_mib": 898.5,
+      "rss_max_mib": 908.2,
+      "pss_mean_mib": 870.5,
+      "hwm_peak_mib": 1155.8,
+      "threads": 127,
+      "cpu_percent_one_core": 32.3,
+      "media_fds_total_max": 2
+    },
+    "quickshell_longrun_1h28m": {
+      "source": "quickshell-0.3.2-live-longrun.json",
+      "rss_mean_mib": 355.4,
+      "rss_max_mib": 359.8,
+      "pss_mean_mib": 335.0,
+      "hwm_peak_mib": 747.2,
+      "threads": 130,
+      "cpu_percent_one_core": 33.91,
+      "media_fds_total_max": 2
+    },
+    "kani_live_95s": {
+      "source": "kani-0.1.1-live.json",
+      "rss_mean_mib": 412.1,
+      "rss_max_mib": 413.6,
+      "pss_mean_mib": 404.1,
+      "hwm_peak_mib": 413.6,
+      "threads": 41,
+      "cpu_percent_one_core": 108.1,
+      "media_fds_total_max": 0
+    }
+  }
+}

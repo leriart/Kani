@@ -1,0 +1,478 @@
+{
+  "timestamp": "2027-01-01T04:15:00.206936+00:00",
+  "pid": 880189,
+  "service": null,
+  "seconds": 10.0,
+  "interval_s": 0.5,
+  "elapsed_s": 9.998,
+  "sample_count": 21,
+  "clk_tck": 100,
+  "rss_kb": 365340,
+  "rss_kb_last": 365340,
+  "rss_kb_mean": 363917.33,
+  "rss_kb_max": 368388,
+  "pss_kb": 344481,
+  "pss_kb_last": 344481,
+  "pss_kb_mean": 343076.95,
+  "pss_kb_max": 347558,
+  "private_kb": 334824,
+  "private_kb_last": 334824,
+  "private_kb_mean": 333409.33,
+  "private_kb_max": 337888,
+  "private_clean_kb_last": 26152,
+  "private_dirty_kb_last": 308672,
+  "hwm_kb": 765168,
+  "hwm_kb_max": 765168,
+  "rss_anon_kb_last": 308788,
+  "rss_file_kb_last": 56544,
+  "rss_anon_kb": 308788,
+  "rss_file_kb": 56544,
+  "threads": 130,
+  "threads_last": 130,
+  "threads_max": 130,
+  "cpu_percent": 33.91,
+  "cpu_ticks_delta": 339,
+  "cpu_user_ticks_delta": 241,
+  "cpu_system_ticks_delta": 98,
+  "top_threads": [
+    {
+      "tid": 880189,
+      "comm": "quickshell",
+      "delta_ticks": 248,
+      "cpu_percent": 24.8
+    },
+    {
+      "tid": 880236,
+      "comm": "quickshell:cs0",
+      "delta_ticks": 27,
+      "cpu_percent": 2.7
+    },
+    {
+      "tid": 882003,
+      "comm": "quickshe:gdrv0",
+      "delta_ticks": 12,
+      "cpu_percent": 1.2
+    },
+    {
+      "tid": 880196,
+      "comm": "WaylandEventThr",
+      "delta_ticks": 10,
+      "cpu_percent": 1.0
+    },
+    {
+      "tid": 880195,
+      "comm": "WaylandEventThr",
+      "delta_ticks": 9,
+      "cpu_percent": 0.9
+    },
+    {
+      "tid": 881987,
+      "comm": "quickshe:gdrv0",
+      "delta_ticks": 5,
+      "cpu_percent": 0.5
+    },
+    {
+      "tid": 881996,
+      "comm": "quickshe:gdrv0",
+      "delta_ticks": 4,
+      "cpu_percent": 0.4
+    },
+    {
+      "tid": 882258,
+      "comm": "QFFmpeg::Stream",
+      "delta_ticks": 3,
+      "cpu_percent": 0.3
+    }
+  ],
+  "media_fds": {
+    "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+  },
+  "media_fds_max": {
+    "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+  },
+  "media_fds_total": 2,
+  "media_fds_total_max": 2,
+  "media_fds_paths": [
+    "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4"
+  ],
+  "samples": [
+    {
+      "elapsed_s": 0.0,
+      "rss_kb": 361368,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 304816,
+      "rss_file_kb": 56544,
+      "pss_kb": 340530,
+      "private_kb": 330860,
+      "private_clean_kb": 26148,
+      "private_dirty_kb": 304712,
+      "threads": 126,
+      "cpu_ticks": 165151,
+      "cpu_user_ticks": 113963,
+      "cpu_system_ticks": 51188,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 0.518,
+      "rss_kb": 361144,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 304592,
+      "rss_file_kb": 56544,
+      "pss_kb": 340289,
+      "private_kb": 330636,
+      "private_clean_kb": 26148,
+      "private_dirty_kb": 304488,
+      "threads": 126,
+      "cpu_ticks": 165168,
+      "cpu_user_ticks": 113974,
+      "cpu_system_ticks": 51194,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 1.037,
+      "rss_kb": 361252,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 304700,
+      "rss_file_kb": 56544,
+      "pss_kb": 340414,
+      "private_kb": 330744,
+      "private_clean_kb": 26148,
+      "private_dirty_kb": 304596,
+      "threads": 126,
+      "cpu_ticks": 165186,
+      "cpu_user_ticks": 113986,
+      "cpu_system_ticks": 51200,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 1.553,
+      "rss_kb": 361272,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 304720,
+      "rss_file_kb": 56544,
+      "pss_kb": 340434,
+      "private_kb": 330764,
+      "private_clean_kb": 26148,
+      "private_dirty_kb": 304616,
+      "threads": 126,
+      "cpu_ticks": 165202,
+      "cpu_user_ticks": 113997,
+      "cpu_system_ticks": 51205,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 2.071,
+      "rss_kb": 361312,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 304760,
+      "rss_file_kb": 56544,
+      "pss_kb": 340453,
+      "private_kb": 330796,
+      "private_clean_kb": 26140,
+      "private_dirty_kb": 304656,
+      "threads": 126,
+      "cpu_ticks": 165219,
+      "cpu_user_ticks": 114009,
+      "cpu_system_ticks": 51210,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 2.587,
+      "rss_kb": 362536,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 305984,
+      "rss_file_kb": 56544,
+      "pss_kb": 341698,
+      "private_kb": 332028,
+      "private_clean_kb": 26148,
+      "private_dirty_kb": 305880,
+      "threads": 126,
+      "cpu_ticks": 165236,
+      "cpu_user_ticks": 114022,
+      "cpu_system_ticks": 51214,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 3.108,
+      "rss_kb": 362536,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 305984,
+      "rss_file_kb": 56544,
+      "pss_kb": 341698,
+      "private_kb": 332028,
+      "private_clean_kb": 26148,
+      "private_dirty_kb": 305880,
+      "threads": 126,
+      "cpu_ticks": 165254,
+      "cpu_user_ticks": 114035,
+      "cpu_system_ticks": 51219,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 3.628,
+      "rss_kb": 362196,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 305644,
+      "rss_file_kb": 56544,
+      "pss_kb": 341351,
+      "private_kb": 331688,
+      "private_clean_kb": 26148,
+      "private_dirty_kb": 305540,
+      "threads": 126,
+      "cpu_ticks": 165270,
+      "cpu_user_ticks": 114047,
+      "cpu_system_ticks": 51223,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 4.145,
+      "rss_kb": 362204,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 305652,
+      "rss_file_kb": 56544,
+      "pss_kb": 341366,
+      "private_kb": 331696,
+      "private_clean_kb": 26148,
+      "private_dirty_kb": 305548,
+      "threads": 126,
+      "cpu_ticks": 165287,
+      "cpu_user_ticks": 114059,
+      "cpu_system_ticks": 51228,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 4.662,
+      "rss_kb": 364760,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 308208,
+      "rss_file_kb": 56544,
+      "pss_kb": 343922,
+      "private_kb": 334252,
+      "private_clean_kb": 26160,
+      "private_dirty_kb": 308092,
+      "threads": 130,
+      "cpu_ticks": 165309,
+      "cpu_user_ticks": 114074,
+      "cpu_system_ticks": 51235,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 5.179,
+      "rss_kb": 363976,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 307424,
+      "rss_file_kb": 56544,
+      "pss_kb": 343138,
+      "private_kb": 333468,
+      "private_clean_kb": 26160,
+      "private_dirty_kb": 307308,
+      "threads": 130,
+      "cpu_ticks": 165328,
+      "cpu_user_ticks": 114088,
+      "cpu_system_ticks": 51240,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 5.696,
+      "rss_kb": 364016,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 307464,
+      "rss_file_kb": 56544,
+      "pss_kb": 343178,
+      "private_kb": 333508,
+      "private_clean_kb": 26160,
+      "private_dirty_kb": 307348,
+      "threads": 130,
+      "cpu_ticks": 165348,
+      "cpu_user_ticks": 114102,
+      "cpu_system_ticks": 51246,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 6.214,
+      "rss_kb": 368248,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 311696,
+      "rss_file_kb": 56544,
+      "pss_kb": 347410,
+      "private_kb": 337740,
+      "private_clean_kb": 26160,
+      "private_dirty_kb": 311580,
+      "threads": 130,
+      "cpu_ticks": 165367,
+      "cpu_user_ticks": 114116,
+      "cpu_system_ticks": 51251,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 6.733,
+      "rss_kb": 368388,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 311836,
+      "rss_file_kb": 56544,
+      "pss_kb": 347558,
+      "private_kb": 337888,
+      "private_clean_kb": 26160,
+      "private_dirty_kb": 311728,
+      "threads": 130,
+      "cpu_ticks": 165387,
+      "cpu_user_ticks": 114131,
+      "cpu_system_ticks": 51256,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 7.249,
+      "rss_kb": 365476,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 308924,
+      "rss_file_kb": 56544,
+      "pss_kb": 344638,
+      "private_kb": 334968,
+      "private_clean_kb": 26160,
+      "private_dirty_kb": 308808,
+      "threads": 130,
+      "cpu_ticks": 165406,
+      "cpu_user_ticks": 114145,
+      "cpu_system_ticks": 51261,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 7.766,
+      "rss_kb": 365168,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 308616,
+      "rss_file_kb": 56544,
+      "pss_kb": 344330,
+      "private_kb": 334660,
+      "private_clean_kb": 26160,
+      "private_dirty_kb": 308500,
+      "threads": 130,
+      "cpu_ticks": 165423,
+      "cpu_user_ticks": 114157,
+      "cpu_system_ticks": 51266,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 8.283,
+      "rss_kb": 365336,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 308784,
+      "rss_file_kb": 56544,
+      "pss_kb": 344498,
+      "private_kb": 334828,
+      "private_clean_kb": 26160,
+      "private_dirty_kb": 308668,
+      "threads": 130,
+      "cpu_ticks": 165437,
+      "cpu_user_ticks": 114167,
+      "cpu_system_ticks": 51270,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 8.803,
+      "rss_kb": 365416,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 308864,
+      "rss_file_kb": 56544,
+      "pss_kb": 344578,
+      "private_kb": 334908,
+      "private_clean_kb": 26160,
+      "private_dirty_kb": 308748,
+      "threads": 130,
+      "cpu_ticks": 165453,
+      "cpu_user_ticks": 114180,
+      "cpu_system_ticks": 51273,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 9.322,
+      "rss_kb": 365104,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 308552,
+      "rss_file_kb": 56544,
+      "pss_kb": 344266,
+      "private_kb": 334596,
+      "private_clean_kb": 26160,
+      "private_dirty_kb": 308436,
+      "threads": 130,
+      "cpu_ticks": 165468,
+      "cpu_user_ticks": 114189,
+      "cpu_system_ticks": 51279,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 9.842,
+      "rss_kb": 365216,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 308664,
+      "rss_file_kb": 56544,
+      "pss_kb": 344386,
+      "private_kb": 334716,
+      "private_clean_kb": 26160,
+      "private_dirty_kb": 308556,
+      "threads": 130,
+      "cpu_ticks": 165485,
+      "cpu_user_ticks": 114200,
+      "cpu_system_ticks": 51285,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    },
+    {
+      "elapsed_s": 9.998,
+      "rss_kb": 365340,
+      "hwm_kb": 765168,
+      "rss_anon_kb": 308788,
+      "rss_file_kb": 56544,
+      "pss_kb": 344481,
+      "private_kb": 334824,
+      "private_clean_kb": 26152,
+      "private_dirty_kb": 308672,
+      "threads": 130,
+      "cpu_ticks": 165490,
+      "cpu_user_ticks": 114204,
+      "cpu_system_ticks": 51286,
+      "media_fds": {
+        "/home/deck/.cache/kabuto/wallpapers/live/1bd17dde9ea972073d1b4dedd02df1e6be1c68a5-1920x30.mp4": 2
+      }
+    }
+  ]
+}
