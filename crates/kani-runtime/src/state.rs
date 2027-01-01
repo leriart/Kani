@@ -1,10 +1,14 @@
 //! Runtime configuration, injectable state and screen description.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
-use std::rc::Rc;
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use kani_shell::media::MediaBackend;
 use qml_runtime::{ObjectId, QmlCacheConfig, QmlValue};
 
 /// One headless screen exposed through `Quickshell.screens`.
@@ -262,6 +266,9 @@ pub(crate) struct RuntimeState {
     pub fonts: BTreeMap<String, LoadedFont>,
     pub raw_levels: HashMap<ObjectId, kani_shell::io::RawLevelSource>,
     pub variants: HashMap<ObjectId, VariantNativeState>,
+    pub media: HashMap<ObjectId, MediaEntry>,
+    pub media_last_clock_ms: f64,
+    pub media_has_clock: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -299,6 +306,9 @@ impl RuntimeState {
             fonts: BTreeMap::new(),
             raw_levels: HashMap::new(),
             variants: HashMap::new(),
+            media: HashMap::new(),
+            media_last_clock_ms: 0.0,
+            media_has_clock: false,
         }
     }
 
@@ -324,3 +334,1159 @@ impl RuntimeState {
 }
 
 pub(crate) type SharedState = Rc<RefCell<RuntimeState>>;
+
+
+// ===========================================================================
+// QML media pipeline (MediaPlayer / Video / VideoOutput / VideoFrameRelay /
+// AnimatedImage). Decoding uses the FFmpeg CLI contract (same probe/decode
+// arguments as kani-media) so QML objects work without linking FFmpeg or Qt.
+// ===========================================================================
+
+/// Decoded live video frame placed in the cross-crate frame registry. The
+/// engine bridge reads this by slot id to build renderable video nodes.
+#[derive(Debug, Clone)]
+pub struct LiveVideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub sequence: u64,
+}
+
+static NEXT_FRAME_SLOT: AtomicU64 = AtomicU64::new(1);
+static LIVE_FRAMES: OnceLock<Mutex<HashMap<u64, Arc<LiveVideoFrame>>>> = OnceLock::new();
+
+fn frame_registry() -> &'static Mutex<HashMap<u64, Arc<LiveVideoFrame>>> {
+    LIVE_FRAMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Allocates a globally unique frame slot id for a QML media object.
+pub fn alloc_live_frame_slot() -> u64 {
+    NEXT_FRAME_SLOT.fetch_add(1, Ordering::Relaxed).max(1)
+}
+
+/// Publishes a decoded frame in a slot (replacing the previous one).
+pub fn store_live_frame(slot: u64, frame: Arc<LiveVideoFrame>) {
+    if slot == 0 {
+        return;
+    }
+    if let Ok(mut map) = frame_registry().lock() {
+        map.insert(slot, frame);
+    }
+}
+
+/// Reads the current frame for a slot.
+pub fn live_frame(slot: u64) -> Option<Arc<LiveVideoFrame>> {
+    if slot == 0 {
+        return None;
+    }
+    frame_registry().lock().ok()?.get(&slot).cloned()
+}
+
+/// Removes a slot from the registry (called on object destruction/reload).
+pub fn clear_live_frame_slot(slot: u64) {
+    if slot == 0 {
+        return;
+    }
+    if let Ok(mut map) = frame_registry().lock() {
+        map.remove(&slot);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct MeasuredMediaInfo {
+    duration_ms: Option<u64>,
+    width: u32,
+    height: u32,
+    has_video: bool,
+    has_audio: bool,
+}
+
+#[derive(Debug, Clone)]
+struct FileMedia {
+    input: String,
+    info: MeasuredMediaInfo,
+    static_media: bool,
+}
+
+#[derive(Debug)]
+enum LoadedMedia {
+    Test(kani_shell::media::TestMediaBackend),
+    File(FileMedia),
+}
+
+fn normalize_media_source(source: &str, base_dir: Option<&Path>) -> Option<String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("test://") {
+        return Some(trimmed.to_string());
+    }
+    let raw = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    if raw.is_empty() {
+        return None;
+    }
+    let mut path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        if let Some(base) = base_dir {
+            path = base.join(path);
+        }
+    }
+    let mut input = path.to_string_lossy().to_string();
+    if input.starts_with('-') {
+        input = format!("./{input}");
+    }
+    Some(input)
+}
+
+fn parse_probe_flat_value(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => out.push(other),
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        raw.to_string()
+    }
+}
+
+fn parse_probe_seconds_ms(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "N/A" {
+        return None;
+    }
+    let seconds: f64 = raw.parse().ok()?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    let ms = (seconds * 1000.0).round() as u64;
+    (ms > 0).then_some(ms)
+}
+
+fn parse_probe_flat(text: &str) -> Option<MeasuredMediaInfo> {
+    #[derive(Default)]
+    struct Stream {
+        codec_type: String,
+        width: u32,
+        height: u32,
+        duration_ms: Option<u64>,
+        attached_pic: bool,
+        title: Option<String>,
+    }
+    let mut streams: BTreeMap<u32, Stream> = BTreeMap::new();
+    let mut format_duration = None;
+    let mut format_title = None;
+    let mut saw_media = false;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        let value = parse_probe_flat_value(raw);
+        if let Some(rest) = key.strip_prefix("streams.stream.") {
+            let Some((index, field)) = rest.split_once('.') else {
+                continue;
+            };
+            let Ok(index) = index.parse::<u32>() else {
+                continue;
+            };
+            let stream = streams.entry(index).or_default();
+            match field.to_ascii_lowercase().as_str() {
+                "codec_type" => stream.codec_type = value,
+                "width" => stream.width = value.parse().unwrap_or(0),
+                "height" => stream.height = value.parse().unwrap_or(0),
+                "duration" => stream.duration_ms = parse_probe_seconds_ms(&value),
+                "disposition.attached_pic" => stream.attached_pic = value.trim() == "1",
+                "tags.title" => {
+                    if !value.is_empty() {
+                        stream.title = Some(value);
+                    }
+                }
+                _ => {}
+            }
+            saw_media = true;
+        } else if let Some(field) = key.strip_prefix("format.") {
+            match field.to_ascii_lowercase().as_str() {
+                "duration" => format_duration = parse_probe_seconds_ms(&value),
+                "tags.title" => {
+                    if !value.is_empty() {
+                        format_title = Some(value);
+                    }
+                }
+                "filename" => {}
+                _ => saw_media = true,
+            }
+        }
+    }
+    if !saw_media {
+        return None;
+    }
+    let video = streams
+        .values()
+        .find(|s| s.codec_type == "video" && !s.attached_pic && s.width > 0 && s.height > 0)
+        .or_else(|| {
+            streams
+                .values()
+                .find(|s| s.codec_type == "video" && s.width > 0 && s.height > 0)
+        });
+    let (width, height) = video.map_or((0, 0), |s| (s.width, s.height));
+    let has_video = video.is_some();
+    let has_audio = streams.values().any(|s| s.codec_type == "audio");
+    let duration_ms = format_duration
+        .or_else(|| video.and_then(|s| s.duration_ms))
+        .or_else(|| streams.values().find_map(|s| s.duration_ms));
+    let _ = format_title;
+    Some(MeasuredMediaInfo {
+        duration_ms,
+        width,
+        height,
+        has_video,
+        has_audio,
+    })
+}
+
+fn probe_media_file(input: &str) -> Result<MeasuredMediaInfo, String> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-show_format", "-show_streams", "-of", "flat"])
+        .arg(input)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("failed to run ffprobe: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "ffprobe failed for '{input}': {}",
+            stderr.trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_probe_flat(&text).ok_or_else(|| format!("ffprobe returned no media info for '{input}'"))
+}
+
+fn load_media_source(
+    source: &str,
+    base_dir: Option<&Path>,
+) -> Result<(LoadedMedia, MeasuredMediaInfo), String> {
+    let input = normalize_media_source(source, base_dir)
+        .ok_or_else(|| "empty media source".to_string())?;
+    if input.starts_with("test://") {
+        let mut backend = kani_shell::media::TestMediaBackend::default();
+        let info = backend
+            .load(&input)
+            .map_err(|err| err.to_string())?;
+        let measured = MeasuredMediaInfo {
+            duration_ms: info.duration_ms,
+            width: info.width,
+            height: info.height,
+            has_video: info.has_video,
+            has_audio: info.has_audio,
+        };
+        return Ok((LoadedMedia::Test(backend), measured));
+    }
+    let info = probe_media_file(&input)?;
+    let static_media = info.duration_ms.is_none();
+    let media = FileMedia {
+        input,
+        info: info.clone(),
+        static_media,
+    };
+    Ok((LoadedMedia::File(media), info))
+}
+
+fn decode_ffmpeg_frame(
+    media: &FileMedia,
+    position_ms: u64,
+    frame_index: Option<u32>,
+) -> Result<LiveVideoFrame, String> {
+    if !media.info.has_video || media.info.width == 0 || media.info.height == 0 {
+        return Err("source has no video stream".into());
+    }
+    let expected = (media.info.width as u64)
+        .checked_mul(media.info.height as u64)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "frame dimensions overflow".to_string())?;
+    if expected == 0 || expected > 512 * 1024 * 1024 {
+        return Err("invalid frame dimensions".into());
+    }
+    let mut command = Command::new("ffmpeg");
+    command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if frame_index.is_none() && !media.static_media && position_ms > 0 {
+        let secs = position_ms / 1000;
+        let ms = position_ms % 1000;
+        command.args(["-ss", &format!("{secs}.{ms:03}")]);
+    }
+    command.args(["-noautorotate", "-i", &media.input]);
+    if let Some(index) = frame_index {
+        if !media.static_media {
+            let filter = format!("select=eq(n\\,{index})");
+            command.args(["-vf", &filter, "-vsync", "0"]);
+        }
+    }
+    command.args([
+        "-frames:v", "1", "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "rgba",
+        "pipe:1",
+    ]);
+    let output = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| format!("failed to spawn ffmpeg: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("ffmpeg failed: {}", stderr.trim()));
+    }
+    if output.stdout.len() as u64 != expected {
+        return Err(format!(
+            "ffmpeg produced {} bytes, expected {expected}",
+            output.stdout.len()
+        ));
+    }
+    Ok(LiveVideoFrame {
+        width: media.info.width,
+        height: media.info.height,
+        rgba: output.stdout,
+        sequence: 0,
+    })
+}
+
+impl LoadedMedia {
+    fn decode_at(&mut self, position_ms: u64) -> Result<LiveVideoFrame, String> {
+        match self {
+            LoadedMedia::Test(backend) => {
+                let frame = kani_shell::media::VideoFrameSource::frame_at(backend, position_ms)
+                    .map_err(|err| err.to_string())?;
+                Ok(LiveVideoFrame {
+                    width: frame.width,
+                    height: frame.height,
+                    rgba: frame.pixels,
+                    sequence: 0,
+                })
+            }
+            LoadedMedia::File(file) => decode_ffmpeg_frame(file, position_ms, None),
+        }
+    }
+
+    fn decode_index(&mut self, index: u32, position_ms: u64) -> Result<LiveVideoFrame, String> {
+        match self {
+            LoadedMedia::Test(backend) => {
+                let frame = kani_shell::media::VideoFrameSource::frame_at(backend, position_ms)
+                    .map_err(|err| err.to_string())?;
+                Ok(LiveVideoFrame {
+                    width: frame.width,
+                    height: frame.height,
+                    rgba: frame.pixels,
+                    sequence: 0,
+                })
+            }
+            LoadedMedia::File(file) => decode_ffmpeg_frame(file, position_ms, Some(index)),
+        }
+    }
+}
+
+/// Probes frame delays for animated images/video via ffprobe's frame list.
+/// Falls back to a uniform split of the probed duration.
+fn probe_frame_delays(input: &str, duration_ms: Option<u64>) -> Vec<u64> {
+    let mut pts = Vec::new();
+    let mut durs = Vec::new();
+    if let Ok(output) = Command::new("ffprobe")
+        .args([
+            "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "frame=pts_time,duration_time",
+            "-of", "csv=p=0", input,
+        ])
+        .stdin(Stdio::null())
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                let mut fields = line.trim().split(',');
+                let p = fields
+                    .next()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0);
+                let d = fields
+                    .next()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0);
+                if let Some(p) = p {
+                    pts.push((p * 1000.0).round() as u64);
+                }
+                durs.push(d.map(|v| (v * 1000.0).round() as u64));
+            }
+        }
+    }
+    let count = pts.len().max(durs.len());
+    if count == 0 {
+        return match duration_ms {
+            Some(total) if total > 0 => vec![total],
+            _ => Vec::new(),
+        };
+    }
+    let mut delays = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut delay = durs.get(i).and_then(|d| *d).unwrap_or(0);
+        if delay == 0 {
+            if let (Some(a), Some(b)) = (pts.get(i), pts.get(i + 1)) {
+                if b > a {
+                    delay = b - a;
+                }
+            }
+        }
+        if delay == 0 {
+            delay = durs
+                .iter()
+                .rev()
+                .find_map(|d| d.filter(|v| *v > 0))
+                .unwrap_or(0);
+        }
+        delays.push(delay);
+    }
+    if delays.iter().all(|d| *d == 0) {
+        if let Some(total) = duration_ms.filter(|t| *t > 0) {
+            let each = (total / count as u64).max(1);
+            return vec![each; count];
+        }
+        return vec![100; count];
+    }
+    for d in &mut delays {
+        if *d == 0 {
+            *d = 100;
+        }
+    }
+    delays
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaybackPhase {
+    Stopped,
+    Playing,
+    Paused,
+    Ended,
+}
+
+impl PlaybackPhase {
+    fn qml_state(self) -> f64 {
+        match self {
+            PlaybackPhase::Playing => 1.0,
+            PlaybackPhase::Paused => 2.0,
+            PlaybackPhase::Stopped | PlaybackPhase::Ended => 0.0,
+        }
+    }
+}
+
+pub(crate) struct PlayerState {
+    pub(crate) source: String,
+    media: Option<LoadedMedia>,
+    pub(crate) position_ms: u64,
+    pub(crate) duration_ms: Option<u64>,
+    pub(crate) phase: PlaybackPhase,
+    pub(crate) loops: i64,
+    pub(crate) loop_count: i64,
+    pub(crate) volume: f32,
+    pub(crate) muted: bool,
+    pub(crate) playback_rate: f64,
+    pub(crate) auto_play: bool,
+    pub(crate) has_video: bool,
+    pub(crate) has_audio: bool,
+    pub(crate) media_status: i64,
+    pub(crate) status: i64,
+    pub(crate) error: i64,
+    pub(crate) error_string: String,
+    pub(crate) frame_slot: u64,
+    pub(crate) frame_seq: u64,
+    pub(crate) frame_width: u32,
+    pub(crate) frame_height: u32,
+    last_decoded_position: Option<u64>,
+    pub(crate) video_output: Option<ObjectId>,
+}
+
+impl PlayerState {
+    pub(crate) fn new() -> Self {
+        Self {
+            source: String::new(),
+            media: None,
+            position_ms: 0,
+            duration_ms: None,
+            phase: PlaybackPhase::Stopped,
+            loops: 1,
+            loop_count: 0,
+            volume: 1.0,
+            muted: false,
+            playback_rate: 1.0,
+            auto_play: false,
+            has_video: false,
+            has_audio: false,
+            media_status: 0,
+            status: 0,
+            error: 0,
+            error_string: String::new(),
+            frame_slot: 0,
+            frame_seq: 0,
+            frame_width: 0,
+            frame_height: 0,
+            last_decoded_position: None,
+            video_output: None,
+        }
+    }
+
+    pub(crate) fn load(&mut self, source: &str, base_dir: Option<&Path>) -> Vec<(String, QmlValue)> {
+        self.source = source.to_string();
+        self.media = None;
+        self.position_ms = 0;
+        self.duration_ms = None;
+        self.phase = PlaybackPhase::Stopped;
+        self.loop_count = 0;
+        self.has_video = false;
+        self.has_audio = false;
+        self.error = 0;
+        self.error_string.clear();
+        self.frame_width = 0;
+        self.frame_height = 0;
+        self.last_decoded_position = None;
+        clear_live_frame_slot(self.frame_slot);
+        self.media_status = 1; // LoadingMedia
+        let mut props: Vec<(String, QmlValue)> = vec![
+            ("position".into(), QmlValue::Number(0.0)),
+            ("duration".into(), QmlValue::Number(0.0)),
+            ("playbackState".into(), QmlValue::Number(0.0)),
+            ("playing".into(), QmlValue::Bool(false)),
+            ("paused".into(), QmlValue::Bool(false)),
+            ("hasVideo".into(), QmlValue::Bool(false)),
+            ("hasAudio".into(), QmlValue::Bool(false)),
+            ("mediaStatus".into(), QmlValue::Number(1.0)),
+            ("status".into(), QmlValue::Number(1.0)),
+            ("loopCount".into(), QmlValue::Number(0.0)),
+            ("error".into(), QmlValue::Number(0.0)),
+            ("errorString".into(), QmlValue::String(String::new())),
+        ];
+        if source.trim().is_empty() {
+            self.media_status = 0;
+            self.status = 0;
+            props.push(("mediaStatus".into(), QmlValue::Number(0.0)));
+            props.push(("status".into(), QmlValue::Number(0.0)));
+            return props;
+        }
+        match load_media_source(source, base_dir) {
+            Ok((media, info)) => {
+                self.duration_ms = info.duration_ms;
+                self.has_video = info.has_video && info.width > 0 && info.height > 0;
+                self.has_audio = info.has_audio;
+                self.frame_width = info.width;
+                self.frame_height = info.height;
+                self.media = Some(media);
+                self.media_status = 2; // LoadedMedia
+                self.status = 2;
+                props.push((
+                    "duration".into(),
+                    QmlValue::Number(self.duration_ms.unwrap_or(0) as f64),
+                ));
+                props.push(("hasVideo".into(), QmlValue::Bool(self.has_video)));
+                props.push(("hasAudio".into(), QmlValue::Bool(self.has_audio)));
+                props.push(("mediaStatus".into(), QmlValue::Number(2.0)));
+                props.push(("status".into(), QmlValue::Number(2.0)));
+                if self.has_video {
+                    let _ = self.decode_current();
+                }
+                if self.auto_play {
+                    self.phase = PlaybackPhase::Playing;
+                    props.push(("playbackState".into(), QmlValue::Number(1.0)));
+                    props.push(("playing".into(), QmlValue::Bool(true)));
+                }
+            }
+            Err(err) => {
+                self.media_status = 7; // InvalidMedia
+                self.status = 3; // Error
+                self.error = 1; // ResourceError
+                self.error_string = err;
+                props.push(("mediaStatus".into(), QmlValue::Number(7.0)));
+                props.push(("status".into(), QmlValue::Number(3.0)));
+                props.push(("error".into(), QmlValue::Number(1.0)));
+                props.push((
+                    "errorString".into(),
+                    QmlValue::String(self.error_string.clone()),
+                ));
+            }
+        }
+        props
+    }
+
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.media.is_some()
+    }
+
+    fn decode_current(&mut self) -> Option<LiveVideoFrame> {
+        if self.last_decoded_position == Some(self.position_ms) {
+            return None;
+        }
+        let pos = self.position_ms;
+        let frame = match self.media.as_mut() {
+            Some(media) => match media.decode_at(pos) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    self.error = 1;
+                    self.error_string = err;
+                    return None;
+                }
+            },
+            None => return None,
+        };
+        self.last_decoded_position = Some(pos);
+        self.frame_seq = self.frame_seq.wrapping_add(1).max(1);
+        let mut frame = frame;
+        frame.sequence = self.frame_seq;
+        self.frame_width = frame.width;
+        self.frame_height = frame.height;
+        if self.frame_slot != 0 {
+            store_live_frame(self.frame_slot, Arc::new(frame.clone()));
+        }
+        Some(frame)
+    }
+
+    fn set_phase(&mut self, phase: PlaybackPhase, props: &mut Vec<(String, QmlValue)>) {
+        if self.phase != phase {
+            self.phase = phase;
+            props.push(("playbackState".into(), QmlValue::Number(phase.qml_state())));
+            props.push((
+                "playing".into(),
+                QmlValue::Bool(phase == PlaybackPhase::Playing),
+            ));
+            props.push((
+                "paused".into(),
+                QmlValue::Bool(phase == PlaybackPhase::Paused),
+            ));
+        }
+    }
+
+    pub(crate) fn play(&mut self) -> Vec<(String, QmlValue)> {
+        let mut props = Vec::new();
+        if self.media.is_none() {
+            return props;
+        }
+        if self.phase == PlaybackPhase::Playing {
+            return props;
+        }
+        if self.phase == PlaybackPhase::Ended
+            || self
+                .duration_ms
+                .is_some_and(|duration| duration > 0 && self.position_ms >= duration)
+        {
+            self.position_ms = 0;
+            self.loop_count = 0;
+            self.last_decoded_position = None;
+            props.push(("position".into(), QmlValue::Number(0.0)));
+            props.push(("loopCount".into(), QmlValue::Number(0.0)));
+        }
+        if self.media_status == 6 {
+            self.media_status = 2;
+            props.push(("mediaStatus".into(), QmlValue::Number(2.0)));
+        }
+        self.set_phase(PlaybackPhase::Playing, &mut props);
+        props
+    }
+
+    pub(crate) fn pause(&mut self) -> Vec<(String, QmlValue)> {
+        let mut props = Vec::new();
+        if self.phase == PlaybackPhase::Playing {
+            self.set_phase(PlaybackPhase::Paused, &mut props);
+        }
+        props
+    }
+
+    pub(crate) fn stop(&mut self) -> Vec<(String, QmlValue)> {
+        let mut props = Vec::new();
+        if self.media.is_none() {
+            return props;
+        }
+        self.position_ms = 0;
+        self.loop_count = 0;
+        self.last_decoded_position = None;
+        if self.media_status == 6 {
+            self.media_status = 2;
+            props.push(("mediaStatus".into(), QmlValue::Number(2.0)));
+        }
+        props.push(("position".into(), QmlValue::Number(0.0)));
+        props.push(("loopCount".into(), QmlValue::Number(0.0)));
+        self.set_phase(PlaybackPhase::Stopped, &mut props);
+        if self.has_video {
+            let _ = self.decode_current();
+        }
+        props
+    }
+
+    pub(crate) fn set_position(&mut self, position_ms: u64) -> Vec<(String, QmlValue)> {
+        let mut props = Vec::new();
+        if self.media.is_none() {
+            return props;
+        }
+        let target = self
+            .duration_ms
+            .map_or(position_ms, |duration| position_ms.min(duration));
+        self.position_ms = target;
+        self.last_decoded_position = None;
+        if self.phase == PlaybackPhase::Ended {
+            self.set_phase(PlaybackPhase::Paused, &mut props);
+        }
+        if self.media_status == 6 {
+            self.media_status = 2;
+            props.push(("mediaStatus".into(), QmlValue::Number(2.0)));
+        }
+        props.push(("position".into(), QmlValue::Number(target as f64)));
+        if self.has_video {
+            let _ = self.decode_current();
+        }
+        props
+    }
+
+    pub(crate) fn tick(&mut self, delta_ms: u64) -> Vec<(String, QmlValue)> {
+        let mut props = Vec::new();
+        if self.phase != PlaybackPhase::Playing || self.media.is_none() {
+            return props;
+        }
+        let rate = if self.playback_rate.is_finite() && self.playback_rate > 0.0 {
+            self.playback_rate
+        } else {
+            0.0
+        };
+        let advance = (delta_ms as f64 * rate).round() as u64;
+        if advance == 0 {
+            return props;
+        }
+        let previous = self.position_ms;
+        let next = self.position_ms.saturating_add(advance);
+        if let Some(duration) = self.duration_ms.filter(|d| *d > 0) {
+            if next >= duration {
+                let crossings = next / duration;
+                let remaining = next % duration;
+                let (loop_count, playing_pos, ended) = if self.loops < 0 {
+                    (
+                        self.loop_count.saturating_add(
+                            i64::try_from(crossings).unwrap_or(i64::MAX),
+                        ),
+                        Some(remaining),
+                        false,
+                    )
+                } else {
+                    let max_loops = self.loops.max(1) as u64;
+                    let completed = self.loop_count.max(0) as u64;
+                    let remaining_loops = max_loops.saturating_sub(completed);
+                    if crossings < remaining_loops {
+                        (
+                            self.loop_count
+                                .saturating_add(i64::try_from(crossings).unwrap_or(i64::MAX)),
+                            Some(remaining),
+                            false,
+                        )
+                    } else {
+                        (self.loop_count, None, true)
+                    }
+                };
+                if loop_count != self.loop_count {
+                    self.loop_count = loop_count;
+                    props.push((
+                        "loopCount".into(),
+                        QmlValue::Number(self.loop_count as f64),
+                    ));
+                }
+                if let Some(pos) = playing_pos {
+                    self.position_ms = pos;
+                    self.last_decoded_position = None;
+                    if self.has_video {
+                        let _ = self.decode_current();
+                    }
+                } else {
+                    self.position_ms = duration;
+                    self.last_decoded_position = None;
+                    self.media_status = 6; // EndOfMedia
+                    props.push(("mediaStatus".into(), QmlValue::Number(6.0)));
+                    self.set_phase(PlaybackPhase::Ended, &mut props);
+                    if self.has_video {
+                        let _ = self.decode_current();
+                    }
+                }
+                let _ = ended;
+            } else {
+                self.position_ms = next;
+                if self.has_video {
+                    let _ = self.decode_current();
+                }
+            }
+        } else {
+            self.position_ms = next;
+            if self.has_video {
+                let _ = self.decode_current();
+            }
+        }
+        if self.position_ms != previous {
+            props.push(("position".into(), QmlValue::Number(self.position_ms as f64)));
+        }
+        props
+    }
+}
+
+pub(crate) struct AnimatedState {
+    pub(crate) source: String,
+    media: Option<LoadedMedia>,
+    pub(crate) frame_count: i64,
+    pub(crate) frame_delays: Vec<u64>,
+    pub(crate) start_times: Vec<u64>,
+    pub(crate) duration_ms: u64,
+    pub(crate) position_ms: f64,
+    pub(crate) playing: bool,
+    pub(crate) paused: bool,
+    pub(crate) loops: i64,
+    pub(crate) speed: f64,
+    pub(crate) current_frame: i64,
+    pub(crate) loop_count: i64,
+    pub(crate) frame_slot: u64,
+    pub(crate) frame_seq: u64,
+    pub(crate) status: i64,
+    pub(crate) error: i64,
+    pub(crate) error_string: String,
+    last_decoded_frame: Option<i64>,
+}
+
+impl AnimatedState {
+    pub(crate) fn new() -> Self {
+        Self {
+            source: String::new(),
+            media: None,
+            frame_count: 0,
+            frame_delays: Vec::new(),
+            start_times: Vec::new(),
+            duration_ms: 0,
+            position_ms: 0.0,
+            playing: true,
+            paused: false,
+            loops: 1,
+            speed: 1.0,
+            current_frame: 0,
+            loop_count: 0,
+            frame_slot: 0,
+            frame_seq: 0,
+            status: 0,
+            error: 0,
+            error_string: String::new(),
+            last_decoded_frame: None,
+        }
+    }
+
+    pub(crate) fn load(&mut self, source: &str, base_dir: Option<&Path>) -> Vec<(String, QmlValue)> {
+        self.source = source.to_string();
+        self.media = None;
+        self.frame_count = 0;
+        self.frame_delays.clear();
+        self.start_times.clear();
+        self.duration_ms = 0;
+        self.position_ms = 0.0;
+        self.current_frame = 0;
+        self.loop_count = 0;
+        self.error = 0;
+        self.error_string.clear();
+        self.last_decoded_frame = None;
+        clear_live_frame_slot(self.frame_slot);
+        let mut props = vec![
+            ("frameCount".into(), QmlValue::Number(0.0)),
+            ("currentFrame".into(), QmlValue::Number(0.0)),
+            ("status".into(), QmlValue::Number(2.0)),
+        ];
+        if source.trim().is_empty() {
+            self.status = 0;
+            props.push(("status".into(), QmlValue::Number(0.0)));
+            return props;
+        }
+        match load_media_source(source, base_dir) {
+            Ok((media, info)) => {
+                let delays = if info.duration_ms.is_none() && !info.has_video {
+                    Vec::new()
+                } else {
+                    probe_frame_delays(
+                        match &media {
+                            LoadedMedia::Test(_) => "",
+                            LoadedMedia::File(file) => &file.input,
+                        },
+                        info.duration_ms,
+                    )
+                };
+                let mut delays = if delays.is_empty() {
+                    vec![info.duration_ms.unwrap_or(0).max(1)]
+                } else {
+                    delays
+                };
+                if info.duration_ms.is_none() && info.width > 0 {
+                    delays = vec![0];
+                }
+                let count = delays.len().max(1) as i64;
+                let mut start = 0u64;
+                let mut starts = Vec::with_capacity(delays.len());
+                for d in &delays {
+                    starts.push(start);
+                    start = start.saturating_add(*d);
+                }
+                self.frame_delays = delays;
+                self.start_times = starts;
+                self.frame_count = count;
+                self.duration_ms = if info.duration_ms.is_none() && self.frame_count <= 1 {
+                    0
+                } else {
+                    start.max(info.duration_ms.unwrap_or(0))
+                };
+                self.current_frame = 0;
+                self.media = Some(media);
+                self.status = 1; // Ready
+                props.push(("frameCount".into(), QmlValue::Number(count as f64)));
+                props.push(("currentFrame".into(), QmlValue::Number(0.0)));
+                props.push(("status".into(), QmlValue::Number(1.0)));
+                let _ = self.decode_current();
+            }
+            Err(err) => {
+                self.status = 3; // Error
+                self.error = 1;
+                self.error_string = err;
+                props.push(("status".into(), QmlValue::Number(3.0)));
+            }
+        }
+        props
+    }
+
+    fn frame_index_at(&self, position_ms: u64) -> i64 {
+        if self.frame_count <= 1 || self.frame_delays.len() <= 1 {
+            return 0;
+        }
+        let total: u64 = self.frame_delays.iter().sum();
+        if total == 0 {
+            return 0;
+        }
+        let pos = position_ms.min(total.saturating_sub(1));
+        let mut index = self.frame_delays.len() - 1;
+        for (i, start) in self.start_times.iter().enumerate() {
+            let end = start.saturating_add(self.frame_delays[i]);
+            if pos < end {
+                index = i;
+                break;
+            }
+        }
+        index as i64
+    }
+
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.media.is_some()
+    }
+
+    fn decode_current(&mut self) -> Option<LiveVideoFrame> {
+        if self.last_decoded_frame == Some(self.current_frame) {
+            return None;
+        }
+        let index = self.current_frame.max(0) as u32;
+        let start = self
+            .start_times
+            .get(self.current_frame.max(0) as usize)
+            .copied()
+            .unwrap_or(0);
+        let frame = match self.media.as_mut() {
+            Some(media) => match media.decode_index(index, start) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    self.error = 1;
+                    self.error_string = err;
+                    return None;
+                }
+            },
+            None => return None,
+        };
+        self.last_decoded_frame = Some(self.current_frame);
+        self.frame_seq = self.frame_seq.wrapping_add(1).max(1);
+        let mut frame = frame;
+        frame.sequence = self.frame_seq;
+        if self.frame_slot != 0 {
+            store_live_frame(self.frame_slot, Arc::new(frame.clone()));
+        }
+        Some(frame)
+    }
+
+    pub(crate) fn tick(&mut self, delta_ms: u64) -> Vec<(String, QmlValue)> {
+        let mut props = Vec::new();
+        if !self.playing || self.paused || self.media.is_none() {
+            return props;
+        }
+        if self.frame_count <= 1 || self.duration_ms == 0 {
+            return props;
+        }
+        let speed = if self.speed.is_finite() && self.speed > 0.0 {
+            self.speed
+        } else {
+            0.0
+        };
+        if speed == 0.0 {
+            return props;
+        }
+        let total = self.duration_ms as f64;
+        let mut next = self.position_ms + delta_ms as f64 * speed;
+        if next >= total && total > 0.0 {
+            let crossings = (next / total).floor() as i64;
+            if self.loops < 0 {
+                self.loop_count = self.loop_count.saturating_add(crossings.max(1));
+                next %= total;
+                props.push(("loopCount".into(), QmlValue::Number(self.loop_count as f64)));
+            } else {
+                let max_loops = self.loops.max(1);
+                let remaining_loops = max_loops.saturating_sub(self.loop_count);
+                if crossings.max(1) < remaining_loops {
+                    self.loop_count = self.loop_count.saturating_add(crossings.max(1));
+                    next %= total;
+                    props.push(("loopCount".into(), QmlValue::Number(self.loop_count as f64)));
+                } else {
+                    next = (total - 0.001).max(0.0);
+                }
+            }
+        }
+        self.position_ms = next.min(total.max(0.0));
+        let new_index = self.frame_index_at(self.position_ms.round() as u64);
+        if new_index != self.current_frame {
+            self.current_frame = new_index;
+            props.push(("currentFrame".into(), QmlValue::Number(new_index as f64)));
+            let _ = self.decode_current();
+        }
+        props
+    }
+
+    pub(crate) fn set_frame(&mut self, frame: i64) -> Vec<(String, QmlValue)> {
+        let mut props = Vec::new();
+        if self.media.is_none() || self.frame_count <= 0 {
+            return props;
+        }
+        let clamped = frame.clamp(0, self.frame_count - 1);
+        let start = self
+            .start_times
+            .get(clamped as usize)
+            .copied()
+            .unwrap_or(0);
+        self.current_frame = clamped;
+        self.position_ms = start as f64;
+        self.last_decoded_frame = None;
+        props.push(("currentFrame".into(), QmlValue::Number(clamped as f64)));
+        let _ = self.decode_current();
+        props
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum MediaRef {
+    None,
+    Object(ObjectId),
+    String(String),
+}
+
+impl MediaRef {
+    pub(crate) fn from_value(value: &QmlValue) -> Self {
+        match value {
+            QmlValue::Object(id) => MediaRef::Object(*id),
+            QmlValue::String(s) if !s.is_empty() => MediaRef::String(s.clone()),
+            QmlValue::Number(n) if *n != 0.0 => MediaRef::String(n.to_string()),
+            _ => MediaRef::None,
+        }
+    }
+}
+
+pub(crate) struct OutputState {
+    pub(crate) frame_slot: u64,
+    pub(crate) source: MediaRef,
+    pub(crate) last_source_seq: u64,
+}
+
+impl OutputState {
+    pub(crate) fn new(frame_slot: u64) -> Self {
+        Self {
+            frame_slot,
+            source: MediaRef::None,
+            last_source_seq: 0,
+        }
+    }
+}
+
+pub(crate) struct RelayState {
+    pub(crate) frame_slot: u64,
+    pub(crate) source: MediaRef,
+    pub(crate) sink: Option<ObjectId>,
+    pub(crate) paused: bool,
+    pub(crate) max_fps: f64,
+    pub(crate) ready: bool,
+    pub(crate) last_source_seq: u64,
+    pub(crate) last_copy_clock: f64,
+}
+
+impl RelayState {
+    pub(crate) fn new(frame_slot: u64) -> Self {
+        Self {
+            frame_slot,
+            source: MediaRef::None,
+            sink: None,
+            paused: false,
+            max_fps: 30.0,
+            ready: false,
+            last_source_seq: 0,
+            last_copy_clock: 0.0,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum MediaEntry {
+    Player(Rc<RefCell<PlayerState>>),
+    Animated(Rc<RefCell<AnimatedState>>),
+    Output(Rc<RefCell<OutputState>>),
+    Relay(Rc<RefCell<RelayState>>),
+}
+
+impl MediaEntry {
+    pub(crate) fn frame_slot(&self) -> u64 {
+        match self {
+            MediaEntry::Player(rc) => rc.borrow().frame_slot,
+            MediaEntry::Animated(rc) => rc.borrow().frame_slot,
+            MediaEntry::Output(rc) => rc.borrow().frame_slot,
+            MediaEntry::Relay(rc) => rc.borrow().frame_slot,
+        }
+    }
+
+    pub(crate) fn source_string(&self) -> Option<String> {
+        match self {
+            MediaEntry::Player(rc) => Some(rc.borrow().source.clone()),
+            MediaEntry::Animated(rc) => Some(rc.borrow().source.clone()),
+            MediaEntry::Output(rc) => match &rc.borrow().source {
+                MediaRef::String(s) => Some(s.clone()),
+                _ => None,
+            },
+            MediaEntry::Relay(rc) => match &rc.borrow().source {
+                MediaRef::String(s) => Some(s.clone()),
+                _ => None,
+            },
+        }
+    }
+}
+
+pub(crate) fn find_frame_slot_by_source(media: &HashMap<ObjectId, MediaEntry>, source: &str) -> Option<u64> {
+    media.values().find_map(|entry| {
+        if matches!(entry, MediaEntry::Player(_) | MediaEntry::Animated(_))
+            && entry.source_string().as_deref() == Some(source)
+        {
+            Some(entry.frame_slot())
+        } else {
+            None
+        }
+    })
+}

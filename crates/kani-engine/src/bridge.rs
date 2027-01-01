@@ -441,6 +441,22 @@ impl<'a> SceneBuilder<'a> {
         node
     }
 
+    fn live_frame_for(&self, object: ObjectId) -> Option<(ImageData, u64)> {
+        let slot = self.read_number(object, "__kaniFrameSlot", 0.0).round() as u64;
+        if slot == 0 {
+            return None;
+        }
+        let frame = kani_runtime::state::live_frame(slot)?;
+        Some((
+            ImageData {
+                width: frame.width,
+                height: frame.height,
+                rgba: frame.rgba.clone(),
+            },
+            frame.sequence,
+        ))
+    }
+
     fn node_kind(&mut self, object: ObjectId, type_name: &str) -> NodeKind {
         match type_name {
             "Rectangle" => {
@@ -479,7 +495,14 @@ impl<'a> SceneBuilder<'a> {
             "AnimatedImage" => {
                 let source = self.read_string(object, "source", "");
                 let fit = self.read_fill_mode(object);
-                if let Some((frame, sequence)) = self.video_frames.get(&source).cloned() {
+                if let Some((frame, sequence)) = self.live_frame_for(object) {
+                    NodeKind::Video {
+                        key: source,
+                        frame: Some(frame),
+                        sequence,
+                        fit,
+                    }
+                } else if let Some((frame, sequence)) = self.video_frames.get(&source).cloned() {
                     NodeKind::Video {
                         key: source,
                         frame: Some(frame),
@@ -501,12 +524,46 @@ impl<'a> SceneBuilder<'a> {
                 let key = if source.is_empty() {
                     format!("video:{object}")
                 } else {
-                    source
+                    source.clone()
                 };
                 let fit = self.read_fill_mode(object);
-                let (frame, sequence) = match self.video_frames.get(&key) {
-                    Some((frame, sequence)) => (Some(frame.clone()), *sequence),
-                    None => (None, 0),
+                let (frame, sequence) = if let Some(live) = self.live_frame_for(object) {
+                    (Some(live.0), live.1)
+                } else {
+                    let lookup = if source.is_empty() { &key } else { &source };
+                    match self.video_frames.get(lookup) {
+                        Some((frame, sequence)) => (Some(frame.clone()), *sequence),
+                        None => (None, 0),
+                    }
+                };
+                NodeKind::Video {
+                    key,
+                    frame,
+                    sequence,
+                    fit,
+                }
+            }
+            "VideoOutput" | "VideoFrameRelay" => {
+                let source = self.read_string(object, "source", "");
+                let prefix = if type_name == "VideoFrameRelay" {
+                    "video-relay"
+                } else {
+                    "video-output"
+                };
+                let key = if source.is_empty() {
+                    format!("{prefix}:{object}")
+                } else {
+                    source.clone()
+                };
+                let fit = self.read_fill_mode(object);
+                let (frame, sequence) = if let Some(live) = self.live_frame_for(object) {
+                    (Some(live.0), live.1)
+                } else {
+                    let lookup = if source.is_empty() { &key } else { &source };
+                    match self.video_frames.get(lookup) {
+                        Some((frame, sequence)) => (Some(frame.clone()), *sequence),
+                        None => (None, 0),
+                    }
                 };
                 NodeKind::Video {
                     key,
@@ -1154,7 +1211,6 @@ fn is_non_visual_type(type_name: &str) -> bool {
             | "PathQuad"
             | "layer"
             | "MediaPlayer"
-            | "VideoOutput"
             | "Canvas"
     )
 }

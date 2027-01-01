@@ -772,6 +772,165 @@ pub fn register_qtquick_types(engine: &mut Engine) {
             ("ready", PropertyKind::Bool, QmlValue::Bool(false)),
         ],
     );
+    // Extended multimedia properties, signals and methods.
+    with_props(
+        engine,
+        "Video",
+        &[
+            ("source", PropertyKind::String, QmlValue::String(String::new())),
+            ("fillMode", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("loops", PropertyKind::Int, QmlValue::Number(1.0)),
+            ("muted", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("autoPlay", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("playing", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("volume", PropertyKind::Real, QmlValue::Number(1.0)),
+            ("paused", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("position", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("duration", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("playbackState", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("mediaStatus", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("status", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("error", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("errorString", PropertyKind::String, QmlValue::String(String::new())),
+            ("hasVideo", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("hasAudio", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("playbackRate", PropertyKind::Real, QmlValue::Number(1.0)),
+            ("loopCount", PropertyKind::Int, QmlValue::Number(0.0)),
+        ],
+    );
+    with_props(
+        engine,
+        "AnimatedImage",
+        &[
+            ("paused", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("status", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("source", PropertyKind::String, QmlValue::String(String::new())),
+            ("playing", PropertyKind::Bool, QmlValue::Bool(true)),
+            ("loops", PropertyKind::Int, QmlValue::Number(1.0)),
+            ("speed", PropertyKind::Real, QmlValue::Number(1.0)),
+            ("currentFrame", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("frameCount", PropertyKind::Int, QmlValue::Number(0.0)),
+        ],
+    );
+    with_props(
+        engine,
+        "MediaPlayer",
+        &[
+            ("playbackRate", PropertyKind::Real, QmlValue::Number(1.0)),
+            ("loopCount", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("status", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("paused", PropertyKind::Bool, QmlValue::Bool(false)),
+        ],
+    );
+    with_props(
+        engine,
+        "VideoOutput",
+        &[
+            ("source", PropertyKind::Var, QmlValue::Undefined),
+            ("orientation", PropertyKind::Int, QmlValue::Number(0.0)),
+        ],
+    );
+    with_props(
+        engine,
+        "VideoFrameRelay",
+        &[
+            ("source", PropertyKind::Var, QmlValue::Undefined),
+            ("sink", PropertyKind::Var, QmlValue::Undefined),
+            ("paused", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("maxFps", PropertyKind::Real, QmlValue::Number(30.0)),
+            ("ready", PropertyKind::Bool, QmlValue::Bool(false)),
+        ],
+    );
+    for type_name in ["MediaPlayer", "Video"] {
+        mutate_type(engine, type_name, |meta| {
+            for (signal, params) in [
+                ("positionChanged", vec![]),
+                ("durationChanged", vec![]),
+                ("mediaStatusChanged", vec![]),
+                ("playbackStateChanged", vec![]),
+                ("errorOccurred", vec!["error", "errorString"]),
+                ("errorChanged", vec![]),
+                ("sourceChanged", vec![]),
+                ("playingChanged", vec![]),
+                ("pausedChanged", vec![]),
+                ("hasVideoChanged", vec![]),
+                ("hasAudioChanged", vec![]),
+                ("loopsChanged", vec![]),
+                ("loopCountChanged", vec![]),
+                ("volumeChanged", vec![]),
+                ("mutedChanged", vec![]),
+                ("playbackRateChanged", vec![]),
+                ("statusChanged", vec![]),
+                ("frameChanged", vec![]),
+            ] {
+                if !meta.signals.iter().any(|s| s.name == signal) {
+                    meta.signals.push(qml_runtime::SignalMeta {
+                        name: signal.into(),
+                        params: params.into_iter().map(str::to_string).collect(),
+                    });
+                }
+            }
+            for (method, params) in [
+                ("play", vec![]),
+                ("pause", vec![]),
+                ("stop", vec![]),
+                ("setPosition", vec!["position"]),
+                ("seek", vec!["offset"]),
+                ("togglePlayback", vec![]),
+            ] {
+                if !meta.methods.iter().any(|m| m.name == method) {
+                    meta.methods.push(qml_runtime::MethodMeta {
+                        name: method.into(),
+                        params: params.into_iter().map(str::to_string).collect(),
+                        description: String::new(),
+                    });
+                }
+            }
+        });
+    }
+    mutate_type(engine, "AnimatedImage", |meta| {
+        for (signal, params) in [
+            ("currentFrameChanged", vec![]),
+            ("frameCountChanged", vec![]),
+            ("playingChanged", vec![]),
+            ("pausedChanged", vec![]),
+            ("loopsChanged", vec![]),
+            ("statusChanged", vec![]),
+            ("frameChanged", vec![]),
+            ("loopCountChanged", vec![]),
+        ] {
+            if !meta.signals.iter().any(|s| s.name == signal) {
+                meta.signals.push(qml_runtime::SignalMeta {
+                    name: signal.into(),
+                    params: params.into_iter().map(str::to_string).collect(),
+                });
+            }
+        }
+    });
+    mutate_type(engine, "VideoOutput", |meta| {
+        for (signal, params) in [("frameChanged", vec![]), ("sourceChanged", vec![])] {
+            if !meta.signals.iter().any(|s| s.name == signal) {
+                meta.signals.push(qml_runtime::SignalMeta {
+                    name: signal.into(),
+                    params: params.into_iter().map(str::to_string).collect(),
+                });
+            }
+        }
+    });
+    mutate_type(engine, "VideoFrameRelay", |meta| {
+        for (signal, params) in [
+            ("readyChanged", vec![]),
+            ("frameChanged", vec![]),
+            ("sourceChanged", vec![]),
+        ] {
+            if !meta.signals.iter().any(|s| s.name == signal) {
+                meta.signals.push(qml_runtime::SignalMeta {
+                    name: signal.into(),
+                    params: params.into_iter().map(str::to_string).collect(),
+                });
+            }
+        }
+    });
     for name in ["Gradient", "LinearGradient", "RadialGradient"] {
         with_props(
             engine,
@@ -2440,8 +2599,9 @@ pub(crate) fn register_qtquick_metric_hooks(engine: &mut Engine, shared: SharedS
         );
     });
 
+    let shared_for_fonts = shared.clone();
     engine.register_native_factory("FontLoader", move |engine, object| {
-        let shared = shared.clone();
+        let shared = shared_for_fonts.clone();
         engine.register_native_property_listener(
             object,
             "source",
@@ -2452,6 +2612,735 @@ pub(crate) fn register_qtquick_metric_hooks(engine: &mut Engine, shared: SharedS
                 let _ = engine.set_property(object, "name", QmlValue::String(name));
             },
         );
+    });
+
+    register_media_hooks(engine, shared);
+}
+
+fn media_base_dir(engine: &Engine) -> Option<PathBuf> {
+    engine
+        .current_base_dir()
+        .or_else(|| engine.shell_root().map(Path::to_path_buf))
+}
+
+fn media_number(value: &QmlValue) -> f64 {
+    match value {
+        QmlValue::Number(n) => *n,
+        QmlValue::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        QmlValue::String(s) => s.trim().parse().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn media_bool(value: &QmlValue) -> bool {
+    match value {
+        QmlValue::Bool(b) => *b,
+        QmlValue::Number(n) => *n != 0.0,
+        QmlValue::String(s) => !s.is_empty() && s != "false" && s != "0",
+        _ => false,
+    }
+}
+
+fn media_apply_props(engine: &mut Engine, object: ObjectId, updates: &[(String, QmlValue)]) {
+    for (name, value) in updates {
+        let current = engine.get_property(object, name).ok();
+        if current.as_ref() != Some(value) {
+            let _ = engine.set_property(object, name, value.clone());
+        }
+    }
+}
+
+fn media_error_args(code: i64, message: &str) -> Vec<QmlValue> {
+    vec![
+        QmlValue::Number(code as f64),
+        QmlValue::String(message.to_string()),
+    ]
+}
+
+fn player_source_hook(
+    engine: &mut Engine,
+    object: ObjectId,
+    rc: &std::rc::Rc<std::cell::RefCell<crate::state::PlayerState>>,
+    source: &str,
+) {
+    let base_dir = media_base_dir(engine);
+    let (updates, error) = {
+        let mut state = rc.borrow_mut();
+        let old_error = state.error;
+        let updates = state.load(source, base_dir.as_deref());
+        let error = if state.error != old_error {
+            Some((state.error, state.error_string.clone()))
+        } else {
+            None
+        };
+        (updates, error)
+    };
+    media_apply_props(engine, object, &updates);
+    if let Some((code, message)) = error {
+        let _ = engine.emit_signal_now(object, "errorOccurred", media_error_args(code, &message));
+    }
+}
+
+fn player_action<F>(
+    engine: &mut Engine,
+    object: ObjectId,
+    rc: &std::rc::Rc<std::cell::RefCell<crate::state::PlayerState>>,
+    action: F,
+) where
+    F: FnOnce(&mut crate::state::PlayerState) -> Vec<(String, QmlValue)>,
+{
+    let (updates, error) = {
+        let mut state = rc.borrow_mut();
+        let old_error = state.error;
+        let updates = action(&mut state);
+        let error = if state.error != old_error {
+            Some((state.error, state.error_string.clone()))
+        } else {
+            None
+        };
+        (updates, error)
+    };
+    media_apply_props(engine, object, &updates);
+    if let Some((code, message)) = error {
+        let _ = engine.emit_signal_now(object, "errorOccurred", media_error_args(code, &message));
+    }
+}
+
+fn animated_action<F>(
+    engine: &mut Engine,
+    object: ObjectId,
+    rc: &std::rc::Rc<std::cell::RefCell<crate::state::AnimatedState>>,
+    action: F,
+) where
+    F: FnOnce(&mut crate::state::AnimatedState) -> Vec<(String, QmlValue)>,
+{
+    let updates = {
+        let mut state = rc.borrow_mut();
+        action(&mut state)
+    };
+    media_apply_props(engine, object, &updates);
+}
+
+fn register_player_methods(
+    engine: &mut Engine,
+    object: ObjectId,
+    rc: &std::rc::Rc<std::cell::RefCell<crate::state::PlayerState>>,
+) {
+    for method in ["play", "pause", "stop", "togglePlayback"] {
+        let rc = rc.clone();
+        engine.register_native_method(object, method, move |engine, object, _args| {
+            match method {
+                "play" => player_action(engine, object, &rc, |state| state.play()),
+                "pause" => player_action(engine, object, &rc, |state| state.pause()),
+                "stop" => player_action(engine, object, &rc, |state| state.stop()),
+                "togglePlayback" => player_action(engine, object, &rc, |state| {
+                    if state.phase == crate::state::PlaybackPhase::Playing {
+                        state.pause()
+                    } else {
+                        state.play()
+                    }
+                }),
+                _ => {}
+            }
+            Ok(QmlValue::Undefined)
+        });
+    }
+    {
+        let rc = rc.clone();
+        engine.register_native_method(object, "setPosition", move |engine, object, args| {
+            let position = args.first().map(media_number).unwrap_or(0.0).max(0.0) as u64;
+            player_action(engine, object, &rc, |state| state.set_position(position));
+            Ok(QmlValue::Undefined)
+        });
+    }
+    {
+        let rc = rc.clone();
+        engine.register_native_method(object, "seek", move |engine, object, args| {
+            let offset = args.first().map(media_number).unwrap_or(0.0);
+            player_action(engine, object, &rc, |state| {
+                let current = state.position_ms as f64;
+                let target = (current + offset).max(0.0) as u64;
+                state.set_position(target)
+            });
+            Ok(QmlValue::Undefined)
+        });
+    }
+}
+
+fn register_player_object(
+    engine: &mut Engine,
+    object: ObjectId,
+    shared: SharedState,
+    is_video_item: bool,
+) {
+    use crate::state::{MediaEntry, PlayerState};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let slot = crate::state::alloc_live_frame_slot();
+    let mut state = PlayerState::new();
+    let _ = is_video_item;
+    state.frame_slot = slot;
+    let rc = Rc::new(RefCell::new(state));
+    shared.borrow_mut().media.insert(object, MediaEntry::Player(rc.clone()));
+
+    engine.add_native_property(
+        object,
+        "__kaniFrameSlot",
+        PropertyKind::Int,
+        QmlValue::Number(slot as f64),
+        true,
+    );
+    let _ = engine.set_property(object, "__kaniFrameSlot", QmlValue::Number(slot as f64));
+
+    // Source.
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "source", move |engine, object, _name, value| {
+            let source = value.to_js_string();
+            player_source_hook(engine, object, &rc, &source);
+            register_player_methods(engine, object, &rc);
+        });
+    }
+    // autoPlay.
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "autoPlay", move |engine, object, _name, value| {
+            let auto = media_bool(value);
+            let play = {
+                let mut state = rc.borrow_mut();
+                state.auto_play = auto;
+                auto && state.is_loaded()
+            };
+            if play {
+                player_action(engine, object, &rc, |state| state.play());
+            }
+        });
+    }
+    // loops (loops < 0 = Infinite).
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "loops", move |_engine, _object, _name, value| {
+            rc.borrow_mut().loops = media_number(value).round() as i64;
+        });
+    }
+    // playbackRate.
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "playbackRate", move |_engine, _object, _name, value| {
+            let rate = media_number(value);
+            rc.borrow_mut().playback_rate = if rate.is_finite() && rate > 0.0 { rate } else { 0.0 };
+        });
+    }
+    // volume.
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "volume", move |_engine, _object, _name, value| {
+            let volume = media_number(value);
+            rc.borrow_mut().volume = if volume.is_finite() { volume.clamp(0.0, 1.0) as f32 } else { 0.0 };
+        });
+    }
+    // muted.
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "muted", move |_engine, _object, _name, value| {
+            rc.borrow_mut().muted = media_bool(value);
+        });
+    }
+    // playing.
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "playing", move |engine, object, _name, value| {
+            let want_play = media_bool(value);
+            let should_play = {
+                let state = rc.borrow();
+                want_play && state.phase != crate::state::PlaybackPhase::Playing && state.is_loaded()
+            };
+            let should_pause = {
+                let state = rc.borrow();
+                !want_play && state.phase == crate::state::PlaybackPhase::Playing
+            };
+            if should_play {
+                player_action(engine, object, &rc, |state| state.play());
+            } else if should_pause {
+                player_action(engine, object, &rc, |state| state.pause());
+            }
+        });
+    }
+    // paused.
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "paused", move |engine, object, _name, value| {
+            let want_pause = media_bool(value);
+            let should_pause = {
+                let state = rc.borrow();
+                want_pause && state.phase == crate::state::PlaybackPhase::Playing
+            };
+            let should_resume = {
+                let state = rc.borrow();
+                !want_pause && state.phase == crate::state::PlaybackPhase::Paused
+            };
+            if should_pause {
+                player_action(engine, object, &rc, |state| state.pause());
+            } else if should_resume {
+                player_action(engine, object, &rc, |state| state.play());
+            }
+        });
+    }
+    // videoOutput link.
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "videoOutput", move |_engine, _object, _name, value| {
+            rc.borrow_mut().video_output = match value {
+                QmlValue::Object(id) => Some(*id),
+                _ => None,
+            };
+        });
+    }
+    // Methods (also refreshed by the flush hook because service factories
+    // install no-op stubs on MediaPlayer later during runtime construction).
+    register_player_methods(engine, object, &rc);
+    // Cleanup on destroy/reload.
+    {
+        let shared = shared.clone();
+        engine.register_native_destroy_hook(object, move |_engine, _object| {
+            crate::state::clear_live_frame_slot(slot);
+            shared.borrow_mut().media.remove(&object);
+        });
+    }
+}
+
+fn register_animated_object(engine: &mut Engine, object: ObjectId, shared: SharedState) {
+    use crate::state::{AnimatedState, MediaEntry};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let slot = crate::state::alloc_live_frame_slot();
+    let mut state = AnimatedState::new();
+    state.frame_slot = slot;
+    let rc = Rc::new(RefCell::new(state));
+    shared.borrow_mut().media.insert(object, MediaEntry::Animated(rc.clone()));
+    engine.add_native_property(
+        object,
+        "__kaniFrameSlot",
+        PropertyKind::Int,
+        QmlValue::Number(slot as f64),
+        true,
+    );
+    let _ = engine.set_property(object, "__kaniFrameSlot", QmlValue::Number(slot as f64));
+
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "source", move |engine, object, _name, value| {
+            let source = value.to_js_string();
+            let base_dir = media_base_dir(engine);
+            let updates = rc.borrow_mut().load(&source, base_dir.as_deref());
+            media_apply_props(engine, object, &updates);
+        });
+    }
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "playing", move |_engine, _object, _name, value| {
+            rc.borrow_mut().playing = media_bool(value);
+        });
+    }
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "paused", move |_engine, _object, _name, value| {
+            rc.borrow_mut().paused = media_bool(value);
+        });
+    }
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "loops", move |_engine, _object, _name, value| {
+            rc.borrow_mut().loops = media_number(value).round() as i64;
+        });
+    }
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "speed", move |_engine, _object, _name, value| {
+            let speed = media_number(value);
+            rc.borrow_mut().speed = if speed.is_finite() && speed > 0.0 { speed } else { 0.0 };
+        });
+    }
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "currentFrame", move |engine, object, _name, value| {
+            let frame = media_number(value).round() as i64;
+            let should_set = {
+                let state = rc.borrow();
+                state.is_loaded() && state.current_frame != frame
+            };
+            if should_set {
+                animated_action(engine, object, &rc, |state| state.set_frame(frame));
+            }
+        });
+    }
+    {
+        let shared = shared.clone();
+        engine.register_native_destroy_hook(object, move |_engine, _object| {
+            crate::state::clear_live_frame_slot(slot);
+            shared.borrow_mut().media.remove(&object);
+        });
+    }
+}
+
+fn register_output_object(engine: &mut Engine, object: ObjectId, shared: SharedState) {
+    use crate::state::{MediaEntry, OutputState};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let slot = crate::state::alloc_live_frame_slot();
+    let rc = Rc::new(RefCell::new(OutputState::new(slot)));
+    shared.borrow_mut().media.insert(object, MediaEntry::Output(rc.clone()));
+    engine.add_native_property(
+        object,
+        "__kaniFrameSlot",
+        PropertyKind::Int,
+        QmlValue::Number(slot as f64),
+        true,
+    );
+    let _ = engine.set_property(object, "__kaniFrameSlot", QmlValue::Number(slot as f64));
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "source", move |_engine, _object, _name, value| {
+            rc.borrow_mut().source = crate::state::MediaRef::from_value(value);
+        });
+    }
+    // Optional direct source string support also loads through a linked player
+    // only when a matching player exists; otherwise leave the sink empty.
+    {
+        let shared = shared.clone();
+        engine.register_native_destroy_hook(object, move |_engine, _object| {
+            crate::state::clear_live_frame_slot(slot);
+            shared.borrow_mut().media.remove(&object);
+        });
+    }
+}
+
+fn register_relay_object(engine: &mut Engine, object: ObjectId, shared: SharedState) {
+    use crate::state::{MediaEntry, RelayState};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let slot = crate::state::alloc_live_frame_slot();
+    let rc = Rc::new(RefCell::new(RelayState::new(slot)));
+    shared.borrow_mut().media.insert(object, MediaEntry::Relay(rc.clone()));
+    engine.add_native_property(
+        object,
+        "__kaniFrameSlot",
+        PropertyKind::Int,
+        QmlValue::Number(slot as f64),
+        true,
+    );
+    let _ = engine.set_property(object, "__kaniFrameSlot", QmlValue::Number(slot as f64));
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "source", move |_engine, _object, _name, value| {
+            rc.borrow_mut().source = crate::state::MediaRef::from_value(value);
+        });
+    }
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "sink", move |_engine, _object, _name, value| {
+            rc.borrow_mut().sink = match value {
+                QmlValue::Object(id) => Some(*id),
+                _ => None,
+            };
+        });
+    }
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "paused", move |_engine, _object, _name, value| {
+            rc.borrow_mut().paused = media_bool(value);
+        });
+    }
+    {
+        let rc = rc.clone();
+        engine.register_native_property_listener(object, "maxFps", move |_engine, _object, _name, value| {
+            let fps = media_number(value);
+            rc.borrow_mut().max_fps = if fps.is_finite() && fps > 0.0 { fps } else { 0.0 };
+        });
+    }
+    {
+        let shared = shared.clone();
+        engine.register_native_destroy_hook(object, move |_engine, _object| {
+            crate::state::clear_live_frame_slot(slot);
+            shared.borrow_mut().media.remove(&object);
+        });
+    }
+}
+
+fn register_media_hooks(engine: &mut Engine, shared: SharedState) {
+    for type_name in ["MediaPlayer", "Video"] {
+        let shared = shared.clone();
+        engine.register_native_factory(type_name, move |engine, object| {
+            let is_video_item = engine.type_name(object) == Some("Video");
+            register_player_object(engine, object, shared.clone(), is_video_item);
+        });
+    }
+    {
+        let shared = shared.clone();
+        engine.register_native_factory("AnimatedImage", move |engine, object| {
+            register_animated_object(engine, object, shared.clone());
+        });
+    }
+    {
+        let shared = shared.clone();
+        engine.register_native_factory("VideoOutput", move |engine, object| {
+            register_output_object(engine, object, shared.clone());
+        });
+    }
+    {
+        let shared = shared.clone();
+        engine.register_native_factory("VideoFrameRelay", move |engine, object| {
+            register_relay_object(engine, object, shared.clone());
+        });
+    }
+
+    // Advance all media objects once per flush when the engine clock advanced
+    // (Engine::tick always ends with a flush).
+    engine.register_native_flush_hook(move |engine| {
+        use crate::state::MediaEntry;
+        use std::cell::Cell;
+        thread_local! {
+            static IN_HOOK: Cell<bool> = const { Cell::new(false) };
+        }
+        if IN_HOOK.with(|flag| flag.get()) {
+            return;
+        }
+        IN_HOOK.with(|flag| flag.set(true));
+
+        let clock = engine.clock_ms();
+        let (delta, entries, slot_map) = {
+            let mut shared_state = shared.borrow_mut();
+            let delta = if !shared_state.media_has_clock {
+                shared_state.media_has_clock = true;
+                shared_state.media_last_clock_ms = clock;
+                0u64
+            } else {
+                let dt = (clock - shared_state.media_last_clock_ms).max(0.0);
+                shared_state.media_last_clock_ms = clock;
+                dt.round() as u64
+            };
+            let entries: Vec<(ObjectId, MediaEntry)> = shared_state
+                .media
+                .iter()
+                .map(|(id, entry)| (*id, entry.clone()))
+                .collect();
+            let slot_map: std::collections::HashMap<ObjectId, u64> = entries
+                .iter()
+                .map(|(id, entry)| (*id, entry.frame_slot()))
+                .collect();
+            (delta, entries, slot_map)
+        };
+
+        // Phase 1: advance players/animated images and apply their property updates.
+        let mut player_links: Vec<(u64, Option<ObjectId>)> = Vec::new();
+        for (object, entry) in &entries {
+            match entry {
+                MediaEntry::Player(rc) => {
+                    register_player_methods(engine, *object, rc);
+                    let (updates, error, link) = {
+                        let mut state = rc.borrow_mut();
+                        let old_error = state.error;
+                        let updates = if delta > 0 {
+                            state.tick(delta)
+                        } else {
+                            Vec::new()
+                        };
+                        let error = if state.error != old_error {
+                            Some((state.error, state.error_string.clone()))
+                        } else {
+                            None
+                        };
+                        let link = (state.frame_slot, state.video_output);
+                        (updates, error, link)
+                    };
+                    player_links.push(link);
+                    media_apply_props(engine, *object, &updates);
+                    if let Some((code, message)) = error {
+                        let _ = engine.emit_signal_now(
+                            *object,
+                            "errorOccurred",
+                            media_error_args(code, &message),
+                        );
+                    }
+                }
+                MediaEntry::Animated(rc) => {
+                    let updates = {
+                        let mut state = rc.borrow_mut();
+                        if delta > 0 {
+                            state.tick(delta)
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    media_apply_props(engine, *object, &updates);
+                }
+                _ => {}
+            }
+        }
+
+        // Phase 2: propagate frames to players' videoOutput targets and
+        // resolved VideoOutput/VideoFrameRelay sources.
+        let mut frame_changed: Vec<ObjectId> = Vec::new();
+        for (player_slot, target) in &player_links {
+            let Some(target_obj) = target else { continue };
+            let Some(target_slot) = slot_map.get(target_obj) else { continue };
+            if let Some(frame) = crate::state::live_frame(*player_slot) {
+                let seq = frame.sequence;
+                let already = entries.iter().find_map(|(id, entry)| {
+                    if id == target_obj {
+                        match entry {
+                            MediaEntry::Output(rc) => Some(rc.borrow().last_source_seq == seq),
+                            MediaEntry::Relay(rc) => Some(rc.borrow().last_source_seq == seq),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }).unwrap_or(false);
+                if already {
+                    continue;
+                }
+                let width = frame.width;
+                let height = frame.height;
+                crate::state::store_live_frame(*target_slot, frame);
+                for (id, entry) in &entries {
+                    if id != target_obj {
+                        continue;
+                    }
+                    match entry {
+                        MediaEntry::Output(rc) => rc.borrow_mut().last_source_seq = seq,
+                        MediaEntry::Relay(rc) => {
+                            let mut state = rc.borrow_mut();
+                            state.last_source_seq = seq;
+                            state.ready = true;
+                        }
+                        _ => {}
+                    }
+                }
+                frame_changed.push(*target_obj);
+                let mut sink = std::collections::BTreeMap::new();
+                sink.insert("ready".into(), QmlValue::Bool(true));
+                sink.insert("width".into(), QmlValue::Number(width as f64));
+                sink.insert("height".into(), QmlValue::Number(height as f64));
+                let _ = engine.set_property(*target_obj, "videoSink", QmlValue::Map(sink));
+            } else if crate::state::live_frame(*target_slot).is_some() {
+                crate::state::clear_live_frame_slot(*target_slot);
+                let _ = engine.set_property(*target_obj, "videoSink", QmlValue::Undefined);
+            }
+        }
+        for (object, entry) in &entries {
+            match entry {
+                MediaEntry::Output(rc) => {
+                    let (source, slot, last_seq) = {
+                        let state = rc.borrow();
+                        (state.source.clone(), state.frame_slot, state.last_source_seq)
+                    };
+                    let source_slot = match &source {
+                        crate::state::MediaRef::Object(id) => slot_map.get(id).copied(),
+                        crate::state::MediaRef::String(source) => {
+                            crate::state::find_frame_slot_by_source(
+                                &shared.borrow().media,
+                                source,
+                            )
+                        }
+                        crate::state::MediaRef::None => None,
+                    };
+                    let Some(source_slot) = source_slot else { continue };
+                    if source_slot == slot {
+                        continue;
+                    }
+                    if let Some(frame) = crate::state::live_frame(source_slot) {
+                        if frame.sequence != last_seq {
+                            let seq = frame.sequence;
+                            crate::state::store_live_frame(slot, frame);
+                            rc.borrow_mut().last_source_seq = seq;
+                            frame_changed.push(*object);
+                        }
+                    }
+                }
+                MediaEntry::Relay(rc) => {
+                    let (source, slot, sink, paused, max_fps, last_seq, last_clock, ready) = {
+                        let state = rc.borrow();
+                        (
+                            state.source.clone(),
+                            state.frame_slot,
+                            state.sink,
+                            state.paused,
+                            state.max_fps,
+                            state.last_source_seq,
+                            state.last_copy_clock,
+                            state.ready,
+                        )
+                    };
+                    if paused {
+                        continue;
+                    }
+                    let source_slot = match &source {
+                        crate::state::MediaRef::Object(id) => slot_map.get(id).copied(),
+                        crate::state::MediaRef::String(source) => {
+                            crate::state::find_frame_slot_by_source(
+                                &shared.borrow().media,
+                                source,
+                            )
+                        }
+                        crate::state::MediaRef::None => None,
+                    };
+                    let Some(source_slot) = source_slot else { continue };
+                    if source_slot == slot {
+                        continue;
+                    }
+                    if let Some(frame) = crate::state::live_frame(source_slot) {
+                        let seq_changed = frame.sequence != last_seq;
+                        let interval_ms = if max_fps > 0.0 { 1000.0 / max_fps } else { 0.0 };
+                        let due = !ready
+                            || last_clock == 0.0
+                            || interval_ms <= 0.0
+                            || clock - last_clock >= interval_ms - 0.001;
+                        if seq_changed && due {
+                            let seq = frame.sequence;
+                            crate::state::store_live_frame(slot, frame.clone());
+                            if let Some(sink_obj) = sink {
+                                if let Some(sink_slot) = slot_map.get(&sink_obj) {
+                                    crate::state::store_live_frame(*sink_slot, frame);
+                                }
+                            }
+                            {
+                                let mut state = rc.borrow_mut();
+                                state.last_source_seq = seq;
+                                state.last_copy_clock = clock;
+                                state.ready = true;
+                            }
+                            if !ready {
+                                let _ = engine.set_property(*object, "ready", QmlValue::Bool(true));
+                            }
+                            frame_changed.push(*object);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Deduplicate and emit frameChanged once per object. Only emit for
+        // objects that actually have a frame slot.
+        frame_changed.sort();
+        frame_changed.dedup();
+        for object in frame_changed {
+            if engine.get_property(object, "__kaniFrameSlot").is_ok() {
+                let _ = engine.emit_signal_now(object, "frameChanged", Vec::new());
+            }
+        }
+
+        IN_HOOK.with(|flag| flag.set(false));
     });
 }
 

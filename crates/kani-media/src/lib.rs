@@ -32,7 +32,8 @@ mod transport;
 pub use ffmpeg::{FfmpegCliBackend, ffmpeg_tools_available, parse_ffprobe_flat, tools_available};
 pub use hub::{
     BackendKind, CacheConfig, FrameFormat, HubStats, MediaHub, MediaSource, PixelFormat,
-    RawPixelFormat, SourceId, convert_to_rgba8, frame_format, validate_frame,
+    RawPixelFormat, SourceId, convert_nv12_to_rgba, convert_to_rgba8, convert_yuv420p_to_rgba,
+    frame_format, validate_frame,
 };
 pub use image::{
     AnimatedImageBackend, ImageFormatKind, is_supported_image_bytes, is_supported_image_path,

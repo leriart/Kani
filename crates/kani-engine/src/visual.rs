@@ -76,10 +76,18 @@ pub fn register_visual_types(engine: &mut Engine) {
     engine.register_type(image_base("Image"));
     let animated = image_base("AnimatedImage")
         .with_property("playing", PropertyKind::Bool, QmlValue::Bool(true))
-        .with_property("loops", PropertyKind::Int, QmlValue::Number(0.0))
+        .with_property("paused", PropertyKind::Bool, QmlValue::Bool(false))
+        .with_property("loops", PropertyKind::Int, QmlValue::Number(1.0))
         .with_property("speed", PropertyKind::Real, QmlValue::Number(1.0))
         .with_property("currentFrame", PropertyKind::Int, QmlValue::Number(0.0))
-        .with_property("frameCount", PropertyKind::Int, QmlValue::Number(0.0));
+        .with_property("frameCount", PropertyKind::Int, QmlValue::Number(0.0))
+        .with_signal("currentFrameChanged", &[])
+        .with_signal("frameCountChanged", &[])
+        .with_signal("playingChanged", &[])
+        .with_signal("pausedChanged", &[])
+        .with_signal("loopsChanged", &[])
+        .with_signal("statusChanged", &[])
+        .with_signal("frameChanged", &[]);
     engine.register_type(animated);
 
     let shader = visual_base(TypeMetadata::new("ShaderEffect"))
@@ -237,46 +245,109 @@ pub fn register_visual_types(engine: &mut Engine) {
     engine.register_type(multi_effect);
 
     // ---- Multimedia placeholders -----------------------------------------
-    let video = visual_base(TypeMetadata::new("Video"))
-        .with_property("source", PropertyKind::String, QmlValue::String(String::new()))
-        .with_property("fillMode", PropertyKind::Int, QmlValue::Number(0.0))
-        .with_property("loops", PropertyKind::Int, QmlValue::Number(0.0))
-        .with_property("muted", PropertyKind::Bool, QmlValue::Bool(false))
-        .with_property("autoPlay", PropertyKind::Bool, QmlValue::Bool(false))
-        .with_property("playing", PropertyKind::Bool, QmlValue::Bool(false))
-        .with_property("volume", PropertyKind::Real, QmlValue::Number(1.0));
+    let media_signals: &[(&str, &[&str])] = &[
+        ("positionChanged", &[]),
+        ("durationChanged", &[]),
+        ("mediaStatusChanged", &[]),
+        ("playbackStateChanged", &[]),
+        ("errorOccurred", &["error", "errorString"]),
+        ("errorChanged", &[]),
+        ("playingChanged", &[]),
+        ("pausedChanged", &[]),
+        ("hasVideoChanged", &[]),
+        ("hasAudioChanged", &[]),
+        ("loopsChanged", &[]),
+        ("loopCountChanged", &[]),
+        ("volumeChanged", &[]),
+        ("mutedChanged", &[]),
+        ("playbackRateChanged", &[]),
+        ("statusChanged", &[]),
+        ("frameChanged", &[]),
+    ];
+    let add_media_signals = |mut meta: TypeMetadata| {
+        for (signal, params) in media_signals {
+            meta = meta.with_signal(*signal, params);
+        }
+        meta
+    };
+    let add_media_methods = |meta: TypeMetadata| {
+        meta.with_method("play", &[], "Start playback")
+            .with_method("pause", &[], "Pause playback")
+            .with_method("stop", &[], "Stop playback")
+            .with_method("setPosition", &["position"], "Seek to an absolute position")
+            .with_method("seek", &["offset"], "Seek by a relative offset")
+            .with_method("togglePlayback", &[], "Toggle play/pause")
+    };
+
+    let video = add_media_methods(add_media_signals(
+        visual_base(TypeMetadata::new("Video"))
+            .with_property("source", PropertyKind::String, QmlValue::String(String::new()))
+            .with_property("fillMode", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_property("loops", PropertyKind::Int, QmlValue::Number(1.0))
+            .with_property("muted", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("autoPlay", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("playing", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("paused", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("volume", PropertyKind::Real, QmlValue::Number(1.0))
+            .with_property("position", PropertyKind::Real, QmlValue::Number(0.0))
+            .with_property("duration", PropertyKind::Real, QmlValue::Number(0.0))
+            .with_property("playbackState", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_property("mediaStatus", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_property("status", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_property("error", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_property("errorString", PropertyKind::String, QmlValue::String(String::new()))
+            .with_property("hasVideo", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("hasAudio", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("playbackRate", PropertyKind::Real, QmlValue::Number(1.0))
+            .with_property("loopCount", PropertyKind::Int, QmlValue::Number(0.0)),
+    ));
     engine.register_type(video);
 
     let video_output = visual_base(TypeMetadata::new("VideoOutput"))
         .with_property("fillMode", PropertyKind::Int, QmlValue::Number(0.0))
+        .with_property("source", PropertyKind::Var, QmlValue::Null)
         .with_property("sourceRect", PropertyKind::Var, QmlValue::Null)
-        .with_property("orientation", PropertyKind::Int, QmlValue::Number(0.0));
+        .with_property("orientation", PropertyKind::Int, QmlValue::Number(0.0))
+        .with_property("videoSink", PropertyKind::Var, QmlValue::Undefined)
+        .with_signal("frameChanged", &[])
+        .with_signal("sourceChanged", &[]);
     engine.register_type(video_output);
 
-    let media_player = TypeMetadata::new("MediaPlayer")
-        .with_property("source", PropertyKind::String, QmlValue::String(String::new()))
-        .with_property("videoOutput", PropertyKind::Var, QmlValue::Null)
-        .with_property("audioOutput", PropertyKind::Var, QmlValue::Null)
-        .with_property("loops", PropertyKind::Int, QmlValue::Number(0.0))
-        .with_property("autoPlay", PropertyKind::Bool, QmlValue::Bool(false))
-        .with_property("playing", PropertyKind::Bool, QmlValue::Bool(false))
-        .with_property("paused", PropertyKind::Bool, QmlValue::Bool(false))
-        .with_property("playbackState", PropertyKind::Int, QmlValue::Number(0.0))
-        .with_property("mediaStatus", PropertyKind::Int, QmlValue::Number(0.0))
-        .with_property("error", PropertyKind::Int, QmlValue::Number(0.0))
-        .with_property("volume", PropertyKind::Real, QmlValue::Number(1.0))
-        .with_property("muted", PropertyKind::Bool, QmlValue::Bool(false))
-        .with_property("position", PropertyKind::Int, QmlValue::Number(0.0))
-        .with_property("duration", PropertyKind::Int, QmlValue::Number(0.0))
-        .with_property("hasVideo", PropertyKind::Bool, QmlValue::Bool(false))
-        .with_property("hasAudio", PropertyKind::Bool, QmlValue::Bool(false))
-        .with_signal("mediaStatusChanged", &[])
-        .with_signal("playbackStateChanged", &[])
-        .with_signal("errorChanged", &[])
-        .with_method("play", &[], "Start playback")
-        .with_method("pause", &[], "Pause playback")
-        .with_method("stop", &[], "Stop playback");
+    let media_player = add_media_methods(add_media_signals(
+        TypeMetadata::new("MediaPlayer")
+            .with_property("source", PropertyKind::String, QmlValue::String(String::new()))
+            .with_property("videoOutput", PropertyKind::Var, QmlValue::Null)
+            .with_property("audioOutput", PropertyKind::Var, QmlValue::Null)
+            .with_property("loops", PropertyKind::Int, QmlValue::Number(1.0))
+            .with_property("autoPlay", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("playing", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("paused", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("playbackState", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_property("mediaStatus", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_property("status", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_property("error", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_property("errorString", PropertyKind::String, QmlValue::String(String::new()))
+            .with_property("volume", PropertyKind::Real, QmlValue::Number(1.0))
+            .with_property("muted", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("position", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_property("duration", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_property("hasVideo", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("hasAudio", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_property("playbackRate", PropertyKind::Real, QmlValue::Number(1.0))
+            .with_property("loopCount", PropertyKind::Int, QmlValue::Number(0.0)),
+    ));
     engine.register_type(media_player);
+
+    let relay = visual_base(TypeMetadata::new("VideoFrameRelay"))
+        .with_property("source", PropertyKind::Var, QmlValue::Null)
+        .with_property("sink", PropertyKind::Var, QmlValue::Null)
+        .with_property("paused", PropertyKind::Bool, QmlValue::Bool(false))
+        .with_property("maxFps", PropertyKind::Real, QmlValue::Number(30.0))
+        .with_property("ready", PropertyKind::Bool, QmlValue::Bool(false))
+        .with_signal("readyChanged", &[])
+        .with_signal("frameChanged", &[])
+        .with_signal("sourceChanged", &[]);
+    engine.register_type(relay);
 
     // ---- Canvas placeholder ----------------------------------------------
     let canvas = visual_base(TypeMetadata::new("Canvas"))

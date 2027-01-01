@@ -184,6 +184,130 @@ pub fn convert_to_rgba8(
     })
 }
 
+/// Converts tightly packed planar `YUV420p` (`Y` plane followed by `U` and
+/// `V` planes at quarter resolution) into a tightly packed RGBA8
+/// [`MediaFrame`]. This is the explicit software YUV->RGBA path used when a
+/// backend delivers raw decoder planes instead of letting FFmpeg convert
+/// them via `-pix_fmt rgba`.
+pub fn convert_yuv420p_to_rgba(
+    width: u32,
+    height: u32,
+    data: &[u8],
+    pts_ms: u64,
+    sequence: u64,
+) -> Result<MediaFrame, MediaError> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err(MediaError::Backend(format!(
+            "YUV420p requires positive even dimensions, got {width}x{height}"
+        )));
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| MediaError::Backend("frame dimensions overflow".into()))?;
+    let chroma = (width as usize / 2)
+        .checked_mul(height as usize / 2)
+        .ok_or_else(|| MediaError::Backend("frame dimensions overflow".into()))?;
+    let expected = pixels
+        .checked_add(chroma.saturating_mul(2))
+        .ok_or_else(|| MediaError::Backend("frame dimensions overflow".into()))?;
+    if data.len() != expected {
+        return Err(MediaError::Backend(format!(
+            "YUV420p frame size mismatch: got {} bytes, expected {expected}",
+            data.len()
+        )));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let cw = w / 2;
+    let y_plane = &data[..pixels];
+    let u_plane = &data[pixels..pixels + chroma];
+    let v_plane = &data[pixels + chroma..];
+    let mut out = Vec::with_capacity(pixels * 4);
+    for row in 0..h {
+        for col in 0..w {
+            let y = y_plane[row * w + col] as i32;
+            let ci = (row / 2) * cw + (col / 2);
+            let u = u_plane[ci] as i32 - 128;
+            let v = v_plane[ci] as i32 - 128;
+            // BT.601 full-range expanded limited-range values (standard
+            // FFmpeg swscale conversion for yuv420p -> rgba).
+            let c = (y - 16).max(0);
+            let r = (298 * c + 409 * v + 128) >> 8;
+            let g = (298 * c - 100 * u - 208 * v + 128) >> 8;
+            let b = (298 * c + 516 * u + 128) >> 8;
+            out.push(r.clamp(0, 255) as u8);
+            out.push(g.clamp(0, 255) as u8);
+            out.push(b.clamp(0, 255) as u8);
+            out.push(255);
+        }
+    }
+    Ok(MediaFrame {
+        width,
+        height,
+        pixels: out,
+        pts_ms,
+        sequence,
+    })
+}
+
+/// Converts semi-planar `NV12` (`Y` plane followed by interleaved `UV`
+/// pairs) into a tightly packed RGBA8 [`MediaFrame`].
+pub fn convert_nv12_to_rgba(
+    width: u32,
+    height: u32,
+    data: &[u8],
+    pts_ms: u64,
+    sequence: u64,
+) -> Result<MediaFrame, MediaError> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err(MediaError::Backend(format!(
+            "NV12 requires positive even dimensions, got {width}x{height}"
+        )));
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| MediaError::Backend("frame dimensions overflow".into()))?;
+    let chroma = (width as usize / 2)
+        .checked_mul(height as usize / 2)
+        .ok_or_else(|| MediaError::Backend("frame dimensions overflow".into()))?;
+    let expected = pixels
+        .checked_add(chroma.saturating_mul(2))
+        .ok_or_else(|| MediaError::Backend("frame dimensions overflow".into()))?;
+    if data.len() != expected {
+        return Err(MediaError::Backend(format!(
+            "NV12 frame size mismatch: got {} bytes, expected {expected}",
+            data.len()
+        )));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let uv = &data[pixels..];
+    let mut out = Vec::with_capacity(pixels * 4);
+    for row in 0..h {
+        for col in 0..w {
+            let y = data[row * w + col] as i32;
+            let ci = ((row / 2) * (w / 2) + (col / 2)) * 2;
+            let u = uv[ci] as i32 - 128;
+            let v = uv[ci + 1] as i32 - 128;
+            let c = (y - 16).max(0);
+            let r = (298 * c + 409 * v + 128) >> 8;
+            let g = (298 * c - 100 * u - 208 * v + 128) >> 8;
+            let b = (298 * c + 516 * u + 128) >> 8;
+            out.push(r.clamp(0, 255) as u8);
+            out.push(g.clamp(0, 255) as u8);
+            out.push(b.clamp(0, 255) as u8);
+            out.push(255);
+        }
+    }
+    Ok(MediaFrame {
+        width,
+        height,
+        pixels: out,
+        pts_ms,
+        sequence,
+    })
+}
+
 /// Bounded frame cache configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheConfig {
@@ -808,6 +932,39 @@ mod tests {
             convert_to_rgba8(1, 1, RawPixelFormat::Rgb8, &[1, 2], 0, 0),
             Err(MediaError::Backend(_))
         ));
+    }
+
+    #[test]
+    fn yuv420p_and_nv12_software_conversion() {
+        // 2x2 white YUV420p: Y=235, U=V=128 -> opaque white.
+        let white_yuv = vec![235, 235, 235, 235, 128, 128];
+        let frame = convert_yuv420p_to_rgba(2, 2, &white_yuv, 42, 9).unwrap();
+        assert_eq!(frame.width, 2);
+        assert_eq!(frame.height, 2);
+        assert_eq!(frame.pts_ms, 42);
+        assert_eq!(frame.sequence, 9);
+        assert_eq!(frame.pixels, vec![255; 16]);
+        // 2x2 black YUV420p: Y=16, U=V=128 -> opaque black.
+        let black_yuv = vec![16, 16, 16, 16, 128, 128];
+        let black = convert_yuv420p_to_rgba(2, 2, &black_yuv, 0, 1).unwrap();
+        assert_eq!(black.pixels, vec![0, 0, 0, 255].repeat(4));
+        // Saturated red-ish chroma yields a red-dominant pixel.
+        let redish = convert_yuv420p_to_rgba(2, 2, &[81, 81, 81, 81, 90, 240], 0, 2).unwrap();
+        let px = redish.rgba(0, 0).unwrap();
+        assert!(px[0] > 200 && px[1] < 60 && px[2] < 60, "px={px:?}");
+        // Errors: odd dimensions and wrong buffer size.
+        assert!(matches!(
+            convert_yuv420p_to_rgba(3, 2, &[], 0, 0),
+            Err(MediaError::Backend(_))
+        ));
+        assert!(matches!(
+            convert_yuv420p_to_rgba(2, 2, &[0; 5], 0, 0),
+            Err(MediaError::Backend(_))
+        ));
+        // NV12 white: Y=235, UV=(128,128).
+        let nv12 = convert_nv12_to_rgba(2, 2, &[235, 235, 235, 235, 128, 128], 0, 3).unwrap();
+        assert_eq!(nv12.pixels, vec![255; 16]);
+        assert!(validate_frame(&nv12).is_ok());
     }
 
     #[test]
