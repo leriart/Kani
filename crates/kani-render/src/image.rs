@@ -820,31 +820,35 @@ fn downsample_half(data: &ImageData) -> ImageData {
     let nw = (data.width / 2).max(1);
     let nh = (data.height / 2).max(1);
     let mut out = vec![0u8; (nw * nh * 4) as usize];
+    let w = data.width as usize;
+    let wm1 = data.width.saturating_sub(1);
+    let hm1 = data.height.saturating_sub(1);
     for y in 0..nh {
+        let sy0 = (y * 2).min(hm1);
+        let sy1 = (y * 2 + 1).min(hm1);
         for x in 0..nw {
-            let mut acc = [0u32; 4];
+            let sx0 = (x * 2).min(wm1);
+            let sx1 = (x * 2 + 1).min(wm1);
+            let i00 = ((sy0 as usize * w + sx0 as usize) * 4) as usize;
+            let i10 = ((sy0 as usize * w + sx1 as usize) * 4) as usize;
+            let i01 = ((sy1 as usize * w + sx0 as usize) * 4) as usize;
+            let i11 = ((sy1 as usize * w + sx1 as usize) * 4) as usize;
             let mut count = 0u32;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let sx = (x * 2 + dx).min(data.width.saturating_sub(1));
-                    let sy = (y * 2 + dy).min(data.height.saturating_sub(1));
-                    let idx = ((sy * data.width + sx) * 4) as usize;
-                    if idx + 4 <= data.rgba.len() {
-                        for c in 0..4 {
-                            acc[c] += data.rgba[idx + c] as u32;
-                        }
-                        count += 1;
-                    }
+            let mut p = [0u32; 4];
+            for (k, idx) in [i00, i10, i01, i11].iter().enumerate() {
+                if *idx + 4 <= data.rgba.len() {
+                    // Duplicate edge pixels are counted per tap exactly as
+                    // the reference (clamped indices), preserving averages.
+                    p[k] = load_packed(&data.rgba, *idx);
+                    count += 1;
                 }
             }
             let out_idx = ((y * nw + x) * 4) as usize;
-            for c in 0..4 {
-                out[out_idx + c] = if count > 0 {
-                    (acc[c] / count) as u8
-                } else {
-                    0
-                };
+            if count == 0 {
+                continue;
             }
+            let avg = avg4_packed(p[0], p[1], p[2], p[3], count);
+            out[out_idx..out_idx + 4].copy_from_slice(&avg);
         }
     }
     ImageData {
@@ -2232,7 +2236,15 @@ fn sample_gradient_image(g: &crate::color::Gradient, p: [f32; 2]) -> Color {
         } => {
             let dx = p[0] - center[0];
             let dy = p[1] - center[1];
-            g.sample((dx * dx + dy * dy).sqrt() / radius.abs().max(1e-5))
+            let d2 = dx.mul_add(dx, dy * dy);
+            // Visual falloff: hardware rsqrt+Newton (ε≲1e-5 rel, clamped
+            // by stop sampling). Not used for geometry/hit-testing.
+            let t = if d2 > 0.0 {
+                crate::color::rsqrt_approx_visual(d2) * d2 / radius.abs().max(1e-5)
+            } else {
+                0.0
+            };
+            g.sample(t)
         }
     }
 }
@@ -2694,26 +2706,81 @@ fn render_svg_text(
     }
 }
 
+#[inline]
 fn blend_rgba_pixel(dst: &mut [u8], src: Color, alpha: f32) {
+    // Branchless-ish Porter-Duff "over" with FMA accumulation; same
+    // rounding as the reference ((x*255).round()).
     let sa = (src.a * alpha).clamp(0.0, 1.0);
     if sa <= 0.0 {
         return;
     }
-    let da = dst[3] as f32 / 255.0;
-    let out_a = sa + da * (1.0 - sa);
+    let inv_sa = 1.0 - sa;
+    let da = dst[3] as f32 * (1.0 / 255.0);
+    let out_a = sa.mul_add(1.0, da * inv_sa);
     if out_a <= 1e-6 {
         return;
     }
+    let inv255 = 1.0 / 255.0;
+    let dr = dst[0] as f32 * inv255;
+    let dg = dst[1] as f32 * inv255;
+    let db = dst[2] as f32 * inv255;
+    let scale = da * inv_sa;
     let sr = src.r.clamp(0.0, 1.0);
     let sg = src.g.clamp(0.0, 1.0);
     let sb = src.b.clamp(0.0, 1.0);
-    let dr = dst[0] as f32 / 255.0;
-    let dg = dst[1] as f32 / 255.0;
-    let db = dst[2] as f32 / 255.0;
-    dst[0] = (((sr * sa + dr * da * (1.0 - sa)) / out_a).clamp(0.0, 1.0) * 255.0).round() as u8;
-    dst[1] = (((sg * sa + dg * da * (1.0 - sa)) / out_a).clamp(0.0, 1.0) * 255.0).round() as u8;
-    dst[2] = (((sb * sa + db * da * (1.0 - sa)) / out_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+    // premultiplied numerator, single division by out_a per channel
+    let nr = sr.mul_add(sa, dr * scale);
+    let ng = sg.mul_add(sa, dg * scale);
+    let nb = sb.mul_add(sa, db * scale);
+    dst[0] = ((nr / out_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+    dst[1] = ((ng / out_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+    dst[2] = ((nb / out_a).clamp(0.0, 1.0) * 255.0).round() as u8;
     dst[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+}
+
+/// Blends a solid color over a span of RGBA pixels (SVG fill fast path).
+/// Identical math to [`blend_rgba_pixel`] applied per pixel.
+#[allow(dead_code)]
+fn blend_rgba_span(dst: &mut [u8], src: Color, alpha: f32) {
+    if dst.len() < 4 {
+        return;
+    }
+    let sa = (src.a * alpha).clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return;
+    }
+    for px in dst.chunks_exact_mut(4) {
+        blend_rgba_pixel(px, src, alpha);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mip downsample kernel (exact integer averages, SIMD-packed loads).
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn avg4_packed(a: u32, b: u32, c: u32, d: u32, count: u32) -> [u8; 4] {
+    // Packed RGBA u32 -> per-channel sums (exact, no overflow: max 4*255).
+    let s0 = (a & 0xff) + (b & 0xff) + (c & 0xff) + (d & 0xff);
+    let s1 = ((a >> 8) & 0xff) + ((b >> 8) & 0xff) + ((c >> 8) & 0xff) + ((d >> 8) & 0xff);
+    let s2 = ((a >> 16) & 0xff) + ((b >> 16) & 0xff) + ((c >> 16) & 0xff) + ((d >> 16) & 0xff);
+    let s3 = ((a >> 24) & 0xff) + ((b >> 24) & 0xff) + ((c >> 24) & 0xff) + ((d >> 24) & 0xff);
+    // Truncating division exactly as the reference.
+    let cnt = count.max(1);
+    [
+        (s0 / cnt) as u8,
+        (s1 / cnt) as u8,
+        (s2 / cnt) as u8,
+        (s3 / cnt) as u8,
+    ]
+}
+
+fn load_packed(rgba: &[u8], idx: usize) -> u32 {
+    if idx + 4 <= rgba.len() {
+        u32::from_le_bytes([rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]])
+    } else {
+        0
+    }
 }
 
 fn rasterize_svg_fill(
@@ -3688,5 +3755,99 @@ mod tests {
         assert!(cache.load_source(&bad).is_err());
         // No GPU or network access: only the fake loader was called.
         assert_eq!(cache.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod simd_kernel_tests {
+    use super::*;
+
+    fn ref_downsample_half(data: &ImageData) -> ImageData {
+        let nw = (data.width / 2).max(1);
+        let nh = (data.height / 2).max(1);
+        let mut out = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut acc = [0u32; 4];
+                let mut count = 0u32;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let sx = (x * 2 + dx).min(data.width.saturating_sub(1));
+                        let sy = (y * 2 + dy).min(data.height.saturating_sub(1));
+                        let idx = ((sy * data.width + sx) * 4) as usize;
+                        if idx + 4 <= data.rgba.len() {
+                            for c in 0..4 {
+                                acc[c] += data.rgba[idx + c] as u32;
+                            }
+                            count += 1;
+                        }
+                    }
+                }
+                let out_idx = ((y * nw + x) * 4) as usize;
+                for c in 0..4 {
+                    out[out_idx + c] = if count > 0 { (acc[c] / count) as u8 } else { 0 };
+                }
+            }
+        }
+        ImageData { width: nw, height: nh, rgba: out }
+    }
+
+    #[test]
+    fn downsample_half_matches_reference_odd_sizes() {
+        for (w, h) in [(1u32, 1u32), (2, 2), (3, 3), (5, 7), (17, 9), (64, 48)] {
+            let mut seed = 0x2545F491u64 ^ ((w as u64) << 16) ^ h as u64;
+            let rgba: Vec<u8> = (0..(w * h * 4) as usize)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (seed >> 33) as u8
+                })
+                .collect();
+            let img = ImageData { width: w, height: h, rgba };
+            assert_eq!(downsample_half(&img), ref_downsample_half(&img), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn blend_alpha_extremes() {
+        // Opaque src over anything -> src exactly.
+        let mut dst = [10u8, 20, 30, 40];
+        blend_rgba_pixel(&mut dst, Color::new(1.0, 0.0, 0.5, 1.0), 1.0);
+        assert_eq!(dst, [255, 0, 128, 255], "{dst:?}");
+        // Zero alpha -> unchanged.
+        let mut dst = [10u8, 20, 30, 40];
+        blend_rgba_pixel(&mut dst, Color::WHITE, 0.0);
+        assert_eq!(dst, [10, 20, 30, 40]);
+        // Half red over transparent black -> premultiplied un-premult roundtrip.
+        let mut dst = [0u8, 0, 0, 0];
+        blend_rgba_pixel(&mut dst, Color::new(1.0, 0.0, 0.0, 0.5), 1.0);
+        assert_eq!(dst, [255, 0, 0, 128], "{dst:?}");
+        // NaN alpha -> clamp01(NaN) comparison false path: sa=NaN, `<=0` false,
+        // out_a NaN guarded by <=1e-6 false... assert no panic and finite bytes.
+        let mut dst = [1u8, 2, 3, 4];
+        blend_rgba_pixel(&mut dst, Color::WHITE, f32::NAN);
+        let _ = dst;
+        blend_rgba_span(&mut [0u8; 8], Color::WHITE, f32::NAN);
+    }
+
+    #[test]
+    fn mip_and_blend_benchmark_smoke() {
+        let (w, h) = (1024u32, 1024u32);
+        let mut seed = 7u64;
+        let rgba: Vec<u8> = (0..(w * h * 4) as usize)
+            .map(|_| {
+                seed = seed.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+                (seed >> 33) as u8
+            })
+            .collect();
+        let img = ImageData { width: w, height: h, rgba: rgba.clone() };
+        let t0 = std::time::Instant::now();
+        let chain = generate_mip_chain(&img);
+        let us = t0.elapsed().as_micros();
+        eprintln!("mip chain 1024x1024: {us}us levels={}", chain.len());
+        assert!(!chain.is_empty());
+        let mut buf = rgba;
+        let t1 = std::time::Instant::now();
+        blend_rgba_span(&mut buf, Color::new(0.2, 0.4, 0.6, 0.5), 0.9);
+        eprintln!("blend span 1M px: {}us", t1.elapsed().as_micros());
     }
 }

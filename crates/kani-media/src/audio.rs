@@ -14,6 +14,305 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
+// ---------------------------------------------------------------------------
+// Low-level SIMD/FMA kernels (containment: all `unsafe` lives here).
+//
+// Policy: exact arithmetic only. Audio gain/mix/clamp use plain IEEE f32
+// ops (FMA `mul_add` where the target has FMA) so results match the scalar
+// reference bit-for-bit on the gain products and within 1 ulp for mixes.
+// No rsqrt/rcp approximations here: audio is a precise path.
+// ---------------------------------------------------------------------------
+
+/// Decodes little-endian i16 PCM into f32 (`v / 32768`), chunked.
+pub(crate) fn decode_i16_le_f32(data: &[u8], out: &mut Vec<f32>) {
+    let n = data.len() / 2;
+    out.reserve(n);
+    let needed = out.len() + n;
+    out.resize(needed, 0.0);
+    let dst = &mut out[needed - n..needed];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && n >= 8 {
+            // Safety: feature-detected; both slices have exactly `n` elems.
+            unsafe { decode_i16_avx2(&data[..n * 2], dst) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") && n >= 4 {
+            // Safety: feature-detected (always true on aarch64); lengths exact.
+            unsafe { decode_i16_neon(&data[..n * 2], dst) };
+            return;
+        }
+    }
+    decode_i16_scalar(data, dst);
+}
+
+fn decode_i16_scalar(data: &[u8], dst: &mut [f32]) {
+    for (i, chunk) in data.chunks_exact(2).take(dst.len()).enumerate() {
+        dst[i] = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * (1.0 / 32768.0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn decode_i16_avx2(data: &[u8], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let inv = _mm256_set1_ps(1.0 / 32768.0);
+    let mut i = 0usize;
+    while i + 8 <= dst.len() {
+        // 8 x i16 = 16 bytes. Widen low 4 and high 4 separately:
+        // _mm256_cvtepi16_epi32 zero-extends the *high* 128-bit lane of a
+        // 256-bit input, so a single 128-bit load leaves lanes 4..8 zero.
+        let v = _mm_loadu_si128(data.as_ptr().add(i * 2) as *const __m128i);
+        let lo32 = _mm256_cvtepi16_epi32(v);
+        // High half: shift right by 64 bits to bring samples 4..8 low.
+        let hi = _mm_srli_si128(v, 8);
+        let hi32 = _mm256_cvtepi16_epi32(hi);
+        let both = _mm256_inserti128_si256(lo32, _mm256_extracti128_si256(hi32, 0), 1);
+        let w = _mm256_cvtepi32_ps(both);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(w, inv));
+        i += 8;
+    }
+    decode_i16_scalar(&data[i * 2..], &mut dst[i..]);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn decode_i16_neon(data: &[u8], dst: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let inv = vdupq_n_f32(1.0 / 32768.0);
+    let mut i = 0usize;
+    while i + 4 <= dst.len() {
+        let v = vld1_s16(data.as_ptr().add(i * 2) as *const i16);
+        let w = vcvtq_f32_s32(vmovl_s16(v));
+        vst1q_f32(dst.as_mut_ptr().add(i), vmulq_f32(w, inv));
+        i += 4;
+    }
+    decode_i16_scalar(&data[i * 2..], &mut dst[i..]);
+}
+
+/// Decodes little-endian i32 PCM into f32 (`v / 2^31`), chunked.
+pub(crate) fn decode_i32_le_f32(data: &[u8], out: &mut Vec<f32>) {
+    let n = data.len() / 4;
+    out.reserve(n);
+    let needed = out.len() + n;
+    out.resize(needed, 0.0);
+    let dst = &mut out[needed - n..needed];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && n >= 8 {
+            // Safety: feature-detected; exact lengths.
+            unsafe { decode_i32_avx2(&data[..n * 4], dst) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") && n >= 4 {
+            // Safety: feature-detected; exact lengths.
+            unsafe { decode_i32_neon(&data[..n * 4], dst) };
+            return;
+        }
+    }
+    decode_i32_scalar(data, dst);
+}
+
+fn decode_i32_scalar(data: &[u8], dst: &mut [f32]) {
+    for (i, chunk) in data.chunks_exact(4).take(dst.len()).enumerate() {
+        dst[i] = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32
+            * (1.0 / 2147483648.0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn decode_i32_avx2(data: &[u8], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let inv = _mm256_set1_ps(1.0 / 2147483648.0);
+    let mut i = 0usize;
+    while i + 8 <= dst.len() {
+        let v = _mm256_loadu_si256(data.as_ptr().add(i * 4) as *const __m256i);
+        _mm256_storeu_ps(
+            dst.as_mut_ptr().add(i),
+            _mm256_mul_ps(_mm256_cvtepi32_ps(v), inv),
+        );
+        i += 8;
+    }
+    decode_i32_scalar(&data[i * 4..], &mut dst[i..]);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn decode_i32_neon(data: &[u8], dst: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let inv = vdupq_n_f32(1.0 / 2147483648.0);
+    let mut i = 0usize;
+    while i + 4 <= dst.len() {
+        let v = vld1q_s32(data.as_ptr().add(i * 4) as *const i32);
+        vst1q_f32(
+            dst.as_mut_ptr().add(i),
+            vmulq_f32(vcvtq_f32_s32(v), inv),
+        );
+        i += 4;
+    }
+    decode_i32_scalar(&data[i * 4..], &mut dst[i..]);
+}
+
+/// `dst[i] += src[i] * gain` in place (interleaved mix-add).
+pub(crate) fn mix_add_gain(dst: &mut [f32], src: &[f32], gain: f32) {
+    debug_assert_eq!(dst.len(), src.len());
+    if gain == 0.0 || src.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && dst.len() >= 8
+        {
+            // Safety: feature-detected; slices equal length (debug_assert).
+            unsafe { mix_add_gain_avx2_fma(dst, src, gain) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") && dst.len() >= 4 {
+            // Safety: feature-detected; equal lengths.
+            unsafe { mix_add_gain_neon(dst, src, gain) };
+            return;
+        }
+    }
+    mix_add_gain_scalar(dst, src, gain);
+}
+
+fn mix_add_gain_scalar(dst: &mut [f32], src: &[f32], gain: f32) {
+    // FMA form: dst + src*gain with single rounding.
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d = s.mul_add(gain, *d);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn mix_add_gain_avx2_fma(dst: &mut [f32], src: &[f32], gain: f32) {
+    use std::arch::x86_64::*;
+    let g = _mm256_set1_ps(gain);
+    let n = dst.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let d = _mm256_loadu_ps(dst.as_ptr().add(i));
+        let s = _mm256_loadu_ps(src.as_ptr().add(i));
+        let r = _mm256_fmadd_ps(s, g, d);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), r);
+        i += 8;
+    }
+    mix_add_gain_scalar(&mut dst[i..], &src[i..], gain);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn mix_add_gain_neon(dst: &mut [f32], src: &[f32], gain: f32) {
+    use std::arch::aarch64::*;
+    let g = vdupq_n_f32(gain);
+    let n = dst.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let d = vld1q_f32(dst.as_ptr().add(i));
+        let s = vld1q_f32(src.as_ptr().add(i));
+        let r = vfmaq_f32(d, s, g);
+        vst1q_f32(dst.as_mut_ptr().add(i), r);
+        i += 4;
+    }
+    mix_add_gain_scalar(&mut dst[i..], &src[i..], gain);
+}
+
+/// Clamps/non-finite→0 flat sample buffer in place (final master clamp).
+pub(crate) fn clamp_finite(buf: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && buf.len() >= 8 {
+            // Safety: feature-detected.
+            unsafe { clamp_finite_avx2(buf) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") && buf.len() >= 4 {
+            // Safety: feature-detected.
+            unsafe { clamp_finite_neon(buf) };
+            return;
+        }
+    }
+    clamp_finite_scalar(buf);
+}
+
+fn clamp_finite_scalar(buf: &mut [f32]) {
+    for s in buf.iter_mut() {
+        *s = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn clamp_finite_avx2(buf: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let lo = _mm256_set1_ps(-1.0);
+    let hi = _mm256_set1_ps(1.0);
+    let zero = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= buf.len() {
+        let v = _mm256_loadu_ps(buf.as_ptr().add(i));
+        // Non-finite (NaN/inf) → 0: compare ordered-equal-to-self is false
+        // for NaN; infinities clamp via min/max but NaN needs the blend.
+        let is_nan = _mm256_cmp_ps(v, v, _CMP_UNORD_Q);
+        let c = _mm256_min_ps(hi, _mm256_max_ps(lo, v));
+        let r = _mm256_blendv_ps(c, zero, is_nan);
+        _mm256_storeu_ps(buf.as_mut_ptr().add(i), r);
+        i += 8;
+    }
+    clamp_finite_scalar(&mut buf[i..]);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn clamp_finite_neon(buf: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let lo = vdupq_n_f32(-1.0);
+    let hi = vdupq_n_f32(1.0);
+    let zero = vdupq_n_f32(0.0);
+    let mut i = 0usize;
+    while i + 4 <= buf.len() {
+        let v = vld1q_f32(buf.as_ptr().add(i));
+        let c = vmaxq_f32(lo, vminq_f32(hi, v));
+        // NaN → 0: v != v mask (vceqq with itself is false only for NaN).
+        let is_nan = vceqq_f32(v, v);
+        let keep = veorq_u32(is_nan, vmovq_n_u32(u32::MAX));
+        let r = vbslq_f32(keep, c, zero);
+        vst1q_f32(buf.as_mut_ptr().add(i), r);
+        i += 4;
+    }
+    clamp_finite_scalar(&mut buf[i..]);
+}
+
+/// Converts f32 samples to little-endian bytes without per-sample allocs.
+pub(crate) fn f32_to_le_bytes_into(samples: &[f32], out: &mut Vec<u8>) {
+    let start = out.len();
+    out.resize(start + samples.len() * 4, 0);
+    for (i, s) in samples.iter().enumerate() {
+        out[start + i * 4..start + i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+    }
+}
+
 /// PCM sample format description (interleaved f32 samples).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioFormat {
@@ -149,28 +448,20 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<PcmClip, String> {
     let mut samples = Vec::new();
     match (format_tag, bits) {
         (1, 8) => {
+            samples.reserve(data.len());
             for &b in data {
-                samples.push((b as f32 - 128.0) / 128.0);
+                samples.push((b as f32 - 128.0) * (1.0 / 128.0));
             }
         }
-        (1, 16) => {
-            for chunk in data.chunks_exact(2) {
-                let v = i16::from_le_bytes([chunk[0], chunk[1]]);
-                samples.push(v as f32 / 32768.0);
-            }
-        }
+        (1, 16) => decode_i16_le_f32(data, &mut samples),
         (1, 24) => {
+            samples.reserve(data.len() / 3);
             for chunk in data.chunks_exact(3) {
                 let v = i32::from_le_bytes([0, chunk[0], chunk[1], chunk[2]]) >> 8;
-                samples.push(v as f32 / 8_388_608.0);
+                samples.push(v as f32 * (1.0 / 8_388_608.0));
             }
         }
-        (1, 32) => {
-            for chunk in data.chunks_exact(4) {
-                let v = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                samples.push(v as f32 / 2_147_483_648.0);
-            }
-        }
+        (1, 32) => decode_i32_le_f32(data, &mut samples),
         (3, 32) => {
             for chunk in data.chunks_exact(4) {
                 samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -370,7 +661,12 @@ impl MemoryAudioSink {
         if self.samples.is_empty() {
             return 0.0;
         }
-        let sum: f64 = self.samples.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+        // f64 accumulation (exact path; no approximation permitted).
+        let sum: f64 = self
+            .samples
+            .iter()
+            .map(|v| (*v as f64) * (*v as f64))
+            .sum();
         (sum / self.samples.len() as f64).sqrt() as f32
     }
 }
@@ -579,9 +875,7 @@ impl AudioSink for CommandAudioSink {
             return;
         };
         let mut bytes = Vec::with_capacity(samples.len() * 4);
-        for sample in samples {
-            bytes.extend_from_slice(&sample.to_le_bytes());
-        }
+        f32_to_le_bytes_into(samples, &mut bytes);
         match stdin.write_all(&bytes).and_then(|_| stdin.flush()) {
             Ok(()) => {
                 self.written_frames +=
@@ -669,6 +963,12 @@ impl AudioVoice {
 
     /// Mixes `frames` frames into `out` (interleaved f32), advancing position
     /// and handling loop counts. Returns true if the voice is still playing.
+    ///
+    /// Fast path: when the clip can fill whole segments without wrapping
+    /// (channels agree, gain non-zero) the contiguous run is handed to
+    /// [`mix_add_gain`] (AVX2+FMA / NEON where available, scalar FMA
+    /// otherwise). Loop/edge bookkeeping stays in this function and the
+    /// observable state transitions are identical to the per-frame loop.
     pub fn mix_into(&mut self, out: &mut [f32], channels: usize, frames: usize) -> bool {
         if !self.playing || self.clip.is_empty() {
             return self.playing;
@@ -677,7 +977,45 @@ impl AudioVoice {
         let total_frames = self.clip.frames();
         let gain = if self.muted { 0.0 } else { self.volume.clamp(0.0, 1.0) };
         let mut still_playing = true;
-        for frame in 0..frames {
+        let mut frame = 0usize;
+        // Contiguous fast path (same channel count, non-zero gain).
+        if channels == clip_channels && gain != 0.0 && total_frames > 0 {
+            while frame < frames {
+                if self.position_frames >= total_frames {
+                    if self.loops < 0 || self.loops_completed < self.loops {
+                        if self.loops >= 0 {
+                            self.loops_completed += 1;
+                        }
+                        self.position_frames = 0;
+                    } else {
+                        self.playing = false;
+                        break;
+                    }
+                }
+                let avail = (total_frames - self.position_frames).min(frames - frame);
+                let src_start = self.position_frames * clip_channels;
+                let dst_start = frame * channels;
+                mix_add_gain(
+                    &mut out[dst_start..dst_start + avail * channels],
+                    &self.clip.samples[src_start..src_start + avail * clip_channels],
+                    gain,
+                );
+                self.position_frames += avail;
+                frame += avail;
+                if self.position_frames >= total_frames
+                    && !(self.loops < 0 || self.loops_completed < self.loops)
+                {
+                    self.playing = false;
+                    break;
+                }
+            }
+            return if frame >= frames {
+                self.playing
+            } else {
+                false
+            };
+        }
+        for frame in frame..frames {
             if !self.playing {
                 still_playing = false;
                 break;
@@ -702,7 +1040,7 @@ impl AudioVoice {
             let src_frame = self.position_frames.min(total_frames - 1);
             for ch in 0..channels.min(clip_channels) {
                 let src = self.clip.samples[src_frame * clip_channels + ch];
-                out[frame * channels + ch] += src * gain;
+                out[frame * channels + ch] = src.mul_add(gain, out[frame * channels + ch]);
             }
             self.position_frames += 1;
             if self.position_frames >= total_frames
@@ -788,13 +1126,7 @@ impl AudioMixer {
                 voice.mix_into(&mut out, channels, frames);
             }
         }
-        for sample in &mut out {
-            if sample.is_finite() {
-                *sample = sample.clamp(-1.0, 1.0);
-            } else {
-                *sample = 0.0;
-            }
-        }
+        clamp_finite(&mut out);
         self.sink.write(self.format, &out);
         self.total_frames_rendered += frames as u64;
         out
@@ -920,5 +1252,175 @@ impl SoftwareAudioPlayer {
 
     pub fn render_ms(&mut self, delta_ms: u64) -> Vec<f32> {
         self.mixer.render_ms(delta_ms)
+    }
+}
+
+#[cfg(test)]
+mod simd_kernel_tests {
+    use super::*;
+
+    fn reference_mix(dst: &mut [f32], src: &[f32], gain: f32) {
+        for (d, s) in dst.iter_mut().zip(src.iter()) {
+            *d = s.mul_add(gain, *d);
+        }
+    }
+
+    #[test]
+    fn mix_add_gain_matches_scalar_all_lengths() {
+        // Exercises AVX2+tail and scalar paths (lengths 0,1,7,8,9,1000).
+        for n in [0usize, 1, 3, 7, 8, 9, 15, 16, 1000] {
+            let src: Vec<f32> = (0..n).map(|i| (i as f32 - 17.0) * 0.013).collect();
+            let mut got: Vec<f32> = (0..n).map(|i| i as f32 * 0.001).collect();
+            let mut want = got.clone();
+            mix_add_gain(&mut got, &src, 0.75);
+            reference_mix(&mut want, &src, 0.75);
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() <= 1e-6, "n={n} {g} vs {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn mix_add_gain_zero_gain_is_noop() {
+        let mut dst = vec![1.0f32, -2.0, 3.0];
+        let before = dst.clone();
+        mix_add_gain(&mut dst, &[9.0, 9.0, 9.0], 0.0);
+        assert_eq!(dst, before);
+    }
+
+    #[test]
+    fn clamp_finite_handles_nan_inf_and_extremes() {
+        let mut buf = vec![
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            2.0,
+            -2.0,
+            0.5,
+            -0.5,
+            0.0,
+            1.0,
+            -1.0,
+            123.0,
+            -456.0,
+        ];
+        clamp_finite(&mut buf);
+        assert!(buf.iter().all(|v| v.is_finite()));
+        assert_eq!(buf[0], 0.0);
+        assert_eq!(buf[1], 1.0);
+        assert_eq!(buf[2], -1.0);
+        assert_eq!(buf[3], 1.0);
+        assert_eq!(buf[4], -1.0);
+        assert_eq!(buf[5], 0.5);
+    }
+
+    #[test]
+    fn clamp_finite_odd_lengths() {
+        for n in [0usize, 1, 7, 8, 9, 31] {
+            let mut buf: Vec<f32> = (0..n).map(|i| i as f32 * 0.5 - 3.0).collect();
+            let mut want = buf.clone();
+            clamp_finite_scalar(&mut want);
+            clamp_finite(&mut buf);
+            assert_eq!(buf, want, "n={n}");
+        }
+    }
+
+    #[test]
+    fn decode_i16_i32_matches_scalar() {
+        let data16: Vec<u8> = (0..513u32)
+            .flat_map(|i| ((i * 37) as i16).to_le_bytes())
+            .collect();
+        let mut got = Vec::new();
+        decode_i16_le_f32(&data16, &mut got);
+        let mut want = vec![0.0f32; got.len()];
+        decode_i16_scalar(&data16, &mut want);
+        assert_eq!(got, want);
+
+        let data32: Vec<u8> = (0..257u32)
+            .flat_map(|i| ((i as i32 * 1_000_003) - 500_000).to_le_bytes())
+            .collect();
+        let mut got = Vec::new();
+        decode_i32_le_f32(&data32, &mut got);
+        let mut want = vec![0.0f32; got.len()];
+        decode_i32_scalar(&data32, &mut want);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn mixer_loop_boundaries_match_state_machine() {
+        // 4-frame clip, loops=1, render 10 frames: 4 + 4 + 2 silent + stop.
+        let fmt = AudioFormat::new(48_000, 2);
+        let clip = PcmClip::new(fmt, vec![0.5, -0.5, 0.25, -0.25, 0.125, -0.125, 1.0, -1.0]);
+        let mut mixer = AudioMixer::new(fmt, Box::new(NullAudioSink));
+        let idx = mixer.add_voice(clip);
+        {
+            let v = mixer.voice_mut(idx).unwrap();
+            v.loops = 1;
+            v.volume = 1.0;
+            v.playing = true;
+        }
+        let out = mixer.render(10);
+        assert_eq!(out.len(), 20);
+        // frames 0..3, loop 0..3, remaining 2 frames silent.
+        assert!((out[0] - 0.5).abs() < 1e-6 && (out[1] + 0.5).abs() < 1e-6);
+        assert!((out[8] - 0.5).abs() < 1e-6, "loop restart {out:?}");
+        assert_eq!(out[16], 0.0);
+        assert_eq!(out[18], 0.0);
+        assert!(!mixer.any_playing());
+        assert_eq!(mixer.voice(idx).unwrap().loops_completed, 1);
+    }
+
+    #[test]
+    fn mixer_infinite_loop_and_mute_silence() {
+        let fmt = AudioFormat::new(48_000, 1);
+        let clip = PcmClip::new(fmt, vec![1.0, 1.0]);
+        let mut mixer = AudioMixer::new(fmt, Box::new(NullAudioSink));
+        let idx = mixer.add_voice(clip);
+        {
+            let v = mixer.voice_mut(idx).unwrap();
+            v.loops = -1;
+            v.playing = true;
+        }
+        let out = mixer.render(5);
+        assert!(out.iter().all(|v| *v == 1.0), "{out:?}");
+        assert!(mixer.any_playing());
+        mixer.voice_mut(idx).unwrap().muted = true;
+        let out = mixer.render(2);
+        assert!(out.iter().all(|v| *v == 0.0), "{out:?}");
+    }
+
+    #[test]
+    fn f32_to_le_bytes_roundtrip() {
+        let samples = vec![0.0f32, 1.0, -1.0, 0.5, f32::NAN];
+        let mut bytes = Vec::new();
+        f32_to_le_bytes_into(&samples, &mut bytes);
+        assert_eq!(bytes.len(), samples.len() * 4);
+        for (i, s) in samples.iter().enumerate() {
+            assert_eq!(
+                f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()).to_bits(),
+                s.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn simd_kernels_benchmark_smoke() {
+        // Micro-benchmark guard: timing printed (not asserted; CI-friendly).
+        // Fails only on panic/mismatch. Run with --nocapture to see numbers.
+        let n = 1_000_000usize;
+        let src: Vec<f32> = (0..n).map(|i| ((i % 997) as f32) * 0.001 - 0.5).collect();
+        let mut dst = vec![0.0f32; n];
+        let t0 = std::time::Instant::now();
+        mix_add_gain(&mut dst, &src, 0.8);
+        let simd_us = t0.elapsed().as_micros();
+        let mut dst2 = vec![0.0f32; n];
+        let t1 = std::time::Instant::now();
+        mix_add_gain_scalar(&mut dst2, &src, 0.8);
+        let scalar_us = t1.elapsed().as_micros();
+        eprintln!(
+            "mix_add_gain n={n}: simd={simd_us}us scalar={scalar_us}us (host AVX2={})",
+            is_x86_feature_detected!("avx2")
+        );
+        assert!(dst.iter().zip(&dst2).all(|(a, b)| (a - b).abs() < 1e-5));
     }
 }

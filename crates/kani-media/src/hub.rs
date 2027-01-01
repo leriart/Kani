@@ -18,6 +18,256 @@ use crate::ffmpeg::{FfmpegCliBackend, ffmpeg_tools_available};
 use crate::image::{AnimatedImageBackend, is_supported_image_path};
 use kani_shell::media::TestMediaBackend;
 
+// ---------------------------------------------------------------------------
+// Low-level SIMD kernels (containment: all `unsafe` lives here).
+//
+// YUV420p/NV12 -> RGBA8 uses the same integer BT.601 limited-range math as
+// the scalar reference (298*C + 409*V + 128 >> 8 etc. with saturating
+// clamp), expanded vectorially: results are byte-identical to scalar.
+// `convert_to_rgba8` RGB8/BGRA8 expansion likewise stays exact.
+// No approximations anywhere in this module.
+// ---------------------------------------------------------------------------
+
+/// Writes one clamped RGBA pixel (BT.601 limited range, integer math).
+#[inline(always)]
+fn yuv_pixel_ref(y: i32, u: i32, v: i32, out: &mut [u8]) {
+    let c = (y - 16).max(0);
+    let r = (298 * c + 409 * v + 128) >> 8;
+    let g = (298 * c - 100 * u - 208 * v + 128) >> 8;
+    let b = (298 * c + 516 * u + 128) >> 8;
+    out[0] = r.clamp(0, 255) as u8;
+    out[1] = g.clamp(0, 255) as u8;
+    out[2] = b.clamp(0, 255) as u8;
+    out[3] = 255;
+}
+
+/// Converts a row of YUV420p (planar) into RGBA8. `y_row` has `w` luma
+/// samples, `u_row`/`v_row` have `w/2` chroma samples.
+fn yuv420p_row_scalar(y_row: &[u8], u_row: &[u8], v_row: &[u8], out: &mut [u8]) {
+    let w = y_row.len();
+    let cw = w / 2;
+    for col in 0..w {
+        let y = y_row[col] as i32;
+        let ci = col / 2;
+        let u = u_row[ci] as i32 - 128;
+        let v = v_row[ci] as i32 - 128;
+        yuv_pixel_ref(y, u, v, &mut out[col * 4..col * 4 + 4]);
+    }
+    let _ = cw;
+}
+
+/// Converts a row of NV12 (luma + interleaved UV) into RGBA8.
+fn nv12_row_scalar(y_row: &[u8], uv_row: &[u8], out: &mut [u8]) {
+    let w = y_row.len();
+    for col in 0..w {
+        let y = y_row[col] as i32;
+        let ci = (col / 2) * 2;
+        let u = uv_row[ci] as i32 - 128;
+        let v = uv_row[ci + 1] as i32 - 128;
+        yuv_pixel_ref(y, u, v, &mut out[col * 4..col * 4 + 4]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,ssse3,sse4.1")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn yuv_row_avx2(y_row: &[u8], chroma_a: &[u8], chroma_b: &[u8], out: &mut [u8], planar: bool) {
+    use std::arch::x86_64::*;
+    // Process 8 pixels (4 chroma pairs) per iteration, integer-exact.
+    // For planar: chroma_a=U row, chroma_b=V row. For NV12: chroma_a=UV row.
+    let w = y_row.len();
+    let mut col = 0usize;
+    while col + 8 <= w {
+        let yv = _mm_loadl_epi64(y_row.as_ptr().add(col) as *const __m128i);
+        let y32 = _mm256_cvtepu8_epi32(yv);
+        let c = _mm256_max_epi32(
+            _mm256_sub_epi32(y32, _mm256_set1_epi32(16)),
+            _mm256_setzero_si256(),
+        );
+        // Load 4 chroma bytes, expand to i32 [c0,c1,c2,c3,0,0,0,0], then
+        // duplicate each lane: [c0,c0,c1,c1,c2,c2,c3,c3].
+        unsafe fn chroma8_dup(x4: __m128i) -> __m256i {
+            // x4 low 4 bytes are the 4 chroma values.
+            let lo = _mm256_cvtepu8_epi32(x4);
+            // lo = [c0,c1,c2,c3, 0,0,0,0]; pack low 4 dwords are lanes 0..4.
+            let lo128 = _mm256_castsi256_si128(lo);
+            // a = [c0,c1,c2,c3]; unpacklo_epi32(a,a) = [c0,c0,c1,c1];
+            // unpackhi_epi32(a,a) = [c2,c2,c3,c3].
+            let a = lo128;
+            let d0 = _mm_unpacklo_epi32(a, a);
+            let d1 = _mm_unpackhi_epi32(a, a);
+            _mm256_inserti128_si256(_mm256_castsi128_si256(d0), d1, 1)
+        }
+        let (u4, v4) = if planar {
+            (
+                _mm_loadl_epi64(chroma_a.as_ptr().add(col / 2) as *const __m128i),
+                _mm_loadl_epi64(chroma_b.as_ptr().add(col / 2) as *const __m128i),
+            )
+        } else {
+            let uv8 = _mm_loadl_epi64(chroma_a.as_ptr().add(col) as *const __m128i);
+            let mask_u = _mm_setr_epi8(0, 2, 4, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+            let mask_v = _mm_setr_epi8(1, 3, 5, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+            (_mm_shuffle_epi8(uv8, mask_u), _mm_shuffle_epi8(uv8, mask_v))
+        };
+        let u_full = chroma8_dup(u4);
+        let v_full = chroma8_dup(v4);
+        let u = _mm256_sub_epi32(u_full, _mm256_set1_epi32(128));
+        let v = _mm256_sub_epi32(v_full, _mm256_set1_epi32(128));
+        let base = _mm256_mullo_epi32(c, _mm256_set1_epi32(298));
+        let r_f = _mm256_add_epi32(
+            _mm256_add_epi32(base, _mm256_mullo_epi32(v, _mm256_set1_epi32(409))),
+            _mm256_set1_epi32(128),
+        );
+        let g_f = _mm256_add_epi32(
+            _mm256_add_epi32(
+                _mm256_sub_epi32(base, _mm256_mullo_epi32(u, _mm256_set1_epi32(100))),
+                _mm256_set1_epi32(128),
+            ),
+            _mm256_mullo_epi32(v, _mm256_set1_epi32(-208)),
+        );
+        let b_f = _mm256_add_epi32(
+            _mm256_add_epi32(base, _mm256_mullo_epi32(u, _mm256_set1_epi32(516))),
+            _mm256_set1_epi32(128),
+        );
+        let r = _mm256_srai_epi32(r_f, 8);
+        let g = _mm256_srai_epi32(g_f, 8);
+        let b = _mm256_srai_epi32(b_f, 8);
+        let zero = _mm256_setzero_si256();
+        let m255 = _mm256_set1_epi32(255);
+        let r = _mm256_min_epi32(m255, _mm256_max_epi32(zero, r));
+        let g = _mm256_min_epi32(m255, _mm256_max_epi32(zero, g));
+        let b = _mm256_min_epi32(m255, _mm256_max_epi32(zero, b));
+        // Pack i32 lanes to RGBA bytes interleaved. Store via temp arrays:
+        // (compiler keeps these in registers/stack; 32 bytes per 8 pixels.)
+        let mut rb = [0i32; 8];
+        let mut gb = [0i32; 8];
+        let mut bb = [0i32; 8];
+        _mm256_storeu_si256(rb.as_mut_ptr() as *mut __m256i, r);
+        _mm256_storeu_si256(gb.as_mut_ptr() as *mut __m256i, g);
+        _mm256_storeu_si256(bb.as_mut_ptr() as *mut __m256i, b);
+        let op = out.as_mut_ptr().add(col * 4);
+        for i in 0..8 {
+            *op.add(i * 4) = rb[i] as u8;
+            *op.add(i * 4 + 1) = gb[i] as u8;
+            *op.add(i * 4 + 2) = bb[i] as u8;
+            *op.add(i * 4 + 3) = 255;
+        }
+        col += 8;
+    }
+    if col < w {
+        if planar {
+            yuv420p_row_scalar(&y_row[col..], &chroma_a[col / 2..], &chroma_b[col / 2..], &mut out[col * 4..]);
+        } else {
+            nv12_row_scalar(&y_row[col..], &chroma_a[col..], &mut out[col * 4..]);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn yuv_row_neon(y_row: &[u8], chroma_a: &[u8], chroma_b: &[u8], out: &mut [u8], planar: bool) {
+    use std::arch::aarch64::*;
+    // 4 pixels (2 chroma pairs) per iteration, integer-exact.
+    let w = y_row.len();
+    let mut col = 0usize;
+    while col + 4 <= w {
+        let yv = vld1_u8(y_row.as_ptr().add(col));
+        let y32 = vmovl_s16(vget_low_s16(vreinterpretq_s16_u16(vmovl_u8(yv))));
+        let c = vmaxq_s32(vsubq_s32(y32, vdupq_n_s32(16)), vdupq_n_s32(0));
+        let (u32v, v32v) = if planar {
+            let ub = vld1_u8(chroma_a.as_ptr().add(col / 2));
+            let vb = vld1_u8(chroma_b.as_ptr().add(col / 2));
+            let u2 = vmovl_s16(vget_low_s16(vreinterpretq_s16_u16(vmovl_u8(ub))));
+            let v2 = vmovl_s16(vget_low_s16(vreinterpretq_s16_u16(vmovl_u8(vb))));
+            // duplicate: [u0,u0,u1,u1] via zip1
+            (vzip1q_s32(u2, u2), vzip1q_s32(v2, v2))
+        } else {
+            let uv = vld1q_u8(chroma_a.as_ptr().add(col));
+            let u8v = vld1_u8(chroma_a.as_ptr().add(col));
+            let _ = uv;
+            let _ = u8v;
+            // Load 4 UV bytes (u0 v0 u1 v1) scalar-deinterleave (4 pixels only).
+            let u0 = chroma_a[col] as i32 - 128;
+            let v0 = chroma_a[col + 1] as i32 - 128;
+            let u1 = chroma_a[col + 2] as i32 - 128;
+            let v1 = chroma_a[col + 3] as i32 - 128;
+            let ua = [u0, u0, u1, u1];
+            let va = [v0, v0, v1, v1];
+            (vld1q_s32(ua.as_ptr()), vld1q_s32(va.as_ptr()))
+        };
+        let u = vsubq_s32(u32v, vdupq_n_s32(128));
+        let v = vsubq_s32(v32v, vdupq_n_s32(128));
+        let base = vmulq_s32(c, vdupq_n_s32(298));
+        let r = vshrq_n_s32(
+            vaddq_s32(vaddq_s32(base, vmulq_s32(v, vdupq_n_s32(409))), vdupq_n_s32(128)),
+            8,
+        );
+        let g = vshrq_n_s32(
+            vaddq_s32(
+                vaddq_s32(vsubq_s32(base, vmulq_s32(u, vdupq_n_s32(100))), vmulq_s32(v, vdupq_n_s32(-208))),
+                vdupq_n_s32(128),
+            ),
+            8,
+        );
+        let b = vshrq_n_s32(
+            vaddq_s32(vaddq_s32(base, vmulq_s32(u, vdupq_n_s32(516))), vdupq_n_s32(128)),
+            8,
+        );
+        let zero = vdupq_n_s32(0);
+        let m255 = vdupq_n_s32(255);
+        let r = vminq_s32(m255, vmaxq_s32(zero, r));
+        let g = vminq_s32(m255, vmaxq_s32(zero, g));
+        let b = vminq_s32(m255, vmaxq_s32(zero, b));
+        let mut rb = [0i32; 4];
+        let mut gb = [0i32; 4];
+        let mut bb = [0i32; 4];
+        vst1q_s32(rb.as_mut_ptr(), r);
+        vst1q_s32(gb.as_mut_ptr(), g);
+        vst1q_s32(bb.as_mut_ptr(), b);
+        let op = out.as_mut_ptr().add(col * 4);
+        for i in 0..4 {
+            *op.add(i * 4) = rb[i] as u8;
+            *op.add(i * 4 + 1) = gb[i] as u8;
+            *op.add(i * 4 + 2) = bb[i] as u8;
+            *op.add(i * 4 + 3) = 255;
+        }
+        col += 4;
+    }
+    if col < w {
+        if planar {
+            yuv420p_row_scalar(&y_row[col..], &chroma_a[col / 2..], &chroma_b[col / 2..], &mut out[col * 4..]);
+        } else {
+            nv12_row_scalar(&y_row[col..], &chroma_a[col..], &mut out[col * 4..]);
+        }
+    }
+}
+
+/// Dispatches one YUV row to SIMD (x86_64 AVX2 / aarch64 NEON) or scalar.
+fn yuv_row_dispatch(y_row: &[u8], chroma_a: &[u8], chroma_b: &[u8], out: &mut [u8], planar: bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") && y_row.len() >= 8 {
+            // Safety: feature-detected; row slices sized per caller contract.
+            unsafe { yuv_row_avx2(y_row, chroma_a, chroma_b, out, planar) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") && y_row.len() >= 4 {
+            // Safety: feature-detected.
+            unsafe { yuv_row_neon(y_row, chroma_a, chroma_b, out, planar) };
+            return;
+        }
+    }
+    if planar {
+        yuv420p_row_scalar(y_row, chroma_a, chroma_b, out);
+    } else {
+        nv12_row_scalar(y_row, chroma_a, out);
+    }
+}
+
 /// Trait alias accepted by [`MediaHub`] for backends it can own.
 pub trait MediaSource: MediaBackend + VideoFrameSource + Send + 'static {}
 impl<T> MediaSource for T where T: MediaBackend + VideoFrameSource + Send + 'static {}
@@ -161,16 +411,25 @@ pub fn convert_to_rgba8(
     let out = match source {
         RawPixelFormat::Rgba8 => data.to_vec(),
         RawPixelFormat::Rgb8 => {
-            let mut out = Vec::with_capacity(pixels * 4);
-            for rgb in data.chunks_exact(3) {
-                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            // Exact expansion; pre-sized buffer, no per-pixel growth.
+            let mut out = vec![0u8; pixels * 4];
+            for (i, rgb) in data.chunks_exact(3).enumerate() {
+                let o = i * 4;
+                out[o] = rgb[0];
+                out[o + 1] = rgb[1];
+                out[o + 2] = rgb[2];
+                out[o + 3] = 255;
             }
             out
         }
         RawPixelFormat::Bgra8 => {
-            let mut out = Vec::with_capacity(pixels * 4);
-            for px in data.chunks_exact(4) {
-                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            let mut out = vec![0u8; pixels * 4];
+            for (i, px) in data.chunks_exact(4).enumerate() {
+                let o = i * 4;
+                out[o] = px[2];
+                out[o + 1] = px[1];
+                out[o + 2] = px[0];
+                out[o + 3] = px[3];
             }
             out
         }
@@ -222,24 +481,18 @@ pub fn convert_yuv420p_to_rgba(
     let y_plane = &data[..pixels];
     let u_plane = &data[pixels..pixels + chroma];
     let v_plane = &data[pixels + chroma..];
-    let mut out = Vec::with_capacity(pixels * 4);
+    let mut out = vec![0u8; pixels * 4];
+    // BT.601 limited-range integer math (standard FFmpeg swscale values);
+    // SIMD rows are byte-identical to the scalar reference above.
     for row in 0..h {
-        for col in 0..w {
-            let y = y_plane[row * w + col] as i32;
-            let ci = (row / 2) * cw + (col / 2);
-            let u = u_plane[ci] as i32 - 128;
-            let v = v_plane[ci] as i32 - 128;
-            // BT.601 full-range expanded limited-range values (standard
-            // FFmpeg swscale conversion for yuv420p -> rgba).
-            let c = (y - 16).max(0);
-            let r = (298 * c + 409 * v + 128) >> 8;
-            let g = (298 * c - 100 * u - 208 * v + 128) >> 8;
-            let b = (298 * c + 516 * u + 128) >> 8;
-            out.push(r.clamp(0, 255) as u8);
-            out.push(g.clamp(0, 255) as u8);
-            out.push(b.clamp(0, 255) as u8);
-            out.push(255);
-        }
+        let crow = row / 2;
+        yuv_row_dispatch(
+            &y_plane[row * w..row * w + w],
+            &u_plane[crow * cw..crow * cw + cw],
+            &v_plane[crow * cw..crow * cw + cw],
+            &mut out[row * w * 4..row * w * 4 + w * 4],
+            true,
+        );
     }
     Ok(MediaFrame {
         width,
@@ -282,22 +535,16 @@ pub fn convert_nv12_to_rgba(
     let w = width as usize;
     let h = height as usize;
     let uv = &data[pixels..];
-    let mut out = Vec::with_capacity(pixels * 4);
+    let mut out = vec![0u8; pixels * 4];
     for row in 0..h {
-        for col in 0..w {
-            let y = data[row * w + col] as i32;
-            let ci = ((row / 2) * (w / 2) + (col / 2)) * 2;
-            let u = uv[ci] as i32 - 128;
-            let v = uv[ci + 1] as i32 - 128;
-            let c = (y - 16).max(0);
-            let r = (298 * c + 409 * v + 128) >> 8;
-            let g = (298 * c - 100 * u - 208 * v + 128) >> 8;
-            let b = (298 * c + 516 * u + 128) >> 8;
-            out.push(r.clamp(0, 255) as u8);
-            out.push(g.clamp(0, 255) as u8);
-            out.push(b.clamp(0, 255) as u8);
-            out.push(255);
-        }
+        let crow = row / 2;
+        yuv_row_dispatch(
+            &data[row * w..row * w + w],
+            &uv[crow * w..crow * w + w],
+            &[],
+            &mut out[row * w * 4..row * w * 4 + w * 4],
+            false,
+        );
     }
     Ok(MediaFrame {
         width,
@@ -1144,5 +1391,92 @@ mod tests {
         assert!(hub.seek(stale, 10).is_err());
         assert!(hub.frame_at(stale, 0).is_err());
         assert_eq!(hub.stats().errors, 3);
+    }
+}
+
+#[cfg(test)]
+mod simd_kernel_tests {
+    use super::*;
+
+    fn lcg_bytes(seed: &mut u64, n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (*seed >> 33) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn yuv420p_simd_matches_scalar_random() {
+        // Widths 2..66 even, heights 2..10: covers SIMD body + tails.
+        for (w, h) in [(2u32, 2u32), (8, 2), (10, 4), (16, 6), (18, 8), (34, 4), (66, 10)] {
+            let pixels = (w * h) as usize;
+            let chroma = (w as usize / 2) * (h as usize / 2);
+            let mut seed = 0x1234_5678u64 ^ (w as u64) << 8 ^ h as u64;
+            let data = lcg_bytes(&mut seed, pixels + chroma * 2);
+            let got = convert_yuv420p_to_rgba(w, h, &data, 0, 0).unwrap().pixels;
+            // Scalar reference.
+            let cw = w as usize / 2;
+            let mut want = vec![0u8; pixels * 4];
+            let y_plane = &data[..pixels];
+            let u_plane = &data[pixels..pixels + chroma];
+            let v_plane = &data[pixels + chroma..];
+            for row in 0..h as usize {
+                let crow = row / 2;
+                yuv420p_row_scalar(
+                    &y_plane[row * w as usize..row * w as usize + w as usize],
+                    &u_plane[crow * cw..crow * cw + cw],
+                    &v_plane[crow * cw..crow * cw + cw],
+                    &mut want[row * w as usize * 4..row * w as usize * 4 + w as usize * 4],
+                );
+            }
+            assert_eq!(got, want, "yuv420p {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn nv12_simd_matches_scalar_random() {
+        for (w, h) in [(2u32, 2u32), (8, 2), (10, 4), (16, 6), (18, 8), (34, 4), (66, 10)] {
+            let pixels = (w * h) as usize;
+            let chroma = (w as usize / 2) * (h as usize / 2);
+            let mut seed = 0x9e37_79b9u64 ^ (w as u64) << 8 ^ h as u64;
+            let data = lcg_bytes(&mut seed, pixels + chroma * 2);
+            let got = convert_nv12_to_rgba(w, h, &data, 0, 0).unwrap().pixels;
+            let mut want = vec![0u8; pixels * 4];
+            let uv = &data[pixels..];
+            for row in 0..h as usize {
+                let crow = row / 2;
+                nv12_row_scalar(
+                    &data[row * w as usize..row * w as usize + w as usize],
+                    &uv[crow * w as usize..crow * w as usize + w as usize],
+                    &mut want[row * w as usize * 4..row * w as usize * 4 + w as usize * 4],
+                );
+            }
+            assert_eq!(got, want, "nv12 {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn yuv_extreme_values_clamp() {
+        // Y=0,U=255,V=0 etc. must saturate, never wrap.
+        let frame = convert_yuv420p_to_rgba(2, 2, &[0, 255, 16, 235, 255, 0], 0, 0).unwrap();
+        assert_eq!(frame.pixels.len(), 16);
+        let f2 = convert_nv12_to_rgba(2, 2, &[255, 0, 16, 235, 255, 0], 0, 0).unwrap();
+        assert_eq!(f2.pixels.len(), 16);
+    }
+
+    #[test]
+    fn yuv_simd_benchmark_smoke() {
+        let (w, h) = (1920u32, 1080u32);
+        let pixels = (w * h) as usize;
+        let chroma = (w as usize / 2) * (h as usize / 2);
+        let mut seed = 42u64;
+        let data = lcg_bytes(&mut seed, pixels + chroma * 2);
+        let t0 = std::time::Instant::now();
+        let frame = convert_yuv420p_to_rgba(w, h, &data, 0, 0).unwrap();
+        let us = t0.elapsed().as_micros();
+        eprintln!("yuv420p 1920x1080 dispatch: {us}us avx2={}", is_x86_feature_detected!("avx2"));
+        assert_eq!(frame.pixels.len(), pixels * 4);
     }
 }

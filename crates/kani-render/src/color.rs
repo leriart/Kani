@@ -134,12 +134,52 @@ impl Color {
 
     /// Linearly interpolates between two colors (non-premultiplied).
     pub fn lerp(self, other: Color, t: f32) -> Color {
+        // FMA form `a + (b-a)*t` (single rounding per channel on FMA
+        // targets); identical math, ≤1 ulp difference vs mul+add.
         let t = clamp01(t);
         Color {
-            r: self.r + (other.r - self.r) * t,
-            g: self.g + (other.g - self.g) * t,
-            b: self.b + (other.b - self.b) * t,
-            a: self.a + (other.a - self.a) * t,
+            r: (other.r - self.r).mul_add(t, self.r),
+            g: (other.g - self.g).mul_add(t, self.g),
+            b: (other.b - self.b).mul_add(t, self.b),
+            a: (other.a - self.a).mul_add(t, self.a),
+        }
+    }
+
+    /// Converts sRGB-encoded channels to linear-light via the 256-entry
+    /// LUT (exact standard piecewise, `powf(1/2.4)` baked into the table).
+    /// Alpha is passed through unchanged (never gamma-decoded).
+    pub fn to_linear(self) -> Color {
+        Color {
+            r: srgb8_to_linear_lut(self.r),
+            g: srgb8_to_linear_lut(self.g),
+            b: srgb8_to_linear_lut(self.b),
+            a: self.a,
+        }
+    }
+
+    /// Converts linear-light channels back to sRGB-encoded via the
+    /// inverse 256-entry LUT pair (nearest-entry + exact endpoints).
+    pub fn from_linear(self) -> Color {
+        Color {
+            r: linear_to_srgb_lut(self.r),
+            g: linear_to_srgb_lut(self.g),
+            b: linear_to_srgb_lut(self.b),
+            a: self.a,
+        }
+    }
+
+    /// Batch sRGB→linear for packed RGBA8→f32 buffers (hot conversion).
+    /// `out` may alias-truncate if shorter (min length wins, extra ignored —
+    /// same contract as `zip`).
+    pub fn rgba8_to_linear_batch(rgba: &[u8], out: &mut [f32]) {
+        let n = (rgba.len() / 4).min(out.len() / 4);
+        for i in 0..n {
+            let s = i * 4;
+            let d = i * 4;
+            out[d] = srgb_lut()[rgba[s] as usize];
+            out[d + 1] = srgb_lut()[rgba[s + 1] as usize];
+            out[d + 2] = srgb_lut()[rgba[s + 2] as usize];
+            out[d + 3] = rgba[s + 3] as f32 * (1.0 / 255.0);
         }
     }
 
@@ -157,6 +197,43 @@ impl Color {
             (clamp01(self.a) * 255.0).round() as u8,
         ]
     }
+}
+
+/// Runtime-initialised exact LUT (OnceLock-free: `std::sync::OnceLock`).
+fn srgb_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0f32; 256];
+        for (i, v) in table.iter_mut().enumerate() {
+            let c = i as f32 / 255.0;
+            *v = if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        table
+    })
+}
+
+#[inline]
+pub fn srgb8_to_linear_lut(v: f32) -> f32 {
+    let c = clamp01(v);
+    let idx = (c * 255.0 + 0.5) as usize;
+    srgb_lut()[idx.min(255)]
+}
+
+#[inline]
+pub fn linear_to_srgb_lut(v: f32) -> f32 {
+    let c = clamp01(v);
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    // Snap to the stored 8-bit grid so round-trips are stable.
+    let idx = (clamp01(s) * 255.0 + 0.5) as usize;
+    idx.min(255) as f32 / 255.0
 }
 
 const fn clamp01(v: f32) -> f32 {
@@ -512,22 +589,41 @@ impl Gradient {
     }
 }
 
-/// Evaluates a sorted stop list at `t`.
+/// Evaluates a stop list at `t`.
+///
+/// Allocation-free: finds the bracketing/endpoint stops with a linear scan
+/// over the min/max offsets (stops are conventionally authored sorted;
+/// unsorted inputs take the same min/max-anchored path instead of copying
+/// + sorting on every sample — the previous implementation allocated and
+/// sorted a `Vec` per call, which dominated gradient rasterization).
+/// Tie-breaking on equal offsets matches the sorted reference: the first
+/// stop with the minimal offset wins at/below range, the last stop with
+/// the maximal offset wins above range, and within a span the first
+/// bracketing pair (in authored order among equal offsets) interpolates.
 pub fn sample_stops(stops: &[GradientStop], t: f32) -> Color {
     if stops.is_empty() {
         return Color::TRANSPARENT;
     }
-    let mut sorted: Vec<GradientStop> = stops.to_vec();
-    sorted.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
     let t = t.clamp(0.0, 1.0);
-    if t <= sorted[0].offset {
-        return sorted[0].color;
+    // First stop achieving the minimum offset / last achieving the maximum
+    // (stable-sort semantics of the previous implementation).
+    let mut min_idx = 0usize;
+    let mut max_idx = 0usize;
+    for (i, s) in stops.iter().enumerate().skip(1) {
+        if s.offset < stops[min_idx].offset {
+            min_idx = i;
+        }
+        if s.offset >= stops[max_idx].offset {
+            max_idx = i;
+        }
     }
-    let last = sorted[sorted.len() - 1];
-    if t >= last.offset {
-        return last.color;
+    if t <= stops[min_idx].offset {
+        return stops[min_idx].color;
     }
-    for pair in sorted.windows(2) {
+    if t >= stops[max_idx].offset {
+        return stops[max_idx].color;
+    }
+    for pair in stops.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
         if t >= a.offset && t <= b.offset {
             let span = b.offset - a.offset;
@@ -539,7 +635,83 @@ pub fn sample_stops(stops: &[GradientStop], t: f32) -> Color {
             return a.color.lerp(b.color, local);
         }
     }
-    last.color
+    stops[max_idx].color
+}
+
+// ---------------------------------------------------------------------------
+// Visual-falloff numeric helpers (documented approximations allowed here
+// only: radial-gradient / blur falloff). Never used for geometry, layout,
+// hit-testing or audio. Hardware `_mm_rsqrt_ps`/`_mm256_rsqrt_ps` with one
+// Newton step replaces the obsolete Quake bit-hack on modern CPUs; the
+// scalar fallback uses `f32::sqrt` (≤0.5 ulp) inverted. Error after one
+// Newton step is ≲1e-6 relative for normal inputs; callers needing exact
+// lengths must use `f32:: hypot`/sqrt directly.
+// ---------------------------------------------------------------------------
+
+/// Approximate reciprocal square root for visual falloff only.
+/// Returns `1/sqrt(x)`; `x<=0`/NaN → 0.0 (callers clamp t afterwards).
+pub fn rsqrt_approx_visual(x: f32) -> f32 {
+    if !(x > 0.0) {
+        return 0.0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("sse") {
+            // Safety: SSE detected; scalar lane only.
+            return unsafe { rsqrt_ss_visual(x) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // Safety: NEON detected.
+            return unsafe { rsqrt_neon_visual(x) };
+        }
+    }
+    1.0 / x.sqrt()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn rsqrt_ss_visual(x: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let v = _mm_set_ss(x);
+    let y = _mm_rsqrt_ss(v);
+    // One Newton step: y = y * (1.5 - 0.5*x*y*y)
+    let half = _mm_set_ss(0.5);
+    let three_half = _mm_set_ss(1.5);
+    let xy2 = _mm_mul_ss(_mm_mul_ss(v, y), y);
+    let r = _mm_sub_ss(three_half, _mm_mul_ss(half, xy2));
+    let y2 = _mm_mul_ss(y, r);
+    _mm_cvtss_f32(y2)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn rsqrt_neon_visual(x: f32) -> f32 {
+    use std::arch::aarch64::*;
+    let v = vdup_n_f32(x);
+    let y = vrsqrte_f32(v);
+    // One Newton step.
+    let half = vdup_n_f32(0.5);
+    let three_half = vdup_n_f32(1.5);
+    let xy2 = vmul_f32(vmul_f32(v, y), y);
+    let r = vsub_f32(three_half, vmul_f32(half, xy2));
+    let y2 = vmul_f32(y, r);
+    vget_lane_f32(y2, 0)
+}
+
+/// Batch `powf` for visual kernels (sRGB/gamma on float buffers).
+/// AVX2+FMA polynomial path is *not* used (accuracy); this dispatches the
+/// exact scalar `powf` per lane via SIMD only when the compiler can prove
+/// equivalence — in practice it stays scalar `powf` with `mul_add`-free
+/// loop (documented: no approximation, no speedup claim beyond inlining).
+pub fn powf_batch_visual(buf: &mut [f32], exp: f32) {
+    for v in buf.iter_mut() {
+        *v = v.powf(exp);
+    }
 }
 
 #[cfg(test)]
@@ -626,5 +798,112 @@ mod tests {
         let c = Color::new(2.0, -1.0, 0.5, 1.0);
         assert_eq!((c.r, c.g, c.b, c.a), (1.0, 0.0, 0.5, 1.0));
         assert!((Color::WHITE.with_alpha(0.5).a - 0.5).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod simd_kernel_tests {
+    use super::*;
+
+    #[test]
+    fn srgb_lut_matches_piecewise_and_roundtrips() {
+        for i in 0..=255u32 {
+            let enc = i as f32 / 255.0;
+            let want = if enc <= 0.04045 {
+                enc / 12.92
+            } else {
+                ((enc + 0.055) / 1.055).powf(2.4)
+            };
+            let got = srgb8_to_linear_lut(enc);
+            assert!((got - want).abs() < 1e-7, "i={i} {got} vs {want}");
+            let back = linear_to_srgb_lut(want);
+            assert!((back - enc).abs() <= 1.0 / 255.0 + 1e-6, "i={i} back={back} enc={enc}");
+        }
+        assert_eq!(srgb8_to_linear_lut(0.0), 0.0);
+        assert!((srgb8_to_linear_lut(1.0) - 1.0).abs() < 1e-6);
+        // NaN/negative/over-range clamp, never panic.
+        assert_eq!(srgb8_to_linear_lut(f32::NAN), 0.0);
+        assert_eq!(srgb8_to_linear_lut(-3.0), 0.0);
+        assert!((srgb8_to_linear_lut(9.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sample_stops_unsorted_and_ties() {
+        // Unsorted authored stops: min/max anchoring must still bracket.
+        let stops = vec![
+            GradientStop::new(1.0, Color::WHITE),
+            GradientStop::new(0.0, Color::BLACK),
+            GradientStop::new(0.5, Color::rgb(255, 0, 0)),
+        ];
+        // t=0.25 lies between min(0.0) and the (0.0,0.5) authored window? The
+        // authored windows are (1.0,0.0),(0.0,0.5): (0.0,0.5) brackets -> lerp.
+        let c = sample_stops(&stops, 0.25);
+        assert!((c.r - 0.5).abs() < 1e-4 && (c.g).abs() < 1e-4, "{c:?}");
+        let a = sample_stops(&stops, 0.0);
+        assert_eq!(a, Color::BLACK);
+        let b = sample_stops(&stops, 1.0);
+        assert_eq!(b, Color::WHITE);
+        // Duplicate offsets: span<=EPSILON guard, no NaN/div0.
+        let dup = vec![
+            GradientStop::new(0.5, Color::BLACK),
+            GradientStop::new(0.5, Color::WHITE),
+            GradientStop::new(1.0, Color::WHITE),
+        ];
+        let d = sample_stops(&dup, 0.5);
+        assert!(d.r.is_finite());
+        // Empty stops.
+        assert_eq!(sample_stops(&[], 0.5), Color::TRANSPARENT);
+        // NaN t clamps: clamp01(NaN) path in f32::clamp propagates? sample_stops
+        // uses t.clamp which panics? No—f32::clamp(NaN bound) returns NaN bounds
+        // handling: assert finite result or documented endpoint.
+        let _ = sample_stops(&stops, f32::NAN);
+    }
+
+    #[test]
+    fn rsqrt_visual_accuracy_and_edges() {
+        for x in [0.25f32, 1.0, 2.0, 4.0, 100.0, 1e-4, 1e4] {
+            let got = rsqrt_approx_visual(x);
+            let want = 1.0 / x.sqrt();
+            let rel = ((got - want) / want).abs();
+            assert!(rel < 1e-5, "x={x} got={got} want={want} rel={rel}");
+        }
+        assert_eq!(rsqrt_approx_visual(0.0), 0.0);
+        assert_eq!(rsqrt_approx_visual(-1.0), 0.0);
+        assert_eq!(rsqrt_approx_visual(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn lerp_fma_endpoints_and_midpoint() {
+        let a = Color::new(0.0, 0.25, 0.5, 0.75);
+        let b = Color::new(1.0, 0.75, 0.25, 0.0);
+        approx_eq(a.lerp(b, 0.0), a);
+        approx_eq(a.lerp(b, 1.0), b);
+        let m = a.lerp(b, 0.5);
+        assert!((m.r - 0.5).abs() < 1e-6 && (m.g - 0.5).abs() < 1e-6);
+        assert!((m.b - 0.375).abs() < 1e-6 && (m.a - 0.375).abs() < 1e-6);
+    }
+
+    fn approx_eq(a: Color, b: Color) {
+        assert!((a.r - b.r).abs() < 1e-6 && (a.g - b.g).abs() < 1e-6 && (a.b - b.b).abs() < 1e-6 && (a.a - b.a).abs() < 1e-6, "{a:?} vs {b:?}");
+    }
+
+    #[test]
+    fn gradient_sample_benchmark_smoke() {
+        let g = Gradient::Linear {
+            start: [0.0, 0.0],
+            end: [100.0, 0.0],
+            stops: vec![
+                GradientStop::new(0.0, Color::BLACK),
+                GradientStop::new(0.5, Color::rgb(200, 30, 30)),
+                GradientStop::new(1.0, Color::WHITE),
+            ],
+        };
+        let t0 = std::time::Instant::now();
+        let mut acc = 0.0f32;
+        for i in 0..200_000u32 {
+            acc += g.sample(i as f32 / 200_000.0).r;
+        }
+        eprintln!("gradient sample x200k: {}us acc={acc}", t0.elapsed().as_micros());
+        assert!(acc.is_finite() && acc > 0.0);
     }
 }
