@@ -78,11 +78,13 @@ fn headless_host_builds_session_plan_popups_and_frames() {
         1
     );
 
-    // The QML runtime and the session advance deterministically.
+    // The QML runtime and the session advance deterministically. run_ticks
+    // uses dirty scheduling: the static fixture presents once (2 windows)
+    // and idle ticks present nothing.
     host.run_ticks(3);
     let report = host.report();
     assert_eq!(report.ticks, 3);
-    assert!(report.frames_presented >= 6, "{report:?}");
+    assert!(report.frames_presented >= 2, "{report:?}");
 
     // Each session window resolves to its isolated QML window scene.
     for (window, _object) in host.window_objects() {

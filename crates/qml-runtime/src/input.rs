@@ -190,7 +190,7 @@ struct FlickDrag {
 }
 
 #[derive(Clone, Debug)]
-struct FlickInertia {
+pub(crate) struct FlickInertia {
     root: Option<ObjectId>,
     view: ObjectId,
     velocity: (f64, f64),
@@ -208,7 +208,7 @@ pub(crate) struct InputState {
     touches: BTreeMap<u64, TouchTrack>,
     last_clicks: BTreeMap<ObjectId, (f64, f64, PointerButton, f64)>,
     flick_drag: Option<FlickDrag>,
-    flick_inertia: Option<FlickInertia>,
+    pub(crate) flick_inertia: Option<FlickInertia>,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -60,6 +60,18 @@ pub struct HeadlessReport {
     pub screens: usize,
     pub ticks: u32,
     pub frames_presented: u64,
+    /// Per-window scenes actually rebuilt by offscreen renders.
+    pub scenes_built: u64,
+    /// Offscreen renders served from the per-window scene cache.
+    pub scenes_reused: u64,
+}
+
+/// One cached offscreen scene together with the key it was built for.
+struct CachedScene {
+    revision: u64,
+    render_width: u32,
+    render_height: u32,
+    scene: Scene,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +110,10 @@ pub struct HeadlessShell {
     frame_dirty: bool,
     input_state: HostInputState,
     x11_live: Option<X11LiveController>,
+    /// Per-window offscreen scene cache keyed by runtime scene revision.
+    scene_cache: BTreeMap<WindowId, CachedScene>,
+    scenes_built: u64,
+    scenes_reused: u64,
 }
 
 impl HeadlessShell {
@@ -129,6 +145,9 @@ impl HeadlessShell {
             frame_dirty: true,
             input_state: HostInputState::default(),
             x11_live,
+            scene_cache: BTreeMap::new(),
+            scenes_built: 0,
+            scenes_reused: 0,
         }
     }
 
@@ -156,6 +175,9 @@ impl HeadlessShell {
             frame_dirty: true,
             input_state: HostInputState::default(),
             x11_live: None,
+            scene_cache: BTreeMap::new(),
+            scenes_built: 0,
+            scenes_reused: 0,
         }
     }
 
@@ -307,6 +329,7 @@ impl HeadlessShell {
         let live_ids: std::collections::HashSet<WindowId> =
             self.session.windows().map(|record| record.id).collect();
         self.renderers.retain(|id, _| live_ids.contains(id));
+        self.scene_cache.retain(|id, _| live_ids.contains(id));
         self.frame_dirty = true;
         Ok(())
     }
@@ -1246,6 +1269,7 @@ impl HeadlessShell {
     /// frame callback request in this pass. Clean idle ticks do no present work.
     pub fn tick_dirty(&mut self, dt_ms: f64) {
         self.pump_x11_live();
+        let routed = self.route_pending_input();
         self.runtime.tick(dt_ms);
         self.runtime.flush();
         if self.runtime.take_manifest_changed() {
@@ -1254,7 +1278,7 @@ impl HeadlessShell {
         }
         let _ = self.pump_protocol_actions();
         self.ticks += 1;
-        if self.runtime.take_frame_dirty() {
+        if routed > 0 || self.runtime.take_frame_dirty() {
             self.frame_dirty = true;
             let visible: Vec<WindowId> = self
                 .session
@@ -1277,6 +1301,21 @@ impl HeadlessShell {
         }
     }
 
+    /// Number of per-window scenes rebuilt by offscreen renders so far.
+    pub fn scenes_built(&self) -> u64 {
+        self.scenes_built
+    }
+
+    /// Number of offscreen renders served from the scene cache so far.
+    pub fn scenes_reused(&self) -> u64 {
+        self.scenes_reused
+    }
+
+    /// Drop every cached offscreen scene (next render rebuilds all).
+    pub fn invalidate_scene_cache(&mut self) {
+        self.scene_cache.clear();
+    }
+
     /// Whether any window visual/media state changed since the last offscreen
     /// render pass.
     pub fn frame_dirty(&self) -> bool {
@@ -1289,11 +1328,12 @@ impl HeadlessShell {
         self.runtime.mark_frame_dirty();
     }
 
-    /// Run `ticks` deterministic steps of 16 ms each.
+    /// Run `ticks` deterministic steps of 16 ms each, presenting only
+    /// windows whose visual state changed (idle ticks present nothing).
     pub fn run_ticks(&mut self, ticks: u32) {
         kani_engine::trace::timed("headless_ticks", &format!("ticks={ticks}"), || {
             for _ in 0..ticks {
-                self.tick(16.0);
+                self.tick_dirty(16.0);
             }
         });
     }
@@ -1357,16 +1397,16 @@ impl HeadlessShell {
         }
         let candidate_count = candidates.len();
         let mut summary = OffscreenSummary::default();
-        if !self.frame_dirty {
-            summary.skipped = candidate_count;
-            return Ok(summary);
-        }
+        // Per-window cache hits below decide reuse by scene revision, so no
+        // global frame-dirty early-out is needed: unchanged windows skip
+        // both the scene build and the GPU upload.
         // Drop renderers for windows that no longer exist (reloads) so GPU
         // resources and shared layer pool references stay bounded.
         let live_ids: std::collections::HashSet<WindowId> =
             self.session.windows().map(|record| record.id).collect();
         self.renderers.retain(|id, _| live_ids.contains(id));
         self.registered_fonts.retain(|id, _| live_ids.contains(id));
+        self.scene_cache.retain(|id, _| live_ids.contains(id));
 
         let gpu = match &self.gpu {
             Some(gpu) => gpu.clone(),
@@ -1378,6 +1418,7 @@ impl HeadlessShell {
             }
         };
         let loaded_fonts = self.runtime.runtime().loaded_fonts();
+        let revision = self.runtime.scene_revision();
         for (window, object, logical_width, logical_height, scale) in
             candidates.into_iter().take(max_windows)
         {
@@ -1385,27 +1426,54 @@ impl HeadlessShell {
                 resolve_physical_size(logical_width, logical_height, scale);
             let (render_width, render_height) =
                 scale_to_box(physical_width, physical_height, max_dimension.max(1));
-            let (scene, _diagnostics) = self.runtime.window_scene(
-                object,
-                Some(logical_width as f32),
-                Some(logical_height as f32),
-            );
-            // The scene bridge does not add a background for transparent
-            // windows; use a tiny transparent fallback group so empty scenes
-            // still exercise the renderer.
-            let scene = if scene.is_empty() {
-                let mut fallback = Scene::new();
-                fallback.push_group(None);
-                fallback
-            } else {
-                scene
-            };
-            let sx = render_width as f32 / logical_width as f32;
-            let sy = render_height as f32 / logical_height as f32;
-            let scene = if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 {
-                scene.scaled_xy(sx, sy)
-            } else {
-                scene
+            // Reuse the cached scene when the runtime revision has not
+            // moved since it was built; rebuild only on visual changes.
+            let cached = self.scene_cache.get(&window).and_then(|entry| {
+                (entry.revision == revision
+                    && entry.render_width == render_width
+                    && entry.render_height == render_height)
+                .then(|| entry.scene.clone())
+            });
+            let (scene, cache_hit) = match cached {
+                Some(scene) => {
+                    self.scenes_reused += 1;
+                    (scene, true)
+                }
+                None => {
+                    let (scene, _diagnostics) = self.runtime.window_scene(
+                        object,
+                        Some(logical_width as f32),
+                        Some(logical_height as f32),
+                    );
+                    // The scene bridge does not add a background for transparent
+                    // windows; use a tiny transparent fallback group so empty scenes
+                    // still exercise the renderer.
+                    let scene = if scene.is_empty() {
+                        let mut fallback = Scene::new();
+                        fallback.push_group(None);
+                        fallback
+                    } else {
+                        scene
+                    };
+                    let sx = render_width as f32 / logical_width as f32;
+                    let sy = render_height as f32 / logical_height as f32;
+                    let scene = if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 {
+                        scene.scaled_xy(sx, sy)
+                    } else {
+                        scene
+                    };
+                    self.scenes_built += 1;
+                    self.scene_cache.insert(
+                        window,
+                        CachedScene {
+                            revision,
+                            render_width,
+                            render_height,
+                            scene: scene.clone(),
+                        },
+                    );
+                    (scene, false)
+                }
             };
             if !self.renderers.contains_key(&window) {
                 let created =
@@ -1425,8 +1493,17 @@ impl HeadlessShell {
             if target.size() != Some((render_width, render_height)) {
                 target.resize(render_width, render_height)?;
             }
-            target.mark_frame_dirty();
-            let stats = target.render(&scene)?;
+            // A cache hit with an unchanged scene needs no GPU re-upload:
+            // render_if_dirty returns None and the window counts as skipped.
+            let stats = if cache_hit {
+                target.render_if_dirty(&scene)?
+            } else {
+                target.mark_frame_dirty();
+                Some(target.render(&scene)?)
+            };
+            let Some(stats) = stats else {
+                continue;
+            };
             summary.rendered += 1;
             summary.windows.push(OffscreenWindow {
                 window,
@@ -1457,6 +1534,8 @@ impl HeadlessShell {
             screens: self.screens.len(),
             ticks: self.ticks,
             frames_presented: self.session.stats().frames_presented,
+            scenes_built: self.scenes_built,
+            scenes_reused: self.scenes_reused,
         }
     }
 
@@ -1483,6 +1562,7 @@ impl HeadlessShell {
         self.release_protocol_bindings()?;
         self.session.shutdown()?;
         self.renderers.clear();
+        self.scene_cache.clear();
         self.registered_fonts.clear();
         if let Some(gpu) = &self.gpu {
             gpu.set_layer_pool_limits(0, 0);

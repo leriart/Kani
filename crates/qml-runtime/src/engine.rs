@@ -392,6 +392,7 @@ pub struct Engine {
     pub(crate) signal_depth: u32,
     pub(crate) flush_hooks_enabled: bool,
     pub(crate) frame_dirty: bool,
+    pub(crate) frame_revision: u64,
     pub(crate) in_binding_eval: bool,
     pub(crate) connection_objects: Vec<ObjectId>,
     pub(crate) connection_index: FastMap<ObjectId, Vec<ObjectId>>,
@@ -525,6 +526,7 @@ impl Engine {
             signal_depth: 0,
             flush_hooks_enabled: true,
             frame_dirty: true,
+            frame_revision: 0,
             in_binding_eval: false,
             connection_objects: Vec::new(),
             connection_index: FastMap::default(),
@@ -644,6 +646,94 @@ impl Engine {
     /// rebuilding and presenting every window on idle frames.
     pub fn take_frame_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.frame_dirty, false)
+    }
+
+    /// Mark the visual state dirty and advance the monotonic frame revision.
+    /// Hosts compare revisions to decide whether a cached per-window scene
+    /// is still current without consuming the dirty flag.
+    pub(crate) fn mark_frame_dirty(&mut self) {
+        self.frame_dirty = true;
+        self.frame_revision = self.frame_revision.wrapping_add(1);
+    }
+
+    /// Peek at the visual-dirty flag without consuming it.
+    pub fn is_frame_dirty(&self) -> bool {
+        self.frame_dirty
+    }
+
+    /// Monotonic counter bumped whenever the visual state is marked dirty
+    /// (property changes, signals, timers, animations, object churn).
+    /// Stable across idle ticks/flushes that change nothing.
+    pub fn frame_revision(&self) -> u64 {
+        self.frame_revision
+    }
+
+    /// Whether time-driven work needs regular ticks right now: a running
+    /// (non-paused) property/frame animation, animation group, behavior,
+    /// state transition, flicker inertia or pending async loader job.
+    /// When false and no timer is due soon, hosts may block on events
+    /// instead of ticking at display rate.
+    pub fn animations_active(&self) -> bool {
+        if !self.async_jobs.is_empty() {
+            return true;
+        }
+        if self.input_state.flick_inertia.is_some() {
+            return true;
+        }
+        if !self.behaviors_running.is_empty() || !self.active_state_transitions.is_empty() {
+            return true;
+        }
+        for animation in self.animations.keys() {
+            if self.read_bool_property(*animation, "running")
+                && !self.read_bool_property(*animation, "paused")
+            {
+                return true;
+            }
+        }
+        for group in self.animation_groups.keys() {
+            if self.read_bool_property(*group, "running")
+                && !self.read_bool_property(*group, "paused")
+            {
+                return true;
+            }
+        }
+        self.objects.values().any(|obj| {
+            obj.builtin == BuiltinKind::Animation
+                && obj.type_name == "FrameAnimation"
+                && !obj.destroyed
+                && self.read_bool_property(obj.id, "running")
+                && !self.read_bool_property(obj.id, "paused")
+        })
+    }
+
+    /// Milliseconds until the earliest running timer fires, or `None` when
+    /// no running, unpaused timer exists. Hosts use this to size blocking
+    /// waits so timer-driven UI stays on schedule without busy ticking.
+    pub fn next_timer_deadline_ms(&self) -> Option<f64> {
+        let mut earliest: Option<f64> = None;
+        for obj in self.objects.values() {
+            if obj.builtin != BuiltinKind::Timer || obj.destroyed {
+                continue;
+            }
+            if !self.read_bool_property(obj.id, "running")
+                || self.read_bool_property(obj.id, "paused")
+            {
+                continue;
+            }
+            let interval = self
+                .get_property(obj.id, "interval")
+                .ok()
+                .and_then(|value| value.as_f64())
+                .unwrap_or(1000.0)
+                .max(1.0);
+            let elapsed = self.timer_elapsed.get(&obj.id).copied().unwrap_or(0.0).max(0.0);
+            let remaining = (interval - elapsed).max(0.0);
+            earliest = Some(match earliest {
+                Some(current) => current.min(remaining),
+                None => remaining,
+            });
+        }
+        earliest
     }
 
     /// Registry of QML types. Custom types can be registered with
@@ -2335,7 +2425,7 @@ impl Engine {
             ),
             None => return,
         };
-        self.frame_dirty = true;
+        self.mark_frame_dirty();
         if builtin == BuiltinKind::Connections {
             self.connection_index_dirty = true;
         }
@@ -2665,7 +2755,7 @@ impl Engine {
         let has_state_property = object.property_index("state").is_some();
         self.objects.insert(id, object);
         self.geometry_dirty = true;
-        self.frame_dirty = true;
+        self.mark_frame_dirty();
         if is_state_related || has_state_property {
             self.state_sync_needed = true;
         }
@@ -2680,7 +2770,7 @@ impl Engine {
         if self.objects.get(&object).is_none() {
             return false;
         }
-        self.frame_dirty = true;
+        self.mark_frame_dirty();
         if self.connection_objects.contains(&object) {
             self.connection_objects.retain(|id| *id != object);
             self.connection_index_dirty = true;
@@ -3525,7 +3615,7 @@ impl Engine {
         if !self.objects.contains_key(&object) {
             return Err(RuntimeError::UnknownObject(object));
         }
-        self.frame_dirty = true;
+        self.mark_frame_dirty();
         self.pending_signals.push_back(PendingSignal {
             object,
             signal: signal.to_string(),
@@ -3552,7 +3642,7 @@ impl Engine {
             && self.signal_depth < 64
             && (self.js.is_some() || self.js_reentry.is_some())
         {
-            self.frame_dirty = true;
+            self.mark_frame_dirty();
             self.signal_depth += 1;
             self.dispatch_event(PendingEvent::Signal(PendingSignal {
                 object,
@@ -3922,7 +4012,7 @@ impl Engine {
                 );
                 self.timer_elapsed.remove(&object);
             }
-            self.frame_dirty = true;
+            self.mark_frame_dirty();
             self.pending_signals.push_back(PendingSignal {
                 object,
                 signal: "triggered".to_string(),
@@ -4676,7 +4766,7 @@ impl Engine {
                 false,
             );
             self.behavior_bypass = previous;
-            self.frame_dirty = true;
+            self.mark_frame_dirty();
             self.pending_signals.push_back(PendingSignal {
                 object,
                 signal: "triggered".to_string(),
@@ -7934,7 +8024,7 @@ impl Engine {
                 );
             }
         }
-        self.frame_dirty = true;
+        self.mark_frame_dirty();
     }
 
     pub(crate) fn request_active_focus(&mut self, item: ObjectId) {
@@ -8690,7 +8780,7 @@ impl Engine {
                 args: vec![QmlValue::String(new_text)],
             });
         }
-        self.frame_dirty = true;
+        self.mark_frame_dirty();
     }
 
     fn ti_replace_range(

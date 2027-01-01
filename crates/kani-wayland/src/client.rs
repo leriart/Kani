@@ -13,6 +13,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, FromRawFd};
+use std::time::Duration;
 
 use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{BindError, GlobalError, GlobalList, GlobalListContents, registry_queue_init};
@@ -174,6 +175,17 @@ pub struct FrameInfo {
     pub buffer_size: (u32, u32),
     pub scale: f32,
     pub fractional: bool,
+}
+
+/// Outcome of [`WaylandClient::poll_readable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollReadable {
+    /// The timeout elapsed with no fd readable.
+    TimedOut,
+    /// The Wayland socket is readable; call `guard.read()` then dispatch.
+    WaylandData,
+    /// The extra wakeup fd fired.
+    Wakeup,
 }
 
 /// Errors from the real Wayland client.
@@ -1640,6 +1652,67 @@ impl WaylandClient {
         self.apply_actions()?;
         let _ = self.pump_clipboard_transfers()?;
         Ok(count)
+    }
+
+    /// Prepare a synchronized socket read so the caller can poll the
+    /// connection fd itself (with a timeout, alongside other fds) instead
+    /// of blocking indefinitely. Returns `None` when queued events must be
+    /// dispatched first; call [`WaylandClient::dispatch_pending`] and retry.
+    /// When the fd reports readable, call `read()` on the guard to fill the
+    /// queue, then [`WaylandClient::dispatch_pending`].
+    #[must_use]
+    pub fn prepare_read(&self) -> Option<wayland_backend::client::ReadEventsGuard> {
+        self.event_queue.prepare_read()
+    }
+
+    /// Poll the prepared Wayland fd (and an optional extra wakeup fd) until
+    /// readable or `timeout` elapses. `None` blocks indefinitely. EINTR is
+    /// retried. The guard is borrowed: on [`PollReadable::WaylandData`] call
+    /// `guard.read()` and then dispatch; on other outcomes drop the guard to
+    /// cancel the read preparation.
+    pub fn poll_readable(
+        guard: &wayland_backend::client::ReadEventsGuard,
+        wake_fd: Option<std::os::unix::io::RawFd>,
+        timeout: Option<Duration>,
+    ) -> std::io::Result<PollReadable> {
+        use std::os::fd::AsRawFd as _;
+        let wl_fd = guard.connection_fd().as_raw_fd();
+        let timeout_ms = timeout
+            .map(|d| i32::try_from(d.as_millis()).unwrap_or(i32::MAX))
+            .unwrap_or(-1);
+        let mut fds = vec![libc::pollfd {
+            fd: wl_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        if let Some(fd) = wake_fd {
+            fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let rc = loop {
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            break rc;
+        };
+        if rc == 0 {
+            return Ok(PollReadable::TimedOut);
+        }
+        if fds.len() > 1 && fds[1].revents & libc::POLLIN != 0 {
+            return Ok(PollReadable::Wakeup);
+        }
+        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            return Ok(PollReadable::WaylandData);
+        }
+        Ok(PollReadable::TimedOut)
     }
 
     /// Block until the compositor answers a sync request and dispatch all

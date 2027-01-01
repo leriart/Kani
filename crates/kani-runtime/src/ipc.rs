@@ -1193,9 +1193,23 @@ struct ServerState {
     next_client: AtomicU64,
     shutdown: AtomicBool,
     generation: AtomicU64,
+    /// Optional callback invoked after a request is queued, so the host
+    /// event loop can wake from a blocking wait immediately.
+    request_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl ServerState {
+    fn wake(&self) {
+        let waker = self
+            .request_waker
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
     fn remove_client(&self, client_id: u64) {
         if let Ok(mut clients) = self.clients.lock() {
             clients.remove(&client_id);
@@ -1290,6 +1304,7 @@ impl IpcServer {
             next_client: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
             generation: AtomicU64::new(1),
+            request_waker: Mutex::new(None),
         });
         let accept_state = state.clone();
         let accept = thread::Builder::new()
@@ -1319,6 +1334,15 @@ impl IpcServer {
 
     pub fn set_generation(&self, generation: u64) {
         self.inner.state.generation.store(generation, Ordering::SeqCst);
+    }
+
+    /// Install (or replace) the callback invoked whenever a client request
+    /// is queued for the engine thread. Hosts wire this to their wakeup
+    /// pipe/fd so a blocking event loop reacts to IPC immediately.
+    pub fn set_request_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = self.inner.state.request_waker.lock() {
+            *slot = Some(waker);
+        }
     }
 
     /// Number of currently connected socket clients.
@@ -1412,6 +1436,7 @@ fn accept_loop(listener: UnixListener, state: Arc<ServerState>) {
                             op: IpcSocketOp::Disconnect,
                             reply: mpsc::sync_channel(1).0,
                         });
+                        thread_state.wake();
                     })
                 {
                     if let Ok(mut threads) = state.threads.lock() {
@@ -1631,6 +1656,7 @@ fn serve_client(
         {
             break;
         }
+        state.wake();
         let response = loop {
             if state.shutdown.load(Ordering::SeqCst) {
                 return Ok(());

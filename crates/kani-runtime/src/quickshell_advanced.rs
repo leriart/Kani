@@ -1612,7 +1612,12 @@ fn attach_window_object(engine: &mut Engine, owner: ObjectId, type_name: &str, r
     reg.borrow_mut().attached_window.insert(owner);
     let attached_obj = attached;
     engine.register_native_method(attached_obj, "updateWindow", |engine, object, _args| {
-        refresh_window_attached(engine, object);
+        refresh_window_attached(
+            engine,
+            object,
+            &mut std::collections::HashMap::new(),
+            &mut std::collections::HashMap::new(),
+        );
         Ok(QmlValue::Undefined)
     });
     engine.register_native_method(attached_obj, "itemPosition", |engine, object, args| {
@@ -1657,26 +1662,31 @@ fn attach_window_object(engine: &mut Engine, owner: ObjectId, type_name: &str, r
         let (mx, my) = engine.map_point_from_item(owner, source, x, y);
         Ok(QmlValue::Map(point_map(mx, my)))
     });
-    refresh_window_attached(engine, attached_obj);
+    refresh_window_attached(
+        engine,
+        attached_obj,
+        &mut std::collections::HashMap::new(),
+        &mut std::collections::HashMap::new(),
+    );
 }
 
-fn refresh_window_attached(engine: &mut Engine, attached: ObjectId) {
-    refresh_window_attached_cached(engine, attached, &mut None);
-}
-
-/// [`refresh_window_attached`] with a per-flush cache of focused-item lookups
-/// keyed by window. The previous implementation rescanned the whole window
-/// subtree (`find_focused_item`) for every attached object on every flush,
-/// which cost ~1.7 s per flush for Kabuto's 6k-object tree.
-fn refresh_window_attached_cached(
+fn refresh_window_attached(
     engine: &mut Engine,
     attached: ObjectId,
-    focused_cache: &mut Option<(ObjectId, Option<ObjectId>)>,
+    focused_cache: &mut std::collections::HashMap<ObjectId, Option<ObjectId>>,
+    ancestor_cache: &mut std::collections::HashMap<ObjectId, Option<ObjectId>>,
 ) {
     let Some(owner) = engine.parent(attached) else {
         return;
     };
-    let window = find_window_ancestor(engine, owner);
+    let window = match ancestor_cache.get(&owner) {
+        Some(cached) => *cached,
+        None => {
+            let found = find_window_ancestor(engine, owner);
+            ancestor_cache.insert(owner, found);
+            found
+        }
+    };
     let _ = set_if_changed(
         engine,
         attached,
@@ -1690,7 +1700,14 @@ fn refresh_window_attached_cached(
         .unwrap_or(QmlValue::Null);
     let _ = set_if_changed(engine, attached, "contentItem", content_item);
     let active = window
-        .and_then(|win| focused_item_for_window(engine, win, focused_cache))
+        .and_then(|win| match focused_cache.get(&win) {
+            Some(cached) => *cached,
+            None => {
+                let found = focused_item_for_window(engine, win);
+                focused_cache.insert(win, found);
+                found
+            }
+        })
         .map(QmlValue::Object)
         .or_else(|| window.and_then(|win| engine.get_property(win, "activeFocusItem").ok()))
         .filter(|v| !v.is_nullish())
@@ -1980,11 +1997,13 @@ fn run_adv_flush(engine: &mut Engine, shared: &SharedState, reg: &AdvReg) {
     for region in region_ids_all {
         update_region(engine, region, reg);
     }
-    // Refresh attached Window objects.
-    let attached_ids: Vec<ObjectId> = attached_ids_all;
-    let mut focused_cache: Option<(ObjectId, Option<ObjectId>)> = None;
-    for attached in attached_ids {
-        refresh_window_attached_cached(engine, attached, &mut focused_cache);
+    // Refresh attached Window objects with per-flush focused/ancestor caches.
+    let mut focused_cache: std::collections::HashMap<ObjectId, Option<ObjectId>> =
+        std::collections::HashMap::new();
+    let mut ancestor_cache: std::collections::HashMap<ObjectId, Option<ObjectId>> =
+        std::collections::HashMap::new();
+    for attached in attached_ids_all {
+        refresh_window_attached(engine, attached, &mut focused_cache, &mut ancestor_cache);
     }
     // Sync containers (Scope/Singleton/ShellRoot).
     // `ShellRoot`/`ShellScreen` containers were included by the previous
@@ -2280,6 +2299,10 @@ fn update_system_clock(engine: &mut Engine, object: ObjectId, reg: &AdvReg, firs
     let seconds = day_seconds % 60;
     let mut date = BTreeMap::new();
     date.insert("__date_ms".into(), QmlValue::Number(ms));
+    // SystemClock granularity is one second: only publish (and signal) when
+    // the whole-second value moves. Writing the sub-second `date` map on
+    // every flush would dirty the frame and wake every dependent binding
+    // at display rate for a clock that visibly ticks once per second.
     let changed = {
         let current = get_f64(engine, object, "date")
             .or_else(|| match engine.get_property(object, "date") {
@@ -2287,9 +2310,11 @@ fn update_system_clock(engine: &mut Engine, object: ObjectId, reg: &AdvReg, firs
                 _ => None,
             })
             .unwrap_or(-1.0);
-        (current - ms).abs() > 0.5
+        (current / 1000.0).floor() != (ms / 1000.0).floor()
     };
-    let _ = set_if_changed(engine, object, "date", QmlValue::Map(date));
+    if changed {
+        let _ = set_if_changed(engine, object, "date", QmlValue::Map(date));
+    }
     let _ = set_if_changed(engine, object, "hours", QmlValue::Number(hours as f64));
     let _ = set_if_changed(engine, object, "minutes", QmlValue::Number(minutes as f64));
     let _ = set_if_changed(engine, object, "seconds", QmlValue::Number(seconds as f64));
@@ -2931,19 +2956,9 @@ fn clamp_floating_size(engine: &mut Engine, object: ObjectId) {
 
 /// Focused item for `window`: the engine's authoritative `active_focus_item`
 /// when it lives inside the window subtree (checked by walking parents,
-/// O(depth)), otherwise the legacy subtree scan. Results are cached per flush
-/// in `focused_cache` so many attached objects on one window scan once.
-fn focused_item_for_window(
-    engine: &Engine,
-    window: ObjectId,
-    focused_cache: &mut Option<(ObjectId, Option<ObjectId>)>,
-) -> Option<ObjectId> {
-    if let Some((cached_window, cached_focus)) = focused_cache {
-        if *cached_window == window {
-            return *cached_focus;
-        }
-    }
-    let result = engine
+/// O(depth)), otherwise the legacy subtree scan. Callers memoize per flush.
+fn focused_item_for_window(engine: &Engine, window: ObjectId) -> Option<ObjectId> {
+    engine
         .active_focus_item()
         .filter(|focused| {
             let mut cursor = Some(*focused);
@@ -2960,9 +2975,7 @@ fn focused_item_for_window(
             }
             false
         })
-        .or_else(|| find_focused_item(engine, window));
-    *focused_cache = Some((window, result));
-    result
+        .or_else(|| find_focused_item(engine, window))
 }
 
 fn find_focused_item(engine: &Engine, object: ObjectId) -> Option<ObjectId> {

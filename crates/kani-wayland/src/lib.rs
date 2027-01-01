@@ -44,8 +44,8 @@ pub mod x11;
 pub mod xkb;
 
 pub use client::{
-    ClientError, FrameInfo, SurfaceCapabilities, WaylandClient, WorkspaceGroupInfo, WorkspaceInfo,
-    WorkspaceState,
+    ClientError, FrameInfo, PollReadable, SurfaceCapabilities, WaylandClient, WorkspaceGroupInfo,
+    WorkspaceInfo, WorkspaceState,
 };
 pub use clipboard::{
     ClipboardContent, ClipboardError, ClipboardEvent, ClipboardHistoryEntry, ClipboardOffer,

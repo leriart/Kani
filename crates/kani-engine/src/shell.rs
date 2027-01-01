@@ -80,6 +80,7 @@ pub struct ShellRuntime {
     base_dir: Option<PathBuf>,
     frame_dirty: bool,
     last_video_revision: u64,
+    local_revision: u64,
     source_file: Option<PathBuf>,
     source_str: Option<String>,
     manifest_changed: bool,
@@ -116,6 +117,7 @@ impl ShellRuntime {
             base_dir: None,
             frame_dirty: true,
             last_video_revision: 0,
+            local_revision: 0,
             source_file: None,
             source_str: None,
             manifest_changed: false,
@@ -159,6 +161,7 @@ impl ShellRuntime {
                 self.source_file = None;
                 self.source_str = Some(source.to_string());
                 self.frame_dirty = true;
+                self.local_revision = self.local_revision.wrapping_add(1);
                 self.manifest_changed = true;
                 self.last_video_revision =
                     crate::bridge::video_frame_revision(self.runtime.engine());
@@ -202,6 +205,7 @@ impl ShellRuntime {
                 self.source_file = Some(path.to_path_buf());
                 self.source_str = None;
                 self.frame_dirty = true;
+                self.local_revision = self.local_revision.wrapping_add(1);
                 self.manifest_changed = true;
                 self.last_video_revision =
                     crate::bridge::video_frame_revision(self.runtime.engine());
@@ -453,7 +457,36 @@ impl ShellRuntime {
         if revision != self.last_video_revision {
             self.last_video_revision = revision;
             self.frame_dirty = true;
+            self.local_revision = self.local_revision.wrapping_add(1);
         }
+    }
+
+    /// Combined visual revision for scene caching: the engine frame
+    /// revision folded with live video frame sequences and host-local
+    /// dirty bumps (loads, explicit marks). Stable while nothing visual
+    /// changed, so hosts can skip scene rebuilds and presents when idle.
+    pub fn scene_revision(&mut self) -> u64 {
+        self.refresh_video_revision();
+        self.runtime.engine().frame_revision()
+            ^ self.last_video_revision.rotate_left(23)
+            ^ self.local_revision.rotate_left(41)
+    }
+
+    /// Whether any animation/behavior/transition/async work needs regular
+    /// ticks right now (frame-paced ticking), regardless of timers.
+    pub fn animations_active(&self) -> bool {
+        self.runtime.engine().animations_active()
+    }
+
+    /// Milliseconds until the host must wake to stay on schedule: `0` when
+    /// animations need frame pacing, otherwise the earliest running timer
+    /// deadline, or `None` when fully idle (block until an event arrives;
+    /// hosts may still cap the wait for polled IO/services).
+    pub fn next_wakeup_deadline_ms(&mut self) -> Option<f64> {
+        if self.animations_active() {
+            return Some(0.0);
+        }
+        self.runtime.engine().next_timer_deadline_ms()
     }
 
     /// Runtime diagnostics (parse/load/type/evaluation).
@@ -521,6 +554,7 @@ impl ShellRuntime {
     /// video frame update).
     pub fn mark_frame_dirty(&mut self) {
         self.frame_dirty = true;
+        self.local_revision = self.local_revision.wrapping_add(1);
     }
 
     pub fn set_flush_hooks(&mut self, enabled: bool) {
@@ -533,9 +567,21 @@ impl ShellRuntime {
     /// bindings (for example `parent.width` and anchors) see the same size as
     /// the renderer. Called by the live host before each scene snapshot.
     pub fn set_window_size(&mut self, window: ObjectId, width: u32, height: u32) {
+        // Skip unchanged assignments: the host asks every frame, and even
+        // equal-value writes cost a property lookup each.
         let engine = self.runtime.engine_mut();
-        let _ = engine.set_property(window, "width", width as f64);
-        let _ = engine.set_property(window, "height", height as f64);
+        let current = |engine: &Engine, name: &str| {
+            engine
+                .get_property(window, name)
+                .ok()
+                .and_then(|value| value.as_f64())
+        };
+        if current(engine, "width") != Some(width as f64) {
+            let _ = engine.set_property(window, "width", width as f64);
+        }
+        if current(engine, "height") != Some(height as f64) {
+            let _ = engine.set_property(window, "height", height as f64);
+        }
     }
 
     /// Access host-injected FileView virtual contents (after reload/writes).

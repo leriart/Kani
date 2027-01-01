@@ -616,6 +616,15 @@ fn run_wayland(
             log::init_file(log_path);
             match kani_runtime::IpcServer::bind(dir.join("ipc.sock"), info.instance_id.clone()) {
                 Ok(server) => {
+                    // Wake the blocking wait as soon as a client request is
+                    // queued, so IPC stays responsive without polling.
+                    if let Some(wake_tx) = host.wake_sender() {
+                        use std::io::Write as _;
+                        server.set_request_waker(std::sync::Arc::new(move || {
+                            let mut tx = &wake_tx;
+                            let _ = tx.write_all(&[1u8]);
+                        }));
+                    }
                     runtime.runtime_mut().attach_ipc_server(server.clone());
                     ipc_server = Some(server);
                 }
@@ -665,6 +674,7 @@ fn run_wayland(
         host.poll_protocol_to_runtime(runtime.runtime_mut());
     }
     let initial_records: Vec<_> = host.adapter().windows().cloned().collect();
+    let initial_revision = runtime.scene_revision();
     for record in initial_records {
         if !record.visible || record.surface.is_none() {
             continue;
@@ -682,7 +692,7 @@ fn run_wayland(
             });
         let (scene, _) = runtime.window_scene(object, Some(width as f32), Some(height as f32));
         if host.renderers().contains_key(&record.id) {
-            host.render_window(record.id, &scene)
+            host.render_window_keyed(record.id, &scene, initial_revision)
                 .map_err(|err| err.to_string())?;
         }
     }
@@ -692,8 +702,11 @@ fn run_wayland(
     qml_runtime::trace::phase("first_frame_presented", "mode=live");
     runtime.take_frame_dirty();
     runtime.set_flush_hooks(true);
-    let mut last = Instant::now();
+    let mut last_tick = Instant::now();
     let frame = Duration::from_millis(16);
+    // Idle waits are capped so polled IO (processes/files/sockets) and video
+    // stay fresh even when no timer deadline is pending.
+    let idle_cap = Duration::from_millis(100);
     let mut mtimes = shell_files_mtimes(root_file);
     let mut last_reload_check = Instant::now();
     loop {
@@ -725,8 +738,8 @@ fn run_wayland(
                 });
             runtime.set_window_size(object, width, height);
         }
-        let elapsed = last.elapsed();
-        last = Instant::now();
+        let elapsed = last_tick.elapsed();
+        last_tick = Instant::now();
         runtime.tick(elapsed.as_secs_f64() * 1000.0);
         runtime.flush();
         {
@@ -756,6 +769,7 @@ fn run_wayland(
                     format!("Configuration reload failed: {error}"),
                 );
             } else {
+                host.invalidate_presented();
                 reattach_live_ipc(&mut runtime, ipc_server.as_ref());
                 runtime.runtime_mut().poll_ipc();
                 plan = new_plan;
@@ -788,6 +802,7 @@ fn run_wayland(
                                 &mut window_objects,
                             ) {
                                 Ok(()) => {
+                                    host.invalidate_presented();
                                     reattach_live_ipc(&mut runtime, ipc_server.as_ref());
                                     runtime.runtime_mut().poll_ipc();
                                     plan = new_plan;
@@ -826,38 +841,55 @@ fn run_wayland(
             }
         }
 
-        if runtime.take_frame_dirty() {
-            let records: Vec<_> = host.adapter().windows().cloned().collect();
-            for record in records {
-                if !record.visible || record.surface.is_none() {
-                    continue;
-                }
-                let Some(object) = window_objects.get(&record.id).copied() else {
-                    continue;
-                };
-                let (width, height) = host
-                    .renderers()
-                    .get(&record.id)
-                    .map(|surface| (surface.width, surface.height))
-                    .unwrap_or_else(|| {
-                        let (width, height, _) = kani_host::window_render_size(&record, &screens);
-                        (width, height)
-                    });
-                let (scene, _diagnostics) =
-                    runtime.window_scene(object, Some(width as f32), Some(height as f32));
-                if host.renderers().contains_key(&record.id) {
-                    host.render_window(record.id, &scene)
-                        .map_err(|err| err.to_string())?;
-                }
+        // Present only windows whose presented revision/size is stale. The
+        // per-window check (not a global gate) also handles windows that
+        // became visible since the last change.
+        let _ = runtime.take_frame_dirty();
+        let revision = runtime.scene_revision();
+        let records: Vec<_> = host.adapter().windows().cloned().collect();
+        for record in records {
+            if !record.visible || record.surface.is_none() {
+                continue;
+            }
+            if host.is_scene_current(record.id, revision) {
+                continue;
+            }
+            let Some(object) = window_objects.get(&record.id).copied() else {
+                continue;
+            };
+            let (width, height) = host
+                .renderers()
+                .get(&record.id)
+                .map(|surface| (surface.width, surface.height))
+                .unwrap_or_else(|| {
+                    let (width, height, _) = kani_host::window_render_size(&record, &screens);
+                    (width, height)
+                });
+            let (scene, _diagnostics) =
+                runtime.window_scene(object, Some(width as f32), Some(height as f32));
+            if host.renderers().contains_key(&record.id) {
+                host.render_window_keyed(record.id, &scene, revision)
+                    .map_err(|err| err.to_string())?;
             }
         }
         host.adapter_mut()
             .flush()
             .map_err(|err| err.to_string())?;
-        let spent = last.elapsed();
-        if spent < frame {
-            std::thread::sleep(frame - spent);
+
+        // Block until the next meaningful wakeup instead of busy-looping:
+        // Wayland events (input/frame callbacks, also picked up above),
+        // IPC wakeups, the earliest timer deadline, or the frame interval
+        // while animations are running. Idle shells sleep here.
+        let wait_timeout = match runtime.next_wakeup_deadline_ms() {
+            Some(0.0) => frame.saturating_sub(last_tick.elapsed()),
+            Some(ms) => Duration::from_secs_f64(ms / 1000.0).min(idle_cap),
+            None => idle_cap,
+        };
+        if live_escape_or_closed(&host) {
+            break;
         }
+        host.wait(Some(wait_timeout))
+            .map_err(|err| err.to_string())?;
     }
     for popup in popup_ids {
         let _ = host.adapter_mut().session_mut().close_popup(popup);

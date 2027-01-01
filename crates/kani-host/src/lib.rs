@@ -7,6 +7,9 @@
 //! sizing/plan helpers and headless multi-window rendering without a display.
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -65,6 +68,17 @@ use kani_wayland::{
     SurfacePhase, WaylandClient,
 };
 use kani_wayland::physical_size as scale_physical_size;
+
+/// Outcome of [`ShellHost::wait`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostWait {
+    /// Compositor events were dispatched (input, frame callbacks, ...).
+    WaylandReady,
+    /// The wakeup pipe fired (IPC request from a background thread, ...).
+    Wakeup,
+    /// The timeout elapsed with no events.
+    Timeout,
+}
 
 /// Errors produced by the live shell host.
 #[derive(Debug)]
@@ -140,6 +154,11 @@ pub struct ShellHost {
     last_idle: HashMap<u64, bool>,
     last_shortcut_active: HashMap<u64, bool>,
     input_state: HostInputState,
+    /// Self-pipe used to wake [`ShellHost::wait`] from other threads (IPC).
+    wake_rx: UnixStream,
+    wake_tx: UnixStream,
+    /// Last presented `(scene revision, width, height)` per window.
+    presented: HashMap<WindowId, (u64, u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +218,9 @@ impl ShellHost {
     }
 
     fn with_adapter(adapter: WaylandAdapter) -> Self {
+        let (wake_rx, wake_tx) = UnixStream::pair().expect("host wake pipe");
+        let _ = wake_rx.set_nonblocking(true);
+        let _ = wake_tx.set_nonblocking(true);
         Self {
             adapter,
             renderers: HashMap::new(),
@@ -211,6 +233,9 @@ impl ShellHost {
             last_idle: HashMap::new(),
             last_shortcut_active: HashMap::new(),
             input_state: HostInputState::default(),
+            wake_rx,
+            wake_tx,
+            presented: HashMap::new(),
         }
     }
 
@@ -342,6 +367,108 @@ impl ShellHost {
         Ok(std::mem::take(&mut self.frames))
     }
 
+    /// Wake a thread blocked in [`ShellHost::wait`] (best effort).
+    pub fn wake(&self) {
+        let mut tx = &self.wake_tx;
+        let _ = tx.write_all(&[1u8]);
+    }
+
+    /// A clone of the wakeup sender, for IPC request callbacks etc.
+    pub fn wake_sender(&self) -> Option<UnixStream> {
+        self.wake_tx.try_clone().ok()
+    }
+
+    /// Drain any pending wakeup bytes (called by [`ShellHost::wait`]).
+    fn drain_wake(&mut self) {
+        let mut buf = [0u8; 64];
+        loop {
+            match self.wake_rx.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+    }
+
+    /// Block until Wayland events are ready, the wakeup pipe fires, or
+    /// `timeout` elapses (`None` waits indefinitely). Already-queued events
+    /// are dispatched first and reported immediately. This replaces busy
+    /// polling: an idle shell sleeps here instead of ticking at 60 Hz.
+    pub fn wait(&mut self, timeout: Option<Duration>) -> Result<HostWait, HostError> {
+        // Dispatch everything already queued without blocking.
+        let dispatched = self
+            .adapter
+            .session_mut()
+            .backend_mut()
+            .dispatch_pending()
+            .map_err(|err| HostError::Connection(err.to_string()))?;
+        self.frames.extend(self.adapter.take_frame_ready());
+        if dispatched > 0 || !self.frames.is_empty() {
+            return Ok(HostWait::WaylandReady);
+        }
+        // Flush outgoing requests so the compositor can answer.
+        self.adapter
+            .flush()
+            .map_err(|err| HostError::Connection(err.to_string()))?;
+
+        let client = self.adapter.session_mut().backend_mut();
+        let Some(guard) = client.prepare_read() else {
+            // Another reader holds the queue; just dispatch what is queued.
+            let _ = self.poll()?;
+            return Ok(HostWait::WaylandReady);
+        };
+        use std::os::fd::AsRawFd as _;
+        let outcome = kani_wayland::WaylandClient::poll_readable(
+            &guard,
+            Some(self.wake_rx.as_fd().as_raw_fd()),
+            timeout,
+        )
+        .map_err(|err| HostError::Connection(err.to_string()))?;
+        match outcome {
+            kani_wayland::PollReadable::Wakeup => {
+                drop(guard);
+                self.drain_wake();
+                Ok(HostWait::Wakeup)
+            }
+            kani_wayland::PollReadable::WaylandData => {
+                guard
+                    .read()
+                    .map_err(|err| HostError::Connection(err.to_string()))?;
+                self.adapter
+                    .session_mut()
+                    .backend_mut()
+                    .dispatch_pending()
+                    .map_err(|err| HostError::Connection(err.to_string()))?;
+                self.frames.extend(self.adapter.take_frame_ready());
+                Ok(HostWait::WaylandReady)
+            }
+            kani_wayland::PollReadable::TimedOut => {
+                drop(guard);
+                Ok(HostWait::Timeout)
+            }
+        }
+    }
+
+    /// Whether `window` was already presented for this scene revision and
+    /// size (so rebuilding/presenting again would be redundant work).
+    pub fn is_scene_current(&self, window: WindowId, revision: u64) -> bool {
+        let Some(&(rev, width, height)) = self.presented.get(&window) else {
+            return false;
+        };
+        if rev != revision {
+            return false;
+        }
+        match self.renderers.get(&window) {
+            Some(entry) => entry.width == width && entry.height == height,
+            None => false,
+        }
+    }
+
+    /// Forget all presented-scene records (for example after a reload), so
+    /// the next keyed render presents every window again.
+    pub fn invalidate_presented(&mut self) {
+        self.presented.clear();
+    }
+
     /// Register in-memory font data (for example a QML `FontLoader` font)
     /// with every live window renderer's font store.
     pub fn register_font_data(&mut self, data: Vec<u8>) {
@@ -381,6 +508,38 @@ impl ShellHost {
             &format!("window={} nodes={}", window.0, stats.nodes),
         );
         Ok(stats)
+    }
+
+    /// Present `scene` only when it differs from the last presented scene
+    /// for this window (by caller revision and surface size). Returns
+    /// `Ok(false)` and performs no GPU work and no frame-callback request
+    /// when the scene is already current.
+    pub fn render_window_keyed(
+        &mut self,
+        window: WindowId,
+        scene: &Scene,
+        revision: u64,
+    ) -> Result<bool, HostError> {
+        if self.is_scene_current(window, revision) {
+            return Ok(false);
+        }
+        let entry = self
+            .renderers
+            .get_mut(&window)
+            .ok_or(HostError::MissingSurface(window))?;
+        let (width, height) = (entry.width, entry.height);
+        let physical_scene;
+        let scene = if (entry.scale - 1.0).abs() > 1e-4 {
+            physical_scene = scene.scaled(entry.scale);
+            &physical_scene
+        } else {
+            scene
+        };
+        entry.renderer.mark_frame_dirty();
+        entry.renderer.render_surface(scene)?;
+        let _ = self.adapter.request_frame(window);
+        self.presented.insert(window, (revision, width, height));
+        Ok(true)
     }
 
     /// Render every mapped window using a caller-provided scene provider.
@@ -1385,6 +1544,7 @@ impl ShellHost {
         let active_ids: std::collections::HashSet<WindowId> =
             active.iter().map(|(id, _, _, _, _, _, _)| *id).collect();
         self.renderers.retain(|id, _| active_ids.contains(id));
+        self.presented.retain(|id, _| active_ids.contains(id));
 
         for (id, surface, width, height, scale, buffer_scale, viewport_destination) in active {
             let Some(surface) = surface else {
