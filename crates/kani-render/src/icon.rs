@@ -5,13 +5,13 @@
 //! exact size matches and scalable SVG assets) without requiring Qt or an icon
 //! cache helper. A lazily built filename index keeps repeated lookups cheap.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 const ICON_EXTENSIONS: &[&str] = &["svg", "png", "webp", "jpg", "jpeg", "xpm"];
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct IconIndex {
     by_stem: HashMap<String, Vec<PathBuf>>,
 }
@@ -20,7 +20,9 @@ struct IconIndex {
 pub struct IconTheme {
     search_paths: Vec<PathBuf>,
     preferred_themes: Vec<String>,
-    index: RefCell<Option<IconIndex>>,
+    // `RwLock` (not `RefCell`) so the process-wide default theme can be
+    // shared across threads; the index itself is built once under write lock.
+    index: RwLock<Option<IconIndex>>,
 }
 
 impl std::fmt::Debug for IconTheme {
@@ -44,7 +46,7 @@ impl IconTheme {
         Self {
             search_paths: default_icon_search_paths(),
             preferred_themes: Vec::new(),
-            index: RefCell::new(None),
+            index: RwLock::new(None),
         }
     }
 
@@ -57,7 +59,7 @@ impl IconTheme {
         Self {
             search_paths: paths.into_iter().map(Into::into).collect(),
             preferred_themes: Vec::new(),
-            index: RefCell::new(None),
+            index: RwLock::new(None),
         }
     }
 
@@ -69,7 +71,9 @@ impl IconTheme {
         let path = path.into();
         if !self.search_paths.contains(&path) {
             self.search_paths.push(path);
-            *self.index.get_mut() = None;
+            if let Ok(mut index) = self.index.write() {
+                *index = None;
+            }
         }
     }
 
@@ -80,7 +84,9 @@ impl IconTheme {
         S: Into<String>,
     {
         self.preferred_themes = themes.into_iter().map(Into::into).collect();
-        *self.index.get_mut() = None;
+        if let Ok(mut index) = self.index.write() {
+            *index = None;
+        }
     }
 
     pub fn preferred_themes(&self) -> &[String] {
@@ -88,19 +94,31 @@ impl IconTheme {
     }
 
     /// Clears the cached filename index (call after installing new icons).
-    pub fn refresh(&mut self) {
-        *self.index.get_mut() = None;
+    pub fn refresh(&self) {
+        if let Ok(mut index) = self.index.write() {
+            *index = None;
+        }
     }
 
-    fn ensure_index(&self) -> std::cell::Ref<'_, Option<IconIndex>> {
-        if self.index.borrow().is_none() {
-            let mut index = IconIndex::default();
-            for root in &self.search_paths {
-                collect_icons(root, 0, &mut index.by_stem);
+    /// Snapshot of the lazily built filename index. The index is built once
+    /// under write lock; subsequent calls take a read snapshot (clone of
+    /// the stem map is small compared with a filesystem rescan).
+    fn ensure_index(&self) -> Option<IconIndex> {
+        if let Ok(index) = self.index.read() {
+            if let Some(built) = index.as_ref() {
+                return Some(built.clone());
             }
-            *self.index.borrow_mut() = Some(index);
         }
-        self.index.borrow()
+        let mut built = IconIndex::default();
+        for root in &self.search_paths {
+            collect_icons(root, 0, &mut built.by_stem);
+        }
+        if let Ok(mut slot) = self.index.write() {
+            if slot.is_none() {
+                *slot = Some(built.clone());
+            }
+        }
+        Some(built)
     }
 
     /// Finds an icon path by name, preferring one matching `size` pixels.
@@ -131,10 +149,8 @@ impl IconTheme {
             }
             _ => (name, None),
         };
-        let index_ref = self.ensure_index();
-        let Some(index) = index_ref.as_ref() else {
-            return None;
-        };
+        let index_owned = self.ensure_index()?;
+        let index: &IconIndex = &index_owned;
         let candidates = index.by_stem.get(stem).or_else(|| {
             // Case-insensitive fallback for themes with mixed-case names.
             index
@@ -295,9 +311,53 @@ fn icon_score(path: &Path, preferred_themes: &[String], size: u32) -> (i64, i64,
     )
 }
 
+/// Process-wide default theme. The filename index is built once (lazily, on
+/// first lookup) and shared by every caller; previously each
+/// [`find_theme_icon`] call constructed a fresh [`IconTheme`] and rescanned
+/// every XDG icon directory recursively, which cost ~1 s per scene rebuild
+/// with dozens of `IconImage` objects.
+fn default_theme() -> &'static IconTheme {
+    static THEME: OnceLock<IconTheme> = OnceLock::new();
+    THEME.get_or_init(IconTheme::new)
+}
+
 /// Convenience helper using standard XDG icon search paths.
 pub fn find_theme_icon(name: &str, size: u32) -> Option<PathBuf> {
-    IconTheme::new().find_icon(name, size)
+    default_theme().find_icon(name, size)
+}
+
+/// Icon lookup result cache keyed by `(name, size)`, shared process-wide.
+/// Negative results are cached too: a missing icon would otherwise rescan
+/// the (externally built) index on every scene rebuild.
+fn icon_result_cache() -> &'static Mutex<HashMap<(String, u32), Option<PathBuf>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, u32), Option<PathBuf>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Cached [`find_theme_icon`] for hot scene-building paths. Returns the same
+/// result as [`find_theme_icon`]; the shared theme index makes the first
+/// lookup for a name pay the directory scan once.
+pub fn find_theme_icon_cached(name: &str, size: u32) -> Option<PathBuf> {
+    let key = (name.to_string(), size);
+    if let Ok(cache) = icon_result_cache().lock() {
+        if let Some(found) = cache.get(&key) {
+            return found.clone();
+        }
+    }
+    let found = find_theme_icon(name, size);
+    if let Ok(mut cache) = icon_result_cache().lock() {
+        cache.insert(key, found.clone());
+    }
+    found
+}
+
+/// Drop cached icon results and the shared theme index (for example after
+/// installing new icons at runtime). Next lookups rescan.
+pub fn refresh_icon_caches() {
+    if let Ok(mut cache) = icon_result_cache().lock() {
+        cache.clear();
+    }
+    default_theme().refresh();
 }
 
 #[cfg(test)]

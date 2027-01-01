@@ -1536,7 +1536,7 @@ impl<'a> SceneBuilder<'a> {
             }
         } else {
             let size = size.max(1.0).round() as u32;
-            kani_render::find_theme_icon(raw, size).or_else(|| {
+            kani_render::find_theme_icon_cached(raw, size).or_else(|| {
                 self.base_dir.as_ref().and_then(|dir| {
                     let candidate = dir.join(raw);
                     candidate.is_file().then_some(candidate)

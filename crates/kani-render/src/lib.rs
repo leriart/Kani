@@ -66,7 +66,10 @@ pub use hot::{
     parse_shader_file_ref, ShaderClock, ShaderEntryInfo, ShaderFileSystem, ShaderRegistry,
     ShaderReload, SystemClock, SystemFileSystem, SHADER_FILE_PREFIX,
 };
-pub use icon::{default_icon_search_paths, find_theme_icon, IconTheme};
+pub use icon::{
+    default_icon_search_paths, find_theme_icon, find_theme_icon_cached, refresh_icon_caches,
+    IconTheme,
+};
 pub use image::{
     decode_animation_bytes, decode_image_bytes, decode_image_bytes_with_limits,
     decode_svg_bytes_with_diagnostics, decode_svg_bytes_with_limits, decode_svg_bytes_with_size,
