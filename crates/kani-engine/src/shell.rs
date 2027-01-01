@@ -142,7 +142,7 @@ impl ShellRuntime {
         let mut new_runtime = Runtime::with_config(self.config.clone());
         new_runtime.engine_mut().set_flush_hooks_enabled(false);
         let rewritten = rewrite_qml_enums(source);
-        let result = new_runtime.reload_str(&rewritten);
+        let result = new_runtime.load_str(&rewritten);
         new_runtime.engine_mut().set_flush_hooks_enabled(true);
         match result {
             Ok(root) => {
@@ -176,9 +176,9 @@ impl ShellRuntime {
                     new_runtime.set_shell_root(dir);
                 }
                 let rewritten = rewrite_qml_enums(&source);
-                new_runtime.reload_str(&rewritten)
+                new_runtime.load_str(&rewritten)
             }
-            Err(_) => new_runtime.reload_file(path),
+            Err(_) => new_runtime.load_file(path),
         };
         new_runtime.engine_mut().set_flush_hooks_enabled(true);
         match result {
