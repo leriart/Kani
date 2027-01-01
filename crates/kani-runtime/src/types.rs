@@ -4172,6 +4172,11 @@ fn register_player_object(
     );
     let _ = engine.set_property(object, "__kaniFrameSlot", QmlValue::Number(slot as f64));
 
+    // Playback methods are registered once at creation; re-registering them on
+    // every flush (the previous behavior) dominated startup for shells with
+    // many media objects.
+    register_player_methods(engine, object, &rc);
+
     // Source.
     {
         let rc = rc.clone();
@@ -4503,6 +4508,34 @@ fn register_media_hooks(engine: &mut Engine, shared: SharedState) {
                 shared_state.media_last_clock_ms = clock;
                 dt.round() as u64
             };
+            // Idle fast path: with no clock advance and no error/sync work, a
+            // flush cannot change any media state. Cloning every entry (the
+            // previous behavior) made each flush O(media objects) even when
+            // nothing was playing, which dominated shell startup.
+            if delta == 0 {
+                let any_active = shared_state.media.values().any(|entry| match entry {
+                    MediaEntry::Player(rc) => {
+                        let state = rc.borrow();
+                        state.phase == crate::state::PlaybackPhase::Playing || state.error != 0
+                    }
+                    MediaEntry::Animated(rc) => {
+                        let state = rc.borrow();
+                        state.playing
+                    }
+                    MediaEntry::Output(rc) => {
+                        let state = rc.borrow();
+                        state.last_source_seq == 0
+                    }
+                    MediaEntry::Relay(rc) => {
+                        let state = rc.borrow();
+                        !state.paused && !state.ready
+                    }
+                });
+                if !any_active {
+                    IN_HOOK.with(|flag| flag.set(false));
+                    return;
+                }
+            }
             let entries: Vec<(ObjectId, MediaEntry)> = shared_state
                 .media
                 .iter()
@@ -4520,7 +4553,6 @@ fn register_media_hooks(engine: &mut Engine, shared: SharedState) {
         for (object, entry) in &entries {
             match entry {
                 MediaEntry::Player(rc) => {
-                    register_player_methods(engine, *object, rc);
                     let (updates, error, link) = {
                         let mut state = rc.borrow_mut();
                         let old_error = state.error;

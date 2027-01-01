@@ -526,16 +526,22 @@ pub(crate) fn tick_player_audio(
 
 fn flush_audio_objects(engine: &mut Engine, delta: u64) {
     let dt = runtime_clock_delta(engine, delta);
-    let ids = engine.object_ids();
+    // Iterate the registered SoundEffect states directly instead of scanning
+    // every engine object: with thousands of QML objects this scan (plus the
+    // per-object property reads it triggered) ran on every flush.
+    let states: Vec<(ObjectId, Rc<RefCell<SoundState>>)> = SOUND_STATES
+        .with(|map| map.borrow().iter().map(|(id, state)| (*id, state.clone())).collect());
     let mut updates: Vec<(ObjectId, bool)> = Vec::new();
-    for id in ids {
-        if engine.type_name(id) != Some("SoundEffect") {
+    for (id, state) in states {
+        if engine.object(id).is_none() {
             continue;
         }
-        let state = SOUND_STATES.with(|map| map.borrow().get(&id).cloned());
-        let Some(state) = state else { continue };
         {
             let mut st = state.borrow_mut();
+            // Nothing to produce while paused and no load is pending.
+            if dt == 0 && !st.playing && st.loaded_attempted && st.loaded_source == st.source {
+                continue;
+            }
             st.ensure_loaded();
             let was = st.playing;
             let mut out = Vec::new();

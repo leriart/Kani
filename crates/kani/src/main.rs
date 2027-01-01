@@ -141,6 +141,9 @@ fn exit_daemon(code: i32) {
 
 fn main() {
     let started = Instant::now();
+    // Opt-in startup tracing (KANI_TRACE_STARTUP=1): origin at process start.
+    qml_runtime::trace::init_with_origin(started);
+    qml_runtime::trace::phase("process_start", "backend=rust");
     let argv: Vec<String> = std::env::args().collect();
     // Keep the process name stable at `Kani` for instance tooling (`pgrep -x Kani`).
     if std::fs::read_to_string("/proc/self/comm").is_ok_and(|c| c.trim() != "Kani") {

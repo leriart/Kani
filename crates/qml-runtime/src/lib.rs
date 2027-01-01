@@ -40,6 +40,7 @@ pub mod js;
 pub mod loader;
 pub mod object;
 pub mod states;
+pub mod trace;
 pub mod value;
 
 pub use binding::{Binding, BindingId, BindingInfo, BindingState};
@@ -61,5 +62,6 @@ pub use object::{
     BuiltinKind, FunctionDef, Handler, MethodMeta, ObjectId, Property, PropertyId, PropertyMeta, QmlObject,
     ScopeData, ScopeId, SignalDef, SignalMeta, TypeMetadata, TypeRegistry,
 };
+pub use trace::{StartupTracer, TRACE_ENV};
 pub use input::{InputModifiers, PointerButton};
 pub use value::{FunctionRef, QmlValue};

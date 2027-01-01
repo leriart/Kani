@@ -40,6 +40,7 @@ pub use kani_render::{
     RenderStats, Renderer, Scene, ShapePath, Stroke, TextElideMode, TextStyle, TextWrapMode,
     VerticalAlignment,
 };
+pub use qml_runtime::trace;
 pub use qml_runtime::{Engine, InputModifiers, KeyEvent as InputKeyEvent, LoadError, ObjectId, PointerButton, QmlValue};
 pub use visual::{new_visual_engine, register_visual_types};
 

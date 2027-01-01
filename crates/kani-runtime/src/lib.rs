@@ -46,7 +46,7 @@ pub use kani_shell::window::{
     Anchors, KeyboardInteractivity, Layer, Margins, WindowSpec,
 };
 pub use qml_runtime::{
-    Diagnostic, Engine, EngineConfig, InputModifiers, KeyEvent as InputKeyEvent, LoadError, ObjectId,
+    trace, Diagnostic, Engine, EngineConfig, InputModifiers, KeyEvent as InputKeyEvent, LoadError, ObjectId,
     PointerButton, QmlCacheConfig, QmlValue,
 };
 pub use serde_json;
@@ -243,6 +243,7 @@ pub(crate) fn install_runtime_into(
     greetd::install_greetd_types(engine);
     platform::install_platform_types(engine);
 
+    crate::trace::phase("runtime_types_registered", "");
     quickshell::register_variants_hooks(engine, shared.clone());
     io::register_io_hooks(engine, shared.clone());
     services::register_service_factories(engine);
@@ -265,6 +266,7 @@ pub(crate) fn install_runtime_into(
     platform::register_platform_hooks(engine, shared.clone());
     widgets::register_widget_hooks(engine, shared.clone());
     greetd::register_greetd_hooks(engine, shared.clone());
+    crate::trace::phase("runtime_hooks_installed", "");
 
     {
         let destroy_shared = shared.clone();
@@ -465,13 +467,15 @@ impl Runtime {
     }
 
     pub fn load_str(&mut self, source: &str) -> Result<ObjectId, LoadError> {
-        let root = self.engine.load_str(source)?;
+        let root = crate::trace::timed("runtime_load", "", || self.engine.load_str(source))?;
         self.root = Some(root);
         Ok(root)
     }
 
     pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<ObjectId, LoadError> {
-        let root = self.engine.load_file(path)?;
+        let root = crate::trace::timed("runtime_load", &format!("path={}", path.as_ref().display()), || {
+            self.engine.load_file(path)
+        })?;
         self.root = Some(root);
         Ok(root)
     }

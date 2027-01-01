@@ -187,9 +187,11 @@ impl ShellHost {
     /// The frontend can discover outputs (`screens_from_outputs`), build the
     /// QML manifest plan for those screens and call [`ShellHost::apply_plan`].
     pub fn connect_bare() -> Result<Self, HostError> {
-        let client = WaylandClient::connect_with_config(StateConfig {
-            shm_fallback: false,
-            ..StateConfig::default()
+        let client = kani_engine::trace::timed("host_connect_wayland", "", || {
+            WaylandClient::connect_with_config(StateConfig {
+                shm_fallback: false,
+                ..StateConfig::default()
+            })
         })
         .map_err(|err| HostError::Connection(err.to_string()))?;
         let adapter = WaylandAdapter::from_client(client);
@@ -276,10 +278,19 @@ impl ShellHost {
                 effective.windows.push(window);
             }
         }
-        let ids = self.adapter.apply_plan(&effective)?;
-        self.adapter.flush()?;
-        self.pump_initial_configure(8)?;
-        self.sync_renderers()?;
+        let ids = kani_engine::trace::timed("host_apply_plan_session", "", || {
+            self.adapter.apply_plan(&effective)
+        })?;
+        kani_engine::trace::timed("host_apply_plan_flush_configure", "", || -> Result<(), HostError> {
+            self.adapter.flush()?;
+            self.pump_initial_configure(8)?;
+            Ok(())
+        })?;
+        kani_engine::trace::timed("host_sync_renderers", "", || self.sync_renderers())?;
+        kani_engine::trace::phase(
+            "host_apply_plan_done",
+            &format!("windows={} renderers={}", ids.len(), self.renderers.len()),
+        );
         Ok(ids)
     }
 
@@ -365,6 +376,10 @@ impl ShellHost {
         };
         let stats = entry.renderer.render_surface(scene)?;
         let _ = self.adapter.request_frame(window);
+        kani_engine::trace::phase(
+            "host_first_render",
+            &format!("window={} nodes={}", window.0, stats.nodes),
+        );
         Ok(stats)
     }
 

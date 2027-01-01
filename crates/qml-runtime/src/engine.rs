@@ -912,9 +912,42 @@ impl Engine {
     pub fn load_str(&mut self, source: &str) -> Result<ObjectId, LoadError> {
         self.suppress_behaviors = true;
         let result = (|| {
-            let document = parse_str(source).map_err(LoadError::from_syntax)?;
-            let root = self.load_document_with_dir(&document, None)?;
-            self.flush();
+            let document = crate::trace::timed(
+                "qml_parse",
+                &format!("source_len={}", source.len()),
+                || parse_str(source),
+            )
+            .map_err(LoadError::from_syntax)?;
+            let objects_before = self.objects.len();
+            let root = crate::trace::timed("qml_objects_built", "", || {
+                self.load_document_with_dir(&document, None)
+            })?;
+            if crate::trace::enabled() {
+                crate::trace::phase(
+                    "qml_objects_built_detail",
+                    &format!(
+                        "objects={} bindings={}",
+                        self.objects.len() - objects_before,
+                        self.bindings.len()
+                    ),
+                );
+            }
+            crate::trace::timed("qml_flush_initial", "", || self.flush());
+            if crate::trace::enabled() {
+                let stats = &self.load_stats;
+                crate::trace::phase(
+                    "qml_load_stats",
+                    &format!(
+                        "parsed={} cache_hits={} files_read={} components={} singletons={} binding_evals={}",
+                        stats.parsed_documents,
+                        stats.parse_cache_hits,
+                        stats.files_read,
+                        stats.component_instances,
+                        stats.singleton_instances,
+                        stats.binding_evaluations
+                    ),
+                );
+            }
             Ok(root)
         })();
         self.suppress_behaviors = false;
@@ -1040,12 +1073,47 @@ impl Engine {
         self.suppress_behaviors = true;
         let result = (|| {
             let path = path.as_ref();
-            let document = self.parse_qml_file(path)?;
+            let document = crate::trace::timed(
+                "qml_parse",
+                &format!("path={}", path.display()),
+                || self.parse_qml_file(path),
+            )?;
             let parent = path.parent().map(Path::to_path_buf);
             self.shell_root = parent.clone();
-            self.preload_import_directories(&document, parent.as_deref());
-            let root = self.load_document_with_dir(&document, parent)?;
-            self.flush();
+            crate::trace::timed("qml_preload_imports", "", || {
+                self.preload_import_directories(&document, parent.as_deref())
+            });
+            let objects_before = self.objects.len();
+            let root = crate::trace::timed("qml_objects_built", "", || {
+                self.load_document_with_dir(&document, parent)
+            })?;
+            if crate::trace::enabled() {
+                crate::trace::phase(
+                    "qml_objects_built_detail",
+                    &format!(
+                        "objects={} bindings={}",
+                        self.objects.len() - objects_before,
+                        self.bindings.len()
+                    ),
+                );
+            }
+            crate::trace::timed("qml_flush_initial", "", || self.flush());
+            if crate::trace::enabled() {
+                let stats = &self.load_stats;
+                crate::trace::phase(
+                    "qml_load_stats",
+                    &format!(
+                        "parsed={} preloaded={} cache_hits={} files_read={} components={} singletons={} binding_evals={}",
+                        stats.parsed_documents,
+                        stats.preloaded_documents,
+                        stats.parse_cache_hits,
+                        stats.files_read,
+                        stats.component_instances,
+                        stats.singleton_instances,
+                        stats.binding_evaluations
+                    ),
+                );
+            }
             Ok(root)
         })();
         self.suppress_behaviors = false;

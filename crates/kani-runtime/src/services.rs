@@ -2908,11 +2908,34 @@ fn poll_raw_level_sources(engine: &mut Engine, shared: &SharedState) {
                     raw_processes.remove(&object);
                 }
             } else if let Some(fallback) = raw_fallbacks.get_mut(&object) {
-                let frame = fallback.next_frame();
-                if let Some(model) = raw_levels.get_mut(&object) {
-                    let count = model.frame_count() + 1;
-                    model.feed_normalized(&frame, count);
-                    changed = true;
+                // Gate synthetic fallback frames to the source's framerate.
+                // Previously a frame was fabricated on *every* engine flush
+                // (initial load flushes included), each one setting `levels`
+                // and incrementing `frameCount`, which dirtied every bound
+                // visualizer binding and made startup cost seconds.
+                let now = engine.clock_ms();
+                let due = match raw_levels.get(&object) {
+                    Some(model) => {
+                        let interval = if fallback.framerate > 0 {
+                            1000.0 / fallback.framerate as f64
+                        } else {
+                            33.0
+                        };
+                        match model.last_frame_clock() {
+                            Some(last) => now - last >= interval,
+                            None => true,
+                        }
+                    }
+                    None => false,
+                };
+                if due {
+                    let frame = fallback.next_frame();
+                    if let Some(model) = raw_levels.get_mut(&object) {
+                        model.set_last_frame_clock(now);
+                        let count = model.frame_count() + 1;
+                        model.feed_normalized(&frame, count);
+                        changed = true;
+                    }
                 }
             }
             if changed {

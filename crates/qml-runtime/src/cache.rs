@@ -155,6 +155,10 @@ pub struct QmlDiskCache {
     options: String,
     stats: QmlCacheStats,
     temp_counter: u64,
+    /// Running (entry count, total bytes) written through this handle, used
+    /// to avoid a full directory scan after every store. `None` until the
+    /// first store; re-synced from disk whenever limits are enforced.
+    tracked_entries: Option<(usize, u64)>,
 }
 
 impl QmlDiskCache {
@@ -169,6 +173,7 @@ impl QmlDiskCache {
             options: options.into(),
             stats: QmlCacheStats::default(),
             temp_counter: 0,
+            tracked_entries: None,
         })
     }
 
@@ -354,7 +359,33 @@ impl QmlDiskCache {
         }
         self.stats.writes += 1;
         self.stats.bytes_written += blob.len() as u64;
-        self.enforce_limits();
+        // Track the running entry count/byte total locally: rescanning the
+        // whole cache directory after every store made cold-start writes
+        // O(entries^2) (61 files -> 61 full scans, each stat-ing every entry).
+        // The full scan only runs once a limit is actually exceeded, or when
+        // the tracked totals are unknown (startup/eviction).
+        let entry_len = blob.len() as u64;
+        if self.tracked_entries.is_none() {
+            self.tracked_entries = Some((0, 0));
+        }
+        let (mut count, mut total) = self.tracked_entries.unwrap_or((0, 0));
+        // `entry` may overwrite a previous entry with the same key; count it
+        // once by checking whether the renamed file replaced anything only
+        // approximately: stores are keyed by content hash, so a repeated store
+        // of the same path+content is rare. The periodic full rescan below
+        // (when limits are exceeded) re-syncs the tracked totals exactly.
+        count += 1;
+        total += entry_len;
+        self.tracked_entries = Some((count, total));
+        if count > self.max_entries || total > self.max_bytes {
+            let removed = self.enforce_limits();
+            let _ = removed;
+            // Re-sync tracked totals after the authoritative scan.
+            let entries = self.collect_entries();
+            let synced_count = entries.len() as usize;
+            let synced_total: u64 = entries.iter().map(|(_, len, _)| *len).sum();
+            self.tracked_entries = Some((synced_count, synced_total));
+        }
         true
     }
 

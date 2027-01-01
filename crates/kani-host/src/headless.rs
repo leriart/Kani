@@ -166,11 +166,15 @@ impl HeadlessShell {
             .load_file(path)
             .map_err(|err| HostError::Load(err.to_string()))?;
         self.refresh_metadata();
-        self.apply_manifest()?;
-        self.runtime.flush();
+        kani_engine::trace::timed("host_apply_manifest", "", || self.apply_manifest())?;
+        kani_engine::trace::timed("host_flush", "", || self.runtime.flush());
         let _ = self.pump_protocol_actions()?;
         let _ = self.runtime.take_manifest_changed();
         self.frame_dirty = true;
+        kani_engine::trace::phase(
+            "headless_loaded",
+            &format!("objects={} diagnostics={}", self.objects, self.diagnostics),
+        );
         Ok(())
     }
 
@@ -181,11 +185,15 @@ impl HeadlessShell {
             .load_str(source)
             .map_err(|err| HostError::Load(err.to_string()))?;
         self.refresh_metadata();
-        self.apply_manifest()?;
-        self.runtime.flush();
+        kani_engine::trace::timed("host_apply_manifest", "", || self.apply_manifest())?;
+        kani_engine::trace::timed("host_flush", "", || self.runtime.flush());
         let _ = self.pump_protocol_actions()?;
         let _ = self.runtime.take_manifest_changed();
         self.frame_dirty = true;
+        kani_engine::trace::phase(
+            "headless_loaded",
+            &format!("objects={} diagnostics={}", self.objects, self.diagnostics),
+        );
         Ok(())
     }
 
@@ -1283,9 +1291,11 @@ impl HeadlessShell {
 
     /// Run `ticks` deterministic steps of 16 ms each.
     pub fn run_ticks(&mut self, ticks: u32) {
-        for _ in 0..ticks {
-            self.tick(16.0);
-        }
+        kani_engine::trace::timed("headless_ticks", &format!("ticks={ticks}"), || {
+            for _ in 0..ticks {
+                self.tick(16.0);
+            }
+        });
     }
 
     /// Request and acknowledge one frame callback per visible window.
@@ -1361,7 +1371,8 @@ impl HeadlessShell {
         let gpu = match &self.gpu {
             Some(gpu) => gpu.clone(),
             None => {
-                let created = GpuShared::new()?;
+                let created =
+                    kani_engine::trace::timed("gpu_shared_new", "", || GpuShared::new())?;
                 self.gpu = Some(created.clone());
                 created
             }

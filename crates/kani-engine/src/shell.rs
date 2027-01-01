@@ -23,6 +23,7 @@ use qml_runtime::{Engine, ObjectId, QmlValue};
 
 use crate::bridge::{build_object_scene, build_window_scene};
 use crate::preprocess::rewrite_qml_enums;
+pub use qml_runtime::trace;
 
 /// Convert a runtime screen description to a session `ScreenInfo`.
 pub fn screen_info_from_runtime(screen: &Screen) -> ScreenInfo {
@@ -139,9 +140,14 @@ impl ShellRuntime {
     /// untouched.
     pub fn load_str(&mut self, source: &str) -> Result<ObjectId, qml_runtime::LoadError> {
         clear_runtime_frame_slots(&self.runtime);
-        let mut new_runtime = Runtime::with_config(self.config.clone());
+        let mut new_runtime = crate::trace::timed("runtime_init", "", || {
+            Runtime::with_config(self.config.clone())
+        });
         new_runtime.engine_mut().set_flush_hooks_enabled(false);
-        let rewritten = rewrite_qml_enums(source);
+        let rewritten =
+            crate::trace::timed("qml_enum_rewrite", &format!("source_len={}", source.len()), || {
+                rewrite_qml_enums(source)
+            });
         let result = new_runtime.load_str(&rewritten);
         new_runtime.engine_mut().set_flush_hooks_enabled(true);
         match result {
@@ -168,14 +174,20 @@ impl ShellRuntime {
         let path = path.as_ref();
         let parent = path.parent().map(Path::to_path_buf);
         clear_runtime_frame_slots(&self.runtime);
-        let mut new_runtime = Runtime::with_config(self.config.clone());
+        let mut new_runtime = crate::trace::timed("runtime_init", "", || {
+            Runtime::with_config(self.config.clone())
+        });
         new_runtime.engine_mut().set_flush_hooks_enabled(false);
         let result = match std::fs::read_to_string(path) {
             Ok(source) => {
                 if let Some(dir) = &parent {
                     new_runtime.set_shell_root(dir);
                 }
-                let rewritten = rewrite_qml_enums(&source);
+                let rewritten = crate::trace::timed(
+                    "qml_enum_rewrite",
+                    &format!("source_len={}", source.len()),
+                    || rewrite_qml_enums(&source),
+                );
                 new_runtime.load_str(&rewritten)
             }
             Err(_) => new_runtime.load_file(path),
@@ -460,7 +472,17 @@ impl ShellRuntime {
     /// directly applicable through `Session::apply_plan`.
     pub fn session_plan(&self, screens: &[ScreenInfo]) -> ManifestSessionPlan {
         let manifest = self.manifest();
-        manifest_session_plan(&manifest, Some(self.engine()), screens)
+        let plan = manifest_session_plan(&manifest, Some(self.engine()), screens);
+        crate::trace::phase(
+            "manifest_session_plan",
+            &format!(
+                "entries={} popups={} plan_windows={}",
+                plan.entries.len(),
+                plan.popups.len(),
+                plan.plan.windows.len()
+            ),
+        );
+        plan
     }
 
     /// Snapshot one QML window object into an isolated scene. `width` and

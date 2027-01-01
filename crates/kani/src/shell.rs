@@ -192,10 +192,19 @@ fn load_runtime(
     screens: &[ScreenInfo],
     isolated: bool,
 ) -> Result<ShellRuntime, String> {
-    let config = runtime_config(isolated).with_real_processes(!isolated);
+    let config = trace_timed_config(isolated);
     let mut runtime = ShellRuntime::with_screens(config, screens);
     runtime.load_file(root_file).map_err(|err| err.to_string())?;
     Ok(runtime)
+}
+
+fn trace_timed_config(isolated: bool) -> RuntimeConfig {
+    qml_runtime::trace::timed(
+        "runtime_config",
+        &format!("isolated={isolated}"),
+        || runtime_config(isolated),
+    )
+    .with_real_processes(!isolated)
 }
 
 fn shell_id_for(config: &Path, pragmas: &launch::Pragmas) -> String {
@@ -298,11 +307,14 @@ fn headless_shell(
     verbose: bool,
     started: Instant,
 ) -> i32 {
-    let mut headless = HeadlessShell::new(runtime_config(false), screens.to_vec());
+    let mut headless = qml_runtime::trace::timed("headless_new", "", || {
+        HeadlessShell::new(runtime_config(false), screens.to_vec())
+    });
     if let Err(error) = headless.load_file(root_file) {
         eprintln!("kani: failed to load {:?}: {error}", root_file.display());
         return 1;
     }
+    qml_runtime::trace::phase("headless_shell_loaded", "");
     if verbose {
         for diagnostic in headless.runtime().diagnostics() {
             log::emit(log::Level::Warn, "kani.qml", diagnostic.to_string());
@@ -336,12 +348,16 @@ fn headless_shell(
             }
         }
     });
+    if ipc_server.is_some() {
+        qml_runtime::trace::phase("ipc_ready", "mode=headless");
+    }
     if let Some(path) = env_nonempty("KANI_FRAMES_FILE") {
         if let Err(error) = headless.runtime_mut().start_frame_log(&path) {
             eprintln!("kani: could not start frame log: {error}");
         }
     }
     headless.run_ticks(ticks);
+    qml_runtime::trace::phase("first_frame_presented_headless", &format!("ticks={ticks}"));
     let report = headless.report();
     println!(
         "Configuration loaded: {} ({} objects, {} diagnostics) [rs headless]",
@@ -358,7 +374,8 @@ fn headless_shell(
         report.frames_presented
     );
     if report.manifest_windows > 0 {
-        match headless.render_offscreen(1, 256) {
+        match qml_runtime::trace::timed("offscreen_render", "", || headless.render_offscreen(1, 256))
+        {
             Ok(summary) => println!("Offscreen render: {} window scene(s)", summary.rendered),
             Err(_) => println!("Offscreen render: skipped (no wgpu adapter)"),
         }
@@ -559,7 +576,9 @@ fn run_wayland(
     verbose: bool,
 ) -> Result<i32, String> {
     let mut host = ShellHost::connect_bare().map_err(|err| err.to_string())?;
-    let mut x11_live = X11LiveController::from_environment(true);
+    let mut x11_live = qml_runtime::trace::timed("x11_live_init", "", || {
+        X11LiveController::from_environment(true)
+    });
     let mut screens: Vec<ScreenInfo> =
         screens_from_outputs(host.adapter().session().backend());
     if screens.is_empty() {
@@ -610,6 +629,9 @@ fn run_wayland(
         "kani",
         format!("Configuration Loaded: {}", root_file.display()),
     );
+    if ipc_server.is_some() {
+        qml_runtime::trace::phase("ipc_ready", "mode=live");
+    }
     if let Some(path) = env_nonempty("KANI_FRAMES_FILE") {
         if let Err(error) = runtime.start_frame_log(&path) {
             log::emit(log::Level::Warn, "kani", format!("Could not start frame log: {error}"));
@@ -667,6 +689,7 @@ fn run_wayland(
     host.adapter_mut()
         .flush()
         .map_err(|err| err.to_string())?;
+    qml_runtime::trace::phase("first_frame_presented", "mode=live");
     runtime.take_frame_dirty();
     runtime.set_flush_hooks(true);
     let mut last = Instant::now();

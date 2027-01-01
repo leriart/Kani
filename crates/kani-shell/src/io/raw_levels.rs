@@ -197,6 +197,10 @@ pub struct RawLevelSource {
     error: String,
     pid: Option<u32>,
     run_id: u64,
+    /// Engine-clock timestamp (ms) of the last synthetic fallback frame, used
+    /// to gate fallback generation to `framerate` instead of fabricating a
+    /// frame on every flush.
+    last_frame_clock_ms: Option<f64>,
 }
 
 impl Default for RawLevelSource {
@@ -214,6 +218,7 @@ impl Default for RawLevelSource {
             error: String::new(),
             pid: None,
             run_id: 0,
+            last_frame_clock_ms: None,
         }
     }
 }
@@ -253,6 +258,16 @@ impl RawLevelSource {
 
     pub fn error(&self) -> &str {
         &self.error
+    }
+
+    /// Engine-clock timestamp (ms) of the last synthetic fallback frame.
+    pub fn last_frame_clock(&self) -> Option<f64> {
+        self.last_frame_clock_ms
+    }
+
+    /// Record the engine-clock timestamp of a synthetic fallback frame.
+    pub fn set_last_frame_clock(&mut self, now_ms: f64) {
+        self.last_frame_clock_ms = Some(now_ms);
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -311,6 +326,7 @@ impl RawLevelSource {
         self.levels.clear();
         self.peak = 0.0;
         self.frame_count = 0;
+        self.last_frame_clock_ms = None;
         self.running = true;
         self.error.clear();
         true
@@ -372,6 +388,7 @@ impl RawLevelSource {
             return false;
         }
         self.framerate = framerate;
+        self.last_frame_clock_ms = None;
         self.restart_if_active();
         true
     }
@@ -547,6 +564,24 @@ mod tests {
         assert_eq!(source.error(), "no cava");
         assert!(!source.want_running);
         assert!(!source.take_start_order());
+    }
+
+    /// Regression: the synthetic fallback gate relies on
+    /// `last_frame_clock` being reset on start and on framerate change so the
+    /// first frame after (re)start is immediate and later frames respect the
+    /// configured interval.
+    #[test]
+    fn fallback_clock_resets_on_start_and_framerate_change() {
+        let mut source = RawLevelSource::default();
+        assert_eq!(source.last_frame_clock(), None);
+        source.set_last_frame_clock(100.0);
+        assert_eq!(source.last_frame_clock(), Some(100.0));
+        source.set_framerate(60);
+        assert_eq!(source.last_frame_clock(), None, "framerate change resets the gate");
+        source.set_last_frame_clock(200.0);
+        assert!(source.request_start());
+        assert!(source.mark_started(42));
+        assert_eq!(source.last_frame_clock(), None, "start resets the gate");
     }
 
     #[test]

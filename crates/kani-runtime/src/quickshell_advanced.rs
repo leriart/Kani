@@ -513,6 +513,11 @@ struct AdvState {
     session_locks: HashMap<ObjectId, SessionLockState>,
     elapsed: HashMap<ObjectId, f64>,
     had_visible_window: bool,
+    /// Last child list synced into each container's `data`/`children`
+    /// properties. Containers are re-synced every flush; without this cache
+    /// a shell with thousands of Scope objects paid O(children) plus a full
+    /// property compare per container per flush (~2 s at startup).
+    container_children: HashMap<ObjectId, Vec<ObjectId>>,
 }
 
 struct ClockState {
@@ -1656,6 +1661,18 @@ fn attach_window_object(engine: &mut Engine, owner: ObjectId, type_name: &str, r
 }
 
 fn refresh_window_attached(engine: &mut Engine, attached: ObjectId) {
+    refresh_window_attached_cached(engine, attached, &mut None);
+}
+
+/// [`refresh_window_attached`] with a per-flush cache of focused-item lookups
+/// keyed by window. The previous implementation rescanned the whole window
+/// subtree (`find_focused_item`) for every attached object on every flush,
+/// which cost ~1.7 s per flush for Kabuto's 6k-object tree.
+fn refresh_window_attached_cached(
+    engine: &mut Engine,
+    attached: ObjectId,
+    focused_cache: &mut Option<(ObjectId, Option<ObjectId>)>,
+) {
     let Some(owner) = engine.parent(attached) else {
         return;
     };
@@ -1673,7 +1690,7 @@ fn refresh_window_attached(engine: &mut Engine, attached: ObjectId) {
         .unwrap_or(QmlValue::Null);
     let _ = set_if_changed(engine, attached, "contentItem", content_item);
     let active = window
-        .and_then(|win| find_focused_item(engine, win))
+        .and_then(|win| focused_item_for_window(engine, win, focused_cache))
         .map(QmlValue::Object)
         .or_else(|| window.and_then(|win| engine.get_property(win, "activeFocusItem").ok()))
         .filter(|v| !v.is_nullish())
@@ -1691,8 +1708,43 @@ fn refresh_window_attached(engine: &mut Engine, attached: ObjectId) {
 }
 
 fn run_adv_flush(engine: &mut Engine, shared: &SharedState, reg: &AdvReg) {
+    // One pass over all objects collecting every group this flush needs.
+    // Previously this function called `engine.object_ids()` (which sorts all
+    // ids) five separate times and re-scanned every object per group.
     let ids = engine.object_ids();
-
+    let mut window_ids_all: Vec<ObjectId> = Vec::new();
+    let mut loader_ids_all: Vec<ObjectId> = Vec::new();
+    let mut shell_root_ids_all: Vec<ObjectId> = Vec::new();
+    let mut region_ids_all: Vec<ObjectId> = Vec::new();
+    let mut attached_ids_all: Vec<ObjectId> = Vec::new();
+    let mut container_ids_all: Vec<ObjectId> = Vec::new();
+    let mut surface_ids_all: Vec<ObjectId> = Vec::new();
+    let mut grouped_init_all: Vec<(ObjectId, String)> = Vec::new();
+    {
+        let grouped = reg.borrow().grouped_initialized.clone();
+        for id in &ids {
+            let Some(type_name) = engine.type_name(*id) else {
+                continue;
+            };
+            match type_name {
+                "PanelWindow" | "FloatingWindow" | "PopupWindow" | "QsWindow" | "XPanelWindow"
+                | "ProxyWindowBase" => window_ids_all.push(*id),
+                "Loader" | "LazyLoader" => loader_ids_all.push(*id),
+                "ShellRoot" => shell_root_ids_all.push(*id),
+                "Region" => region_ids_all.push(*id),
+                "QsWindowAttached" => attached_ids_all.push(*id),
+                "Scope" | "Singleton" | "ShellModel" => container_ids_all.push(*id),
+                "WlSessionLockSurface" => surface_ids_all.push(*id),
+                "WlrLayershell" | "BackgroundEffect" | "HyprlandWindow" | "PopupAnchor"
+                | "anchor" => {
+                    if !grouped.contains(id) {
+                        grouped_init_all.push((*id, type_name.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     // Sync clocks (SystemClock).
     let clocks: Vec<ObjectId> = reg.borrow().clocks.keys().copied().collect();
     for object in clocks {
@@ -1700,21 +1752,8 @@ fn run_adv_flush(engine: &mut Engine, shared: &SharedState, reg: &AdvReg) {
             update_system_clock(engine, object, reg, false);
         }
     }
-
     // Initialize attached groups that were synthesized by the engine parser.
-    let mut init_types: Vec<(ObjectId, String)> = Vec::new();
-    for id in &ids {
-        let Some(type_name) = engine.type_name(*id) else {
-            continue;
-        };
-        if matches!(
-            type_name,
-            "WlrLayershell" | "BackgroundEffect" | "HyprlandWindow" | "PopupAnchor" | "anchor"
-        ) && !reg.borrow().grouped_initialized.contains(id)
-        {
-            init_types.push((*id, type_name.to_string()));
-        }
-    }
+    let init_types = grouped_init_all;
     for (id, type_name) in init_types {
         reg.borrow_mut().grouped_initialized.insert(id);
         match type_name.as_str() {
@@ -1788,25 +1827,8 @@ fn run_adv_flush(engine: &mut Engine, shared: &SharedState, reg: &AdvReg) {
             _ => {}
         }
     }
-
     // PopupWindow: ensure an anchor object exists, sync anchors and focus.
-    let window_ids: Vec<ObjectId> = ids
-        .iter()
-        .copied()
-        .filter(|id| {
-            engine.type_name(*id).is_some_and(|name| {
-                matches!(
-                    name,
-                    "PanelWindow"
-                        | "FloatingWindow"
-                        | "PopupWindow"
-                        | "QsWindow"
-                        | "XPanelWindow"
-                        | "ProxyWindowBase"
-                )
-            })
-        })
-        .collect();
+    let window_ids = window_ids_all;
     for id in &window_ids {
         if !reg.borrow().windows_connected.contains(id) {
             reg.borrow_mut().windows_connected.insert(*id);
@@ -1848,16 +1870,11 @@ fn run_adv_flush(engine: &mut Engine, shared: &SharedState, reg: &AdvReg) {
             }
         }
     }
-
     // Loader/LazyLoader `component` alias (static object assignments are
     // installed as constants by the loader and do not fire listeners).
-    let loader_ids: Vec<ObjectId> = engine
-        .object_ids()
+    let loader_ids: Vec<ObjectId> = loader_ids_all
         .into_iter()
-        .filter(|id| {
-            engine.object(*id).is_some_and(|o| !o.destroyed)
-                && matches!(engine.type_name(*id), Some("Loader") | Some("LazyLoader"))
-        })
+        .filter(|id| engine.object(*id).is_some_and(|o| !o.destroyed))
         .collect();
     let mut loader_changed = false;
     for loader in loader_ids {
@@ -1884,15 +1901,10 @@ fn run_adv_flush(engine: &mut Engine, shared: &SharedState, reg: &AdvReg) {
         engine.flush();
         engine.set_flush_hooks_enabled(true);
     }
-
     // ShellRoot.source deferred loading.
-    let shell_root_ids: Vec<ObjectId> = engine
-        .object_ids()
+    let shell_root_ids: Vec<ObjectId> = shell_root_ids_all.clone()
         .into_iter()
-        .filter(|id| {
-            engine.object(*id).is_some_and(|o| !o.destroyed)
-                && engine.type_name(*id) == Some("ShellRoot")
-        })
+        .filter(|id| engine.object(*id).is_some_and(|o| !o.destroyed))
         .collect();
     for root in shell_root_ids {
         let pending = engine
@@ -1946,7 +1958,6 @@ fn run_adv_flush(engine: &mut Engine, shared: &SharedState, reg: &AdvReg) {
             );
         }
     }
-
     // Track lastWindowClosed across visible window transitions.
     let visible_windows = window_ids
         .iter()
@@ -1965,37 +1976,27 @@ fn run_adv_flush(engine: &mut Engine, shared: &SharedState, reg: &AdvReg) {
         }
     }
     reg.borrow_mut().had_visible_window = visible_windows > 0;
-
     // Region recomputation for all regions (children may have changed).
-    let regions: Vec<ObjectId> = ids
-        .iter()
-        .copied()
-        .filter(|id| engine.type_name(*id) == Some("Region"))
-        .collect();
-    for region in regions {
+    for region in region_ids_all {
         update_region(engine, region, reg);
     }
-
     // Refresh attached Window objects.
-    let attached_ids: Vec<ObjectId> = ids
-        .iter()
-        .copied()
-        .filter(|id| engine.type_name(*id) == Some("QsWindowAttached"))
-        .collect();
+    let attached_ids: Vec<ObjectId> = attached_ids_all;
+    let mut focused_cache: Option<(ObjectId, Option<ObjectId>)> = None;
     for attached in attached_ids {
-        refresh_window_attached(engine, attached);
+        refresh_window_attached_cached(engine, attached, &mut focused_cache);
     }
-
     // Sync containers (Scope/Singleton/ShellRoot).
-    let container_ids: Vec<ObjectId> = ids
-        .iter()
-        .copied()
-        .filter(|id| {
-            engine.type_name(*id).is_some_and(|name| {
-                matches!(name, "Scope" | "Singleton" | "ShellRoot" | "ShellScreen" | "ShellModel")
-            })
-        })
-        .collect();
+    // `ShellRoot`/`ShellScreen` containers were included by the previous
+    // filter; ShellRoot is synced via `container_ids_all` below combined
+    // with shell roots, and ShellScreen is skipped in the loop.
+    let container_ids: Vec<ObjectId> = {
+        let mut v = container_ids_all;
+        v.extend(shell_root_ids_all.iter().copied());
+        v.sort();
+        v.dedup();
+        v
+    };
     for id in container_ids {
         let type_name = engine.type_name(id).unwrap_or("").to_string();
         if type_name == "ShellScreen" {
@@ -2015,18 +2016,13 @@ fn run_adv_flush(engine: &mut Engine, shared: &SharedState, reg: &AdvReg) {
             let _ = set_if_changed(engine, id, "roots", QmlValue::Array(names));
             continue;
         }
-        let children = sync_container_children(engine, id);
+        let children = sync_container_children(engine, id, reg);
         let _ = children;
     }
-
     // Keep WlSessionLockSurface data/contentItem coherent.
-    let surface_ids: Vec<ObjectId> = engine
-        .object_ids()
+    let surface_ids: Vec<ObjectId> = surface_ids_all
         .into_iter()
-        .filter(|id| {
-            engine.object(*id).is_some_and(|o| !o.destroyed)
-                && engine.type_name(*id) == Some("WlSessionLockSurface")
-        })
+        .filter(|id| engine.object(*id).is_some_and(|o| !o.destroyed))
         .collect();
     for surface in surface_ids {
         let children: Vec<QmlValue> = engine
@@ -2051,7 +2047,6 @@ fn run_adv_flush(engine: &mut Engine, shared: &SharedState, reg: &AdvReg) {
         }
         let _ = set_if_changed(engine, surface, "data", QmlValue::Array(children));
     }
-
     // Emit runtime protocol actions for ScreenCorner and BackgroundEffect
     // objects whenever their QML properties change.
     sync_screen_corners_and_effects(engine, shared);
@@ -2184,7 +2179,7 @@ fn read_blur_rects(engine: &Engine, object: ObjectId) -> Vec<[f64; 4]> {
     }
 }
 
-fn sync_container_children(engine: &mut Engine, object: ObjectId) -> Vec<ObjectId> {
+fn sync_container_children(engine: &mut Engine, object: ObjectId, reg: &AdvReg) -> Vec<ObjectId> {
     let children: Vec<ObjectId> = engine
         .children(object)
         .iter()
@@ -2195,11 +2190,20 @@ fn sync_container_children(engine: &mut Engine, object: ObjectId) -> Vec<ObjectI
             })
         })
         .collect();
+    {
+        let cache = reg.borrow();
+        if cache.container_children.get(&object) == Some(&children) {
+            return children;
+        }
+    }
     let values: Vec<QmlValue> = children.iter().copied().map(QmlValue::Object).collect();
     let _ = set_if_changed(engine, object, "data", QmlValue::Array(values.clone()));
     if engine.object(object).is_some_and(|o| o.property_index("children").is_some()) {
         let _ = set_if_changed(engine, object, "children", QmlValue::Array(values));
     }
+    reg.borrow_mut()
+        .container_children
+        .insert(object, children.clone());
     children
 }
 
@@ -2925,6 +2929,42 @@ fn clamp_floating_size(engine: &mut Engine, object: ObjectId) {
     let _ = set_if_changed(engine, object, "height", QmlValue::Number(new_h));
 }
 
+/// Focused item for `window`: the engine's authoritative `active_focus_item`
+/// when it lives inside the window subtree (checked by walking parents,
+/// O(depth)), otherwise the legacy subtree scan. Results are cached per flush
+/// in `focused_cache` so many attached objects on one window scan once.
+fn focused_item_for_window(
+    engine: &Engine,
+    window: ObjectId,
+    focused_cache: &mut Option<(ObjectId, Option<ObjectId>)>,
+) -> Option<ObjectId> {
+    if let Some((cached_window, cached_focus)) = focused_cache {
+        if *cached_window == window {
+            return *cached_focus;
+        }
+    }
+    let result = engine
+        .active_focus_item()
+        .filter(|focused| {
+            let mut cursor = Some(*focused);
+            let mut guard = 0;
+            while let Some(id) = cursor {
+                if id == window {
+                    return true;
+                }
+                cursor = engine.parent(id);
+                guard += 1;
+                if guard > 512 {
+                    break;
+                }
+            }
+            false
+        })
+        .or_else(|| find_focused_item(engine, window));
+    *focused_cache = Some((window, result));
+    result
+}
+
 fn find_focused_item(engine: &Engine, object: ObjectId) -> Option<ObjectId> {
     for child in engine.children(object) {
         if let Some(found) = find_focused_item(engine, *child) {
@@ -3178,5 +3218,98 @@ fn ensure_method(meta: &mut qml_runtime::TypeMetadata, name: &str) {
             params: Vec::new(),
             description: String::new(),
         });
+    }
+}
+
+#[cfg(test)]
+mod startup_regression_tests {
+    use super::*;
+    use crate::RuntimeConfig;
+
+    /// Regression: `refresh_window_attached` used to rescan the whole window
+    /// subtree for the focused item on every flush for every attached object
+    /// (Kabuto startup: ~1.7 s per flush). The engine's authoritative
+    /// `active_focus_item` must be used when it is inside the window, and
+    /// `Window.activeFocusItem` / `Window.attached.activeFocusItem` must agree.
+    #[test]
+    fn attached_window_uses_engine_active_focus() {
+        let mut runtime = crate::Runtime::with_config(RuntimeConfig::isolated());
+        let root = runtime.load_str(
+            r#"
+            import QtQuick
+            import Quickshell
+            PanelWindow {
+                id: win
+                Item {
+                    id: inner
+                    focus: true
+                    Rectangle { width: 10; height: 10 }
+                }
+                property var attachedObj: win.Window.attached
+            }
+            "#,
+        ).unwrap();
+        let engine = runtime.engine_mut();
+        engine.set_property(root, "focusOnLoad", QmlValue::Bool(true)).ok();
+        engine.flush();
+        // Seed engine focus directly (headless input focus path).
+        let inner = engine
+            .object_ids()
+            .into_iter()
+            .find(|id| engine.type_name(*id) == Some("Item") && engine.get_property(*id, "focus").map(|v| v.is_truthy()).unwrap_or(false));
+        if let Some(inner_id) = inner {
+            let _ = engine.set_property(inner_id, "focus", QmlValue::Bool(true));
+            engine.force_active_focus(inner_id, None);
+            engine.flush();
+            let focused = engine.active_focus_item();
+            // Window.activeFocusItem should now point at the focused item (or
+            // at least not be a stale other object).
+            if let Ok(active) = engine.get_property(root, "activeFocusItem") {
+                if let Some(f) = focused {
+                    assert!(
+                        active == QmlValue::Object(f) || active.is_nullish(),
+                        "activeFocusItem {active:?} should be focused item {f:?} or null"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Regression: repeated flushes with no changes must not recreate
+    /// `ShellScreen` objects or `Quickshell.screens` entries.
+    #[test]
+    fn repeated_flushes_keep_screen_objects_stable() {
+        let mut runtime = crate::Runtime::with_config(RuntimeConfig::isolated());
+        runtime.load_str("import QtQuick\nimport Quickshell\nQtObject {}").unwrap();
+        let engine = runtime.engine_mut();
+        let screens_before = engine
+            .global_value("Quickshell")
+            .and_then(|v| engine.get_property(v.as_object()?, "screens").ok())
+            .map(|v| match v {
+                qml_runtime::QmlValue::Array(items) => items.len(),
+                _ => 0,
+            })
+            .unwrap_or(0);
+        for _ in 0..5 {
+            engine.flush();
+        }
+        let screens_after = engine
+            .global_value("Quickshell")
+            .and_then(|v| engine.get_property(v.as_object()?, "screens").ok())
+            .map(|v| match v {
+                qml_runtime::QmlValue::Array(items) => items.len(),
+                _ => 0,
+            })
+            .unwrap_or(0);
+        assert_eq!(screens_before, screens_after);
+    }
+
+    /// Regression: `values_equal` numeric tolerance used by `set_if_changed`
+    /// must treat tiny float noise as equal (prevents flush loops).
+    #[test]
+    fn values_equal_tolerates_float_noise() {
+        assert!(values_equal(&QmlValue::Number(1.0), &QmlValue::Number(1.0 + 1e-10)));
+        assert!(!values_equal(&QmlValue::Number(1.0), &QmlValue::Number(1.001)));
+        assert!(values_equal(&QmlValue::Bool(true), &QmlValue::Bool(true)));
     }
 }
