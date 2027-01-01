@@ -47,6 +47,83 @@ fn xdg_user_dir(variable: &str, home_suffix: &str) -> Option<PathBuf> {
     Some(PathBuf::from(home).join(home_suffix))
 }
 
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn env_first(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| env_nonempty(name))
+}
+
+fn session_bus_from_environment() -> Option<String> {
+    if let Some(address) = env_first(&[
+        "KANI_SERVICE_BUS_SESSION",
+        "KANI_DBUS_SESSION",
+        "KANI_DBUS_SESSION_ADDRESS",
+        "KANI_DBUS_SESSION_BUS_ADDRESS",
+    ]) {
+        return Some(address);
+    }
+    if let Some(address) = env_nonempty("DBUS_SESSION_BUS_ADDRESS") {
+        return Some(address);
+    }
+    let current_uid = || {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    let rest = line.strip_prefix("Uid:")?;
+                    rest.split_whitespace().next()?.parse::<u32>().ok()
+                })
+            })
+            .unwrap_or(1000)
+    };
+    let runtime_dir = env_nonempty("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .or_else(|| env_nonempty("UID").map(|uid| PathBuf::from(format!("/run/user/{uid}"))))
+        .or_else(|| Some(PathBuf::from(format!("/run/user/{}", current_uid()))));
+    let candidate = runtime_dir
+        .map(|dir| dir.join("bus"))
+        .unwrap_or_else(|| PathBuf::from("/run/user/1000/bus"));
+    candidate
+        .exists()
+        .then(|| format!("unix:path={}", candidate.display()))
+}
+
+fn system_bus_from_environment() -> Option<String> {
+    if let Some(address) = env_first(&[
+        "KANI_SERVICE_BUS_SYSTEM",
+        "KANI_DBUS_SYSTEM",
+        "KANI_DBUS_SYSTEM_ADDRESS",
+        "KANI_DBUS_SYSTEM_BUS_ADDRESS",
+    ]) {
+        return Some(address);
+    }
+    if let Some(address) = env_nonempty("DBUS_SYSTEM_BUS_ADDRESS") {
+        return Some(address);
+    }
+    let candidate = Path::new("/run/dbus/system_bus_socket");
+    candidate
+        .exists()
+        .then(|| format!("unix:path={}", candidate.display()))
+}
+
+fn greetd_socket_from_environment() -> Option<PathBuf> {
+    for name in ["KANI_GREETD_SOCKET", "GREETD_SOCK"] {
+        if let Some(value) = env_nonempty(name) {
+            let path = PathBuf::from(value);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+    let standard = PathBuf::from("/run/greetd.sock");
+    standard.exists().then_some(standard)
+}
+
 fn runtime_config(isolated: bool) -> RuntimeConfig {
     if isolated {
         RuntimeConfig::isolated()
@@ -71,6 +148,40 @@ fn runtime_config(isolated: bool) -> RuntimeConfig {
         {
             config = config.with_write_root(root);
         }
+
+        // Production desktop service wiring. Explicit overrides win; standard
+        // bus environment variables and socket paths are auto-detected, and a
+        // missing bus simply leaves that service role offline without failing
+        // shell startup. `KANI_SERVICE_BUS_ADDRESS` remains the legacy
+        // single-address override used for combined/custom buses.
+        let legacy = env_nonempty("KANI_SERVICE_BUS_ADDRESS");
+        let session = session_bus_from_environment();
+        let system = system_bus_from_environment();
+        if let Some(address) = legacy.clone() {
+            config = config.with_service_bus_address(address);
+        } else {
+            if let Some(address) = session.clone() {
+                config = config.with_service_session_bus_address(address);
+            }
+            if let Some(address) = system.clone() {
+                config = config.with_service_system_bus_address(address);
+            }
+        }
+        if let Some(socket) = greetd_socket_from_environment() {
+            config = config.with_greetd_socket(socket);
+        }
+        if let Some(helper) = kani_shell::services::resolve_pam_helper() {
+            let args = kani_shell::services::pam_helper_args_from_env();
+            config = config.with_pam_helper(helper, args);
+            if let Some(service) = env_nonempty("KANI_PAM_SERVICE") {
+                config = config.with_pam_service(service);
+            }
+        }
+        let polkit_enabled = env_nonempty("KANI_POLKIT_AGENT")
+            .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let has_system_bus = system.is_some() || legacy.is_some();
+        config = config.with_polkit_agent(polkit_enabled && has_system_bus);
         config
     }
 }
@@ -737,4 +848,117 @@ pub fn run_shell(cli: &Cli, config: PathBuf, started: Instant) -> i32 {
     let ticks = launch::kani_env("TICKS").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(3);
     let screens = screens_from_env();
     headless_shell(&root_file, &config, &shell_id, pragmas.app_id.as_deref(), &screens, ticks, verbose, started)
+}
+
+
+#[cfg(test)]
+mod runtime_config_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        saved: Vec<(String, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn new() -> Self {
+            Self { saved: Vec::new() }
+        }
+        fn set(&mut self, key: &str, value: Option<&str>) {
+            self.saved.push((key.to_string(), std::env::var_os(key)));
+            match value {
+                Some(value) => unsafe { std::env::set_var(key, value) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..).rev() {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(key, value) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn production_config_enables_split_buses_from_environment_overrides() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env = EnvGuard::new();
+        for key in [
+            "KANI_SERVICE_BUS_ADDRESS",
+            "KANI_DBUS_SESSION",
+            "KANI_DBUS_SESSION_ADDRESS",
+            "KANI_DBUS_SYSTEM",
+            "KANI_DBUS_SYSTEM_ADDRESS",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "KANI_GREETD_SOCKET",
+            "GREETD_SOCK",
+            "KANI_PAM_HELPER",
+            "KANI_POLKIT_AGENT",
+        ] {
+            env.set(key, None);
+        }
+        env.set("KANI_SERVICE_BUS_SESSION", Some("unix:path=/tmp/kani-test-session.sock"));
+        env.set("KANI_SERVICE_BUS_SYSTEM", Some("unix:path=/tmp/kani-test-system.sock"));
+        let dir = std::env::temp_dir().join(format!("kani-greetd-config-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let socket = dir.join("greetd.sock");
+        let _ = std::fs::write(&socket, b"");
+        env.set("KANI_GREETD_SOCKET", Some(socket.to_str().unwrap()));
+        let config = runtime_config(false);
+        assert_eq!(
+            config.service_session_bus_address.as_deref(),
+            Some("unix:path=/tmp/kani-test-session.sock")
+        );
+        assert_eq!(
+            config.service_system_bus_address.as_deref(),
+            Some("unix:path=/tmp/kani-test-system.sock")
+        );
+        assert!(config.service_bus_address.is_none());
+        assert_eq!(config.greetd_socket.as_deref(), Some(socket.as_path()));
+        assert!(config.polkit_agent_enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_single_address_and_isolated_mode_remain_compatible() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env = EnvGuard::new();
+        for key in [
+            "KANI_SERVICE_BUS_SESSION",
+            "KANI_SERVICE_BUS_SYSTEM",
+            "KANI_DBUS_SESSION",
+            "KANI_DBUS_SESSION_ADDRESS",
+            "KANI_DBUS_SYSTEM",
+            "KANI_DBUS_SYSTEM_ADDRESS",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "KANI_GREETD_SOCKET",
+            "GREETD_SOCK",
+            "KANI_PAM_HELPER",
+            "KANI_POLKIT_AGENT",
+        ] {
+            env.set(key, None);
+        }
+        env.set("KANI_SERVICE_BUS_ADDRESS", Some("unix:path=/tmp/kani-test-legacy.sock"));
+        let production = runtime_config(false);
+        assert_eq!(
+            production.service_bus_address.as_deref(),
+            Some("unix:path=/tmp/kani-test-legacy.sock")
+        );
+        let isolated = runtime_config(true);
+        assert!(isolated.service_bus_address.is_none());
+        assert!(isolated.service_session_bus_address.is_none());
+        assert!(isolated.service_system_bus_address.is_none());
+        assert!(!isolated.polkit_agent_enabled);
+        assert!(isolated.pam_helper.is_none());
+        assert!(isolated.greetd_socket.is_none());
+    }
 }

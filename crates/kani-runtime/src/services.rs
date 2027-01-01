@@ -15,8 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kani_shell::services::pipewire_client::{PipeWireClient, PipeWireRequest, PipeWireSnapshot};
 use kani_shell::services::{
     BluetoothSnapshot, CavaProcess, FallbackSource, GreetdEvent, GreetdSession, GreetdState,
-    LiveCommand, LiveNotificationServer, LiveWorkerHandle, MemoryGreetdTransport, NetworkSnapshot,
-    NotificationEventInfo, ServiceEvent, TraySnapshot, UPowerSnapshot,
+    LiveCommand, LiveNotificationServer, LivePamSession, LivePolkitAgent, LiveWorkerHandle,
+    MemoryGreetdTransport, NetworkSnapshot, NotificationEventInfo, ServiceEvent, TraySnapshot,
+    UPowerSnapshot,
 };
 use qml_runtime::{Engine, ObjectId, QmlValue};
 use qml_syntax::PropertyKind;
@@ -519,7 +520,7 @@ fn register_service_conformance_extras(engine: &mut Engine) {
             "signalStrengthChanged",
         ],
     );
-    ensure_methods_present(engine, "WifiNetwork", &["connectWithPsk"]);
+    ensure_methods_present(engine, "WifiNetwork", &["connect", "connectWithPsk", "forget"]);
     ensure_signals(
         engine,
         "WiredDevice",
@@ -910,6 +911,8 @@ fn register_notifications(engine: &mut Engine) {
             "closeAll",
             "notify",
             "dismiss",
+            "invokeAction",
+            "sendReply",
         ],
     );
     mutate_type(engine, "NotificationServer", |meta| {
@@ -950,13 +953,31 @@ fn register_notifications(engine: &mut Engine) {
             ("hints", PropertyKind::Var, QmlValue::Map(BTreeMap::new())),
         ],
     );
-    add_methods(engine, "Notification", &["dismiss", "expire", "close", "invokeAction"]);
+    add_methods(
+        engine,
+        "Notification",
+        &[
+            "dismiss",
+            "expire",
+            "close",
+            "invokeAction",
+            "sendReply",
+            "reply",
+            "invokeReply",
+        ],
+    );
     mutate_type(engine, "Notification", |meta| {
-        for signal in ["closed", "expired", "dismissed"] {
+        for signal in ["closed", "expired", "dismissed", "replied"] {
             if !meta.signals.iter().any(|s| s.name == signal) {
                 meta.signals.push(qml_runtime::SignalMeta {
                     name: signal.into(),
-                    params: if signal == "closed" { vec!["reason".into()] } else { vec![] },
+                    params: if signal == "closed" {
+                        vec!["reason".into()]
+                    } else if signal == "replied" {
+                        vec!["text".into()]
+                    } else {
+                        vec![]
+                    },
                 });
             }
         }
@@ -1625,6 +1646,7 @@ fn register_polkit_pam(engine: &mut Engine) {
         ],
     );
     add_methods(engine, "AuthFlow", &["submit", "cancelAuthenticationRequest"]);
+    add_methods(engine, "PowerProfiles", &["holdProfile", "releaseProfile"]);
     add_props(
         engine,
         "PolkitAgent",
@@ -1997,6 +2019,47 @@ pub fn install_service_singletons(
             },
         );
     }
+    {
+        let shared_profiles = shared.clone();
+        engine.register_native_method(profiles, "holdProfile", move |_engine, _object, args| {
+            let profile = match args.first() {
+                Some(QmlValue::String(value)) => value.clone(),
+                Some(value) => match value.as_f64().unwrap_or(1.0) as i64 {
+                    0 => "power-saver".to_string(),
+                    2 => "performance".to_string(),
+                    _ => "balanced".to_string(),
+                },
+                None => "balanced".to_string(),
+            };
+            let reason = args
+                .get(1)
+                .map(QmlValue::to_js_string)
+                .unwrap_or_else(|| "application hold".into());
+            let application_id = args
+                .get(2)
+                .or_else(|| args.get(1))
+                .map(QmlValue::to_js_string)
+                .unwrap_or_else(|| "kani".into());
+            shared_profiles
+                .borrow()
+                .services
+                .send_command(LiveCommand::PowerProfileHold {
+                    profile,
+                    reason,
+                    application_id,
+                });
+            Ok(QmlValue::Undefined)
+        });
+        let shared_release = shared.clone();
+        engine.register_native_method(profiles, "releaseProfile", move |_engine, _object, args| {
+            let cookie = args.first().and_then(QmlValue::as_f64).unwrap_or(0.0) as u32;
+            shared_release
+                .borrow()
+                .services
+                .send_command(LiveCommand::PowerProfileRelease { cookie });
+            Ok(QmlValue::Undefined)
+        });
+    }
 
     let pipewire = engine.create_object("Pipewire", None);
     let _ = engine.set_property(pipewire, "nodes", empty_model());
@@ -2353,6 +2416,10 @@ pub(crate) struct ServiceRuntimeState {
     pub event_tx: Option<Sender<ServiceEvent>>,
     pub event_rx: Option<Receiver<ServiceEvent>>,
     pub worker: Option<LiveWorkerHandle>,
+    pub pam_sessions: BTreeMap<ObjectId, LivePamSession>,
+    pub polkit_agents: BTreeMap<ObjectId, LivePolkitAgent>,
+    pub polkit_agent_flows: BTreeMap<ObjectId, ObjectId>,
+    pub polkit_flow_agents: BTreeMap<ObjectId, ObjectId>,
     pub pipewire_runtime: Option<PipeWireRuntime>,
     pub pending_events: Vec<ServiceEvent>,
     pub errors: Vec<String>,
@@ -2402,6 +2469,10 @@ impl Default for ServiceRuntimeState {
             event_tx: None,
             event_rx: None,
             worker: None,
+            pam_sessions: BTreeMap::new(),
+            polkit_agents: BTreeMap::new(),
+            polkit_agent_flows: BTreeMap::new(),
+            polkit_flow_agents: BTreeMap::new(),
             pipewire_runtime: None,
             pending_events: Vec::new(),
             errors: Vec::new(),
@@ -2461,7 +2532,7 @@ impl ServiceRuntimeState {
         self.event_tx.as_ref().expect("channel just created").clone()
     }
 
-    fn send_command(&self, command: LiveCommand) -> bool {
+    pub(crate) fn send_command(&self, command: LiveCommand) -> bool {
         self.worker
             .as_ref()
             .is_some_and(|worker| worker.request(command))
@@ -2473,6 +2544,26 @@ impl ServiceRuntimeState {
             .and_then(|runtime| runtime.requests.as_ref())
             .is_some_and(|tx| tx.send(request).is_ok())
     }
+}
+
+/// Sends a live service command from a QML/native hook, returning false when
+/// no live worker is configured (callers keep their local fallback state).
+pub(crate) fn send_live_command(shared: &SharedState, command: LiveCommand) -> bool {
+    shared.borrow().services.send_command(command)
+}
+
+fn session_bus_address(config: &crate::state::RuntimeConfig) -> Option<String> {
+    config
+        .service_session_bus_address
+        .clone()
+        .or_else(|| config.service_bus_address.clone())
+}
+
+fn system_bus_address(config: &crate::state::RuntimeConfig) -> Option<String> {
+    config
+        .service_system_bus_address
+        .clone()
+        .or_else(|| config.service_bus_address.clone())
 }
 
 fn now_ms() -> u64 {
@@ -2488,14 +2579,25 @@ pub fn register_service_runtime_hooks(engine: &mut Engine, shared: SharedState) 
     {
         let mut state = shared.borrow_mut();
         let poll_ms = state.config.service_poll_interval_ms.max(20);
-        if let Some(address) = state.config.service_bus_address.clone() {
+        let session_address = session_bus_address(&state.config);
+        let system_address = system_bus_address(&state.config);
+        if session_address.is_some() || system_address.is_some() {
             let tx = state.services.ensure_event_channel();
-            let worker = kani_shell::services::spawn_live_worker(
-                address,
+            let worker = kani_shell::services::spawn_live_workers(
+                session_address.clone(),
+                system_address,
                 Duration::from_millis(poll_ms),
-                tx,
+                tx.clone(),
             );
             state.services.worker = Some(worker);
+            if let Some(address) = session_address {
+                if state.services.notifications_daemon.is_none() {
+                    match kani_shell::services::spawn_live_notification_server(address, tx) {
+                        Ok(handle) => state.services.notifications_daemon = Some(handle),
+                        Err(err) => state.services.errors.push(format!("notifications: {err}")),
+                    }
+                }
+            }
         }
         if let Some(dump) = state.config.pipewire_dump.clone() {
             match kani_shell::services::parse_pw_dump(&dump) {
@@ -2922,6 +3024,7 @@ pub fn poll_service_events(engine: &mut Engine, shared: &SharedState) {
     if let Some(object) = greetd_events {
         apply_greetd_events(engine, object, shared);
     }
+    crate::parity::poll_live_auth(engine, shared);
 }
 
 fn model_values(values: Vec<QmlValue>) -> QmlValue {
@@ -2979,12 +3082,49 @@ fn install_mpris_player_methods(
     for (name, map) in commands {
         let shared = shared.clone();
         let bus = bus_name.clone();
-        engine.register_native_method(object, name, move |_engine, _object, args| {
+        engine.register_native_method(object, name, move |engine, object, args| {
             if let Some(command) = map(args) {
-                shared.borrow().services.send_command(LiveCommand::Mpris {
-                    bus_name: bus.clone(),
-                    command,
-                });
+                let sent = shared
+                    .borrow()
+                    .services
+                    .send_command(LiveCommand::Mpris {
+                        bus_name: bus.clone(),
+                        command,
+                    });
+                if !sent {
+                    // Isolated/local fallback updates the model directly.
+                    match name {
+                        "play" => {
+                            let _ = engine.set_property(object, "isPlaying", QmlValue::Bool(true));
+                            let _ = engine.set_property(object, "playbackState", QmlValue::Number(1.0));
+                            emit(engine, object, "playbackStateChanged", Vec::new());
+                        }
+                        "pause" | "stop" => {
+                            let _ = engine.set_property(object, "isPlaying", QmlValue::Bool(false));
+                            let _ = engine.set_property(
+                                object,
+                                "playbackState",
+                                QmlValue::Number(if name == "pause" { 2.0 } else { 0.0 }),
+                            );
+                            emit(engine, object, "playbackStateChanged", Vec::new());
+                        }
+                        "playPause" | "togglePlaying" => {
+                            let playing = engine
+                                .get_property(object, "isPlaying")
+                                .ok()
+                                .map(|value| value.is_truthy())
+                                .unwrap_or(false);
+                            let _ = engine.set_property(object, "isPlaying", QmlValue::Bool(!playing));
+                            let _ = engine.set_property(
+                                object,
+                                "playbackState",
+                                QmlValue::Number(if !playing { 1.0 } else { 2.0 }),
+                            );
+                            emit(engine, object, "playbackStateChanged", Vec::new());
+                        }
+                        _ => {}
+                    }
+                }
             }
             Ok(QmlValue::Undefined)
         });
@@ -3795,7 +3935,15 @@ fn apply_network(engine: &mut Engine, shared: &SharedState, snapshot: NetworkSna
             let device_path = device.path.clone();
             let ssid_forget = ap.ssid.clone();
             engine.register_native_method(ap_object, "forget", move |_engine, _object, _args| {
-                let _ = (&shared_forget, &device_path, &ssid_forget);
+                let sent = shared_forget
+                    .borrow()
+                    .services
+                    .send_command(LiveCommand::NetworkForget {
+                        ssid: ssid_forget.clone(),
+                    });
+                if !sent {
+                    let _ = &device_path;
+                }
                 Ok(QmlValue::Undefined)
             });
             device_ap_values.push(QmlValue::Object(ap_object));
@@ -4098,7 +4246,7 @@ fn apply_bluetooth(engine: &mut Engine, shared: &SharedState, snapshot: Bluetoot
                 shared
                     .borrow()
                     .services
-                    .send_command(LiveCommand::BluetoothDisconnect { device: path.clone() });
+                    .send_command(LiveCommand::BluetoothForget { device: path.clone() });
                 Ok(QmlValue::Undefined)
             });
         }
@@ -5010,10 +5158,54 @@ fn create_notification_object(
                 engine,
                 object,
                 "triggered",
-                vec![QmlValue::String(action)],
+                vec![QmlValue::String(action.clone())],
             );
+            if let Some(daemon) = shared.borrow().services.notifications_daemon.as_ref() {
+                daemon.emit_action_invoked(notification_id, &action);
+            }
             Ok(QmlValue::Undefined)
         });
+    }
+    {
+        let shared = shared.clone();
+        let notification_id = id;
+        for method in ["sendReply", "reply", "invokeReply"] {
+            let shared = shared.clone();
+            engine.register_native_method(object, method, move |engine, object, args| {
+                let reply = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+                let mut delivered = false;
+                if let Some(daemon) = shared.borrow().services.notifications_daemon.as_ref() {
+                    delivered = daemon.emit_reply(notification_id, &reply);
+                }
+                if delivered {
+                    let server = shared
+                        .borrow()
+                        .services
+                        .notification_servers
+                        .last()
+                        .copied();
+                    if let Some(server) = server {
+                        emit(
+                            engine,
+                            server,
+                            "actionInvoked",
+                            vec![
+                                QmlValue::Number(notification_id as f64),
+                                QmlValue::String("inline-reply".into()),
+                            ],
+                        );
+                    }
+                }
+                emit(
+                    engine,
+                    object,
+                    "replied",
+                    vec![QmlValue::String(reply.clone())],
+                );
+                Ok(QmlValue::Undefined)
+            });
+        }
+        let _ = shared;
     }
     object
 }
@@ -5059,7 +5251,7 @@ fn register_service_backend_factories(engine: &mut Engine, shared: SharedState) 
                     state.services.notification_servers.push(object);
                 }
                 if state.services.notifications_daemon.is_none() {
-                    if let Some(address) = state.config.service_bus_address.clone() {
+                    if let Some(address) = session_bus_address(&state.config) {
                         let tx = state.services.ensure_event_channel();
                         match kani_shell::services::spawn_live_notification_server(address, tx) {
                             Ok(handle) => state.services.notifications_daemon = Some(handle),
@@ -5243,6 +5435,46 @@ fn register_service_backend_factories(engine: &mut Engine, shared: SharedState) 
                 set_value(engine, object, "trackedNotifications", empty_model());
                 Ok(QmlValue::Undefined)
             });
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "invokeAction", move |engine, object, args| {
+                    let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+                    let action = args.get(1).map(QmlValue::to_js_string).unwrap_or_default();
+                    if let Some(daemon) = shared.borrow().services.notifications_daemon.as_ref() {
+                        daemon.emit_action_invoked(id, &action);
+                    }
+                    emit(
+                        engine,
+                        object,
+                        "actionInvoked",
+                        vec![
+                            QmlValue::Number(id as f64),
+                            QmlValue::String(action),
+                        ],
+                    );
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "sendReply", move |engine, object, args| {
+                    let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+                    let reply = args.get(1).map(QmlValue::to_js_string).unwrap_or_default();
+                    if let Some(daemon) = shared.borrow().services.notifications_daemon.as_ref() {
+                        let _ = daemon.emit_reply(id, &reply);
+                    }
+                    emit(
+                        engine,
+                        object,
+                        "actionInvoked",
+                        vec![
+                            QmlValue::Number(id as f64),
+                            QmlValue::String("inline-reply".into()),
+                        ],
+                    );
+                    Ok(QmlValue::Undefined)
+                });
+            }
         }
     });
 

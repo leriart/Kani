@@ -205,10 +205,29 @@ pub struct RuntimeConfig {
     pub qml_cache: QmlCacheConfig,
     /// Explicit D-Bus address for live desktop service backends (`session`,
     /// `system`, or a private `unix:path=...` address). `None` keeps all
-    /// services in their safe in-memory offline mode.
+    /// services in their safe in-memory offline mode. When set without the
+    /// split addresses below, both session and system services use this
+    /// address (legacy single-worker compatibility).
     pub service_bus_address: Option<String>,
-    /// Polling interval for the live D-Bus worker.
+    /// Session-bus address for MPRIS, tray/DBusMenu and notifications.
+    pub service_session_bus_address: Option<String>,
+    /// System-bus address for UPower/PowerProfiles, NetworkManager and BlueZ.
+    pub service_system_bus_address: Option<String>,
+    /// Polling fallback interval for the live D-Bus worker (signal updates
+    /// invalidate immediately; this bounds fallback refresh latency).
     pub service_poll_interval_ms: u64,
+    /// Enables the live polkit authentication agent on the configured system
+    /// bus when a PAM helper backend is available.
+    pub polkit_agent_enabled: bool,
+    /// External PAM helper executable speaking the length-prefixed JSON
+    /// protocol (`kani-pam-helper` compatible). `None` keeps PAM in the local
+    /// in-memory fallback mode.
+    pub pam_helper: Option<PathBuf>,
+    /// Extra arguments passed to the PAM helper executable.
+    pub pam_helper_args: Vec<String>,
+    /// PAM service name (default `login` for PamContext, `polkit-1` for
+    /// polkit).
+    pub pam_service: Option<String>,
     /// Injectable `pw-dump` JSON snapshot used for PipeWire state tests.
     pub pipewire_dump: Option<String>,
     /// Optional greetd Unix socket path (offline when absent).
@@ -236,7 +255,13 @@ impl Default for RuntimeConfig {
             strict: false,
             qml_cache: QmlCacheConfig::default(),
             service_bus_address: None,
+            service_session_bus_address: None,
+            service_system_bus_address: None,
             service_poll_interval_ms: 250,
+            polkit_agent_enabled: false,
+            pam_helper: None,
+            pam_helper_args: Vec::new(),
+            pam_service: None,
             pipewire_dump: None,
             greetd_socket: None,
             dialog_backend: DialogBackend::default(),
@@ -312,8 +337,45 @@ impl RuntimeConfig {
         self
     }
 
+    /// Configures the session-bus address used by MPRIS, tray and
+    /// notifications workers.
+    pub fn with_service_session_bus_address(mut self, address: impl Into<String>) -> Self {
+        self.service_session_bus_address = Some(address.into());
+        self
+    }
+
+    /// Configures the system-bus address used by UPower, NetworkManager and
+    /// BlueZ workers.
+    pub fn with_service_system_bus_address(mut self, address: impl Into<String>) -> Self {
+        self.service_system_bus_address = Some(address.into());
+        self
+    }
+
     pub fn with_service_poll_interval_ms(mut self, ms: u64) -> Self {
         self.service_poll_interval_ms = ms.max(20);
+        self
+    }
+
+    /// Enables or disables the live polkit D-Bus authentication agent.
+    pub fn with_polkit_agent(mut self, enabled: bool) -> Self {
+        self.polkit_agent_enabled = enabled;
+        self
+    }
+
+    /// Configures the external PAM helper executable and optional arguments.
+    pub fn with_pam_helper(
+        mut self,
+        helper: impl Into<PathBuf>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.pam_helper = Some(helper.into());
+        self.pam_helper_args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Overrides the PAM service name used by PamContext/polkit.
+    pub fn with_pam_service(mut self, service: impl Into<String>) -> Self {
+        self.pam_service = Some(service.into());
         self
     }
 

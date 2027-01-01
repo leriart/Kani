@@ -198,6 +198,29 @@ impl LiveNotificationServer {
         );
     }
 
+    /// Dispatches an inline reply for a live notification. Marks the stored
+    /// notification with the reply payload and emits the conventional
+    /// `NotificationReplied` signal plus an `ActionInvoked` signal for the
+    /// inline-reply action key.
+    pub fn emit_reply(&self, id: u32, reply: &str) -> bool {
+        let invoked = {
+            let mut server = self.server.lock().unwrap_or_else(|e| e.into_inner());
+            server.invoke_reply(id, reply)
+        };
+        if invoked {
+            // `invoke_reply` emits `ActionInvoked` through the shared server
+            // transport; emit the inline reply payload signal as well.
+            let _ = self.connection.emit_signal(
+                None::<&str>,
+                NOTIFICATIONS_PATH,
+                NOTIFICATIONS_INTERFACE,
+                "NotificationReplied",
+                &(id, reply),
+            );
+        }
+        invoked
+    }
+
     pub fn is_running(&self) -> bool {
         self.join.as_ref().is_some_and(|join| !join.is_finished())
     }
@@ -233,11 +256,19 @@ pub fn spawn_live_notification_server(
     address: String,
     events: Sender<ServiceEvent>,
 ) -> Result<LiveNotificationServer, String> {
-    let builder = zbus::blocking::connection::Builder::address(address.as_str())
-        .map_err(|err| format!("invalid bus address '{address}': {err}"))?;
-    let connection = builder
-        .build()
-        .map_err(|err| format!("failed to connect notification daemon: {err}"))?;
+    let connection = match address.as_str() {
+        "session" => zbus::blocking::Connection::session()
+            .map_err(|err| format!("failed to connect session bus: {err}"))?,
+        "system" => zbus::blocking::Connection::system()
+            .map_err(|err| format!("failed to connect system bus: {err}"))?,
+        _ => {
+            let builder = zbus::blocking::connection::Builder::address(address.as_str())
+                .map_err(|err| format!("invalid bus address '{address}': {err}"))?;
+            builder
+                .build()
+                .map_err(|err| format!("failed to connect notification daemon: {err}"))?
+        }
+    };
     let transport = BusTransport {
         connection: connection.clone(),
     };

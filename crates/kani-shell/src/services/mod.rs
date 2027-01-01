@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod dbusmenu;
 pub mod greetd;
 pub mod live;
+pub mod live_auth;
 pub mod live_notifications;
 pub mod mpris;
 pub mod network;
@@ -59,10 +60,16 @@ pub use live_notifications::{
     spawn_live_notification_server, LiveNotificationServer,
 };
 pub use live::{
-    spawn_live_worker, BluetoothSnapshot, LiveCommand, LiveValue, LiveWorkerHandle,
-    NetworkDeviceInfo, NetworkSettingInfo, NetworkSnapshot, NotificationEventInfo,
-    NotificationsSnapshot, PowerProfilesInfo, ServiceEvent, TraySnapshot, UPowerSnapshot,
-    WifiNetworkInfo,
+    spawn_live_worker, spawn_live_workers, spawn_role_worker, BluetoothSnapshot, LiveCommand,
+    LiveValue, LiveWorkerHandle, LiveWorkerRole, NetworkDeviceInfo, NetworkSettingInfo,
+    NetworkSnapshot, NotificationEventInfo, NotificationsSnapshot, PowerProfilesInfo,
+    ServiceEvent, TraySnapshot, UPowerSnapshot, WifiNetworkInfo,
+};
+pub use live_auth::{
+    current_uid, pam_helper_args_from_env, resolve_pam_helper, LiveAuthFlowSnapshot,
+    LivePamEvent, LivePamSession, LivePolkitAgent, LivePolkitConfig, LivePolkitEvent,
+    LivePolkitIdentity, DEFAULT_POLKIT_AGENT_PATH, POLKIT_AGENT_INTERFACE,
+    POLKIT_AUTHORITY_INTERFACE, POLKIT_AUTHORITY_PATH, POLKIT_SERVICE,
 };
 pub use raw_level_process::{
     CavaProcess, FallbackSource, LevelSnapshot, RawLevelSourceProcess,

@@ -199,6 +199,14 @@ pub enum LiveCommand {
     SetPowerProfile {
         profile: String,
     },
+    PowerProfileHold {
+        profile: String,
+        reason: String,
+        application_id: String,
+    },
+    PowerProfileRelease {
+        cookie: u32,
+    },
     TrayActivate {
         service: String,
         path: String,
@@ -231,6 +239,9 @@ pub enum LiveCommand {
     NetworkDisconnect {
         active_path: String,
     },
+    NetworkForget {
+        ssid: String,
+    },
     BluetoothSetPowered {
         adapter: String,
         powered: bool,
@@ -250,32 +261,123 @@ pub enum LiveCommand {
     BluetoothPair {
         device: String,
     },
+    BluetoothForget {
+        device: String,
+    },
 }
 
-/// Handle to the background live service worker.
-pub struct LiveWorkerHandle {
+/// Bus role of a live worker. Session services live on the user bus; UPower,
+/// NetworkManager and BlueZ live on the system bus. `Both` preserves the
+/// legacy single-address worker contract for isolated tests and custom buses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveWorkerRole {
+    Session,
+    System,
+    Both,
+}
+
+impl LiveWorkerRole {
+    fn handles_session(self) -> bool {
+        matches!(self, Self::Session | Self::Both)
+    }
+
+    fn handles_system(self) -> bool {
+        matches!(self, Self::System | Self::Both)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::System => "system",
+            Self::Both => "bus",
+        }
+    }
+}
+
+fn command_role(command: &LiveCommand) -> LiveWorkerRole {
+    match command {
+        LiveCommand::Mpris { .. }
+        | LiveCommand::TrayActivate { .. }
+        | LiveCommand::TrayScroll { .. }
+        | LiveCommand::MenuEvent { .. } => LiveWorkerRole::Session,
+        LiveCommand::SetPowerProfile { .. }
+        | LiveCommand::PowerProfileHold { .. }
+        | LiveCommand::PowerProfileRelease { .. }
+        | LiveCommand::NetworkSetWifi(_)
+        | LiveCommand::NetworkScan { .. }
+        | LiveCommand::NetworkConnect { .. }
+        | LiveCommand::NetworkDisconnect { .. }
+        | LiveCommand::NetworkForget { .. }
+        | LiveCommand::BluetoothSetPowered { .. }
+        | LiveCommand::BluetoothStartDiscovery { .. }
+        | LiveCommand::BluetoothStopDiscovery { .. }
+        | LiveCommand::BluetoothConnect { .. }
+        | LiveCommand::BluetoothDisconnect { .. }
+        | LiveCommand::BluetoothPair { .. }
+        | LiveCommand::BluetoothForget { .. } => LiveWorkerRole::System,
+    }
+}
+
+struct WorkerChild {
+    role: LiveWorkerRole,
     stop: Arc<AtomicBool>,
     commands: Option<Sender<LiveCommand>>,
     join: Option<JoinHandle<()>>,
 }
 
-impl LiveWorkerHandle {
-    pub fn request(&self, command: LiveCommand) -> bool {
-        self.commands
-            .as_ref()
-            .is_some_and(|tx| tx.send(command).is_ok())
-    }
-
-    pub fn is_running(&self) -> bool {
-        self.join.as_ref().is_some_and(|join| !join.is_finished())
-    }
-
-    pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+impl WorkerChild {
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         self.commands.take();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+
+    fn is_running(&self) -> bool {
+        self.join.as_ref().is_some_and(|join| !join.is_finished())
+    }
+}
+
+/// Handle to the background live service worker(s).
+pub struct LiveWorkerHandle {
+    children: Vec<WorkerChild>,
+}
+
+impl LiveWorkerHandle {
+    /// Routes a command to the worker responsible for the command's bus role.
+    pub fn request(&self, command: LiveCommand) -> bool {
+        let role = command_role(&command);
+        self.children
+            .iter()
+            .find(|child| {
+                matches!(child.role, LiveWorkerRole::Both)
+                    || role == LiveWorkerRole::Both
+                    || child.role == role
+            })
+            .and_then(|child| child.commands.as_ref())
+            .is_some_and(|tx| tx.send(command).is_ok())
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.children.iter().any(WorkerChild::is_running)
+    }
+
+    /// Number of role workers currently alive (1 for legacy single worker,
+    /// up to 2 for split session/system workers).
+    pub fn worker_count(&self) -> usize {
+        self.children.len()
+    }
+
+    pub fn roles(&self) -> Vec<LiveWorkerRole> {
+        self.children.iter().map(|child| child.role).collect()
+    }
+
+    pub fn stop(&mut self) {
+        for child in &mut self.children {
+            child.stop();
+        }
+        self.children.clear();
     }
 }
 
@@ -285,22 +387,83 @@ impl Drop for LiveWorkerHandle {
     }
 }
 
-/// Spawns the background live service worker. The connection is established
-/// lazily on the worker thread and retried after failures.
+/// Spawns one legacy/shared live service worker. Both session and system
+/// services are polled on `address`; production startup uses
+/// [`spawn_live_workers`] to split them across the real session/system buses.
 pub fn spawn_live_worker(
     address: String,
     interval: Duration,
     events: Sender<ServiceEvent>,
 ) -> LiveWorkerHandle {
+    spawn_worker_with_role(LiveWorkerRole::Both, address, interval, events)
+}
+
+/// Spawns a role-specific live worker against an explicit bus address.
+pub fn spawn_role_worker(
+    role: LiveWorkerRole,
+    address: String,
+    interval: Duration,
+    events: Sender<ServiceEvent>,
+) -> LiveWorkerHandle {
+    spawn_worker_with_role(role, address, interval, events)
+}
+
+/// Spawns session and system workers against separate bus addresses. When an
+/// address is `None` that role worker is omitted; when both addresses are
+/// equal a single combined worker is used to avoid duplicate connections.
+pub fn spawn_live_workers(
+    session_address: Option<String>,
+    system_address: Option<String>,
+    interval: Duration,
+    events: Sender<ServiceEvent>,
+) -> LiveWorkerHandle {
+    match (session_address, system_address) {
+        (Some(session), Some(system)) if session == system => {
+            spawn_worker_with_role(LiveWorkerRole::Both, session, interval, events)
+        }
+        (Some(session), Some(system)) => {
+            let mut children = Vec::new();
+            children.push(spawn_child(LiveWorkerRole::Session, session, interval, events.clone()));
+            children.push(spawn_child(LiveWorkerRole::System, system, interval, events));
+            LiveWorkerHandle { children }
+        }
+        (Some(session), None) => {
+            spawn_worker_with_role(LiveWorkerRole::Session, session, interval, events)
+        }
+        (None, Some(system)) => {
+            spawn_worker_with_role(LiveWorkerRole::System, system, interval, events)
+        }
+        (None, None) => LiveWorkerHandle { children: Vec::new() },
+    }
+}
+
+fn spawn_worker_with_role(
+    role: LiveWorkerRole,
+    address: String,
+    interval: Duration,
+    events: Sender<ServiceEvent>,
+) -> LiveWorkerHandle {
+    LiveWorkerHandle {
+        children: vec![spawn_child(role, address, interval, events)],
+    }
+}
+
+fn spawn_child(
+    role: LiveWorkerRole,
+    address: String,
+    interval: Duration,
+    events: Sender<ServiceEvent>,
+) -> WorkerChild {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
     let (commands, command_rx) = mpsc::channel();
     let interval = interval.max(Duration::from_millis(20));
     let join = thread::Builder::new()
-        .name("kani-live-services".into())
-        .spawn(move || run_worker(address, interval, events, command_rx, stop_flag))
+        .name(format!("kani-live-{}", role.label()))
+        .spawn(move || run_worker(role, address, interval, events, command_rx, stop_flag))
         .ok();
-    LiveWorkerHandle {
+    WorkerChild {
+        role,
         stop,
         commands: Some(commands),
         join,
@@ -315,6 +478,7 @@ fn now_ms() -> u64 {
 }
 
 fn run_worker(
+    role: LiveWorkerRole,
     address: String,
     interval: Duration,
     events: Sender<ServiceEvent>,
@@ -323,7 +487,11 @@ fn run_worker(
 ) {
     let mut connection: Option<zbus::blocking::Connection> = None;
     let mut last_connect = Instant::now() - Duration::from_secs(10);
-    let mut last_poll = Instant::now() - interval;
+    let mut backoff = Duration::from_millis(200);
+    let fallback_interval = interval
+        .max(Duration::from_millis(250))
+        .min(Duration::from_secs(2));
+    let mut last_poll = Instant::now() - fallback_interval;
     let mut last_error = String::new();
     let mut previous_mpris: Option<Vec<MprisPlayerModel>> = None;
     let mut previous_upower: Option<UPowerSnapshot> = None;
@@ -332,25 +500,43 @@ fn run_worker(
     let mut previous_bluetooth: Option<BluetoothSnapshot> = None;
     let mut force_poll = true;
 
-    while !stop.load(Ordering::Relaxed) {
-        if connection.is_none() && last_connect.elapsed() >= Duration::from_millis(500) {
+    let (invalidate_tx, invalidate_rx) = mpsc::channel::<()>();
+    let mut watcher: Option<(JoinHandle<()>, zbus::blocking::Connection)> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        if connection.is_none() && last_connect.elapsed() >= backoff {
             last_connect = Instant::now();
             match connect_blocking(&address) {
                 Ok(conn) => {
                     connection = Some(conn);
+                    backoff = Duration::from_millis(200);
                     last_error.clear();
                     force_poll = true;
+                    last_poll = Instant::now() - fallback_interval;
+                    if watcher.is_none() {
+                        watcher = spawn_signal_watcher(
+                            role,
+                            address.clone(),
+                            invalidate_tx.clone(),
+                            stop.clone(),
+                        );
+                    }
                 }
                 Err(err) => {
                     if last_error != err {
                         let _ = events.send(ServiceEvent::Error {
-                            service: "bus".into(),
+                            service: format!("{}-bus", role.label()),
                             message: err.clone(),
                         });
                         last_error = err;
                     }
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
                 }
             }
+        }
+
+        if invalidate_rx.try_iter().next().is_some() {
+            force_poll = true;
         }
 
         if let Some(conn) = connection.as_ref() {
@@ -361,22 +547,26 @@ fn run_worker(
                         handled = true;
                         if let Err(err) = execute_command(conn, &command) {
                             let _ = events.send(ServiceEvent::Error {
-                                service: "command".into(),
+                                service: format!("{}-command", role.label()),
                                 message: err,
                             });
                         }
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => return,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        stop_signal_watcher(role, address.clone(), watcher.take(), stop.clone());
+                        return;
+                    }
                 }
             }
             if handled {
                 force_poll = true;
             }
-            if force_poll || last_poll.elapsed() >= interval {
+            if force_poll || last_poll.elapsed() >= fallback_interval {
                 last_poll = Instant::now();
                 force_poll = false;
-                poll_all(
+                poll_role(
+                    role,
                     conn,
                     &events,
                     &mut previous_mpris,
@@ -388,6 +578,11 @@ fn run_worker(
                 if conn.is_closed() {
                     connection = None;
                     last_connect = Instant::now();
+                    backoff = Duration::from_millis(200);
+                    let _ = events.send(ServiceEvent::Error {
+                        service: format!("{}-bus", role.label()),
+                        message: "bus connection closed; reconnecting".into(),
+                    });
                 }
             }
         }
@@ -395,25 +590,157 @@ fn run_worker(
         let wait = if connection.is_none() {
             Duration::from_millis(25)
         } else {
-            interval
-                .saturating_sub(last_poll.elapsed())
+            let poll_wait = fallback_interval.saturating_sub(last_poll.elapsed());
+            poll_wait
                 .min(Duration::from_millis(50))
                 .max(Duration::from_millis(5))
         };
-        match commands.recv_timeout(wait) {
-            Ok(command) => {
-                if let Some(conn) = connection.as_ref() {
-                    if let Err(err) = execute_command(conn, &command) {
-                        let _ = events.send(ServiceEvent::Error {
-                            service: "command".into(),
-                            message: err,
-                        });
+        let command = match commands.recv_timeout(wait) {
+            Ok(command) => Some(command),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => {
+                stop_signal_watcher(role, address.clone(), watcher.take(), stop.clone());
+                return;
+            }
+        };
+        if let Some(command) = command {
+            if let Some(conn) = connection.as_ref() {
+                if let Err(err) = execute_command(conn, &command) {
+                    let _ = events.send(ServiceEvent::Error {
+                        service: format!("{}-command", role.label()),
+                        message: err,
+                    });
+                }
+                force_poll = true;
+            }
+        }
+    }
+    stop_signal_watcher(role, address.clone(), watcher.take(), stop);
+}
+
+fn signal_is_relevant(interface: &str) -> bool {
+    matches!(
+        interface,
+        "org.freedesktop.DBus"
+            | "org.freedesktop.DBus.Properties"
+            | "org.freedesktop.DBus.ObjectManager"
+            | "org.kde.StatusNotifierWatcher"
+            | "org.kde.StatusNotifierItem"
+            | "com.canonical.dbusmenu"
+            | "org.freedesktop.Notifications"
+            | "org.freedesktop.UPower"
+            | "net.hadess.PowerProfiles"
+            | "org.freedesktop.NetworkManager"
+            | "org.bluez"
+    ) || interface.starts_with("org.mpris.MediaPlayer2")
+}
+
+fn spawn_signal_watcher(
+    role: LiveWorkerRole,
+    address: String,
+    invalidate: Sender<()>,
+    stop: Arc<AtomicBool>,
+) -> Option<(JoinHandle<()>, zbus::blocking::Connection)> {
+    let watcher_conn = match connect_blocking(&address) {
+        Ok(conn) => conn,
+        Err(_) => return None,
+    };
+    let close_handle = watcher_conn.clone();
+    let thread_conn = watcher_conn.clone();
+    let join = thread::Builder::new()
+        .name(format!("kani-live-{}-signals", role.label()))
+        .spawn(move || {
+            let rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .build();
+            let mut iter = match zbus::blocking::MessageIterator::for_match_rule(
+                rule,
+                &thread_conn,
+                Some(64),
+            ) {
+                Ok(iter) => iter,
+                Err(_) => return,
+            };
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                match iter.next() {
+                    Some(Ok(message)) => {
+                        let header = message.header();
+                        let interface = header
+                            .interface()
+                            .map(|name| name.to_string())
+                            .unwrap_or_default();
+                        if signal_is_relevant(&interface) && invalidate.send(()).is_err() {
+                            return;
+                        }
                     }
-                    force_poll = true;
+                    Some(Err(_)) | None => return,
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+        })
+        .ok();
+    match join {
+        Some(join) => Some((join, close_handle)),
+        None => None,
+    }
+}
+
+fn stop_signal_watcher(
+    _role: LiveWorkerRole,
+    _address: String,
+    watcher: Option<(JoinHandle<()>, zbus::blocking::Connection)>,
+    stop: Arc<AtomicBool>,
+) {
+    stop.store(true, Ordering::Release);
+    if let Some((join, close_handle)) = watcher {
+        // Closing the watcher's connection unblocks MessageIterator::next().
+        let _ = close_handle.close();
+        let _ = join.join();
+    }
+}
+
+fn poll_role(
+    role: LiveWorkerRole,
+    conn: &zbus::blocking::Connection,
+    events: &Sender<ServiceEvent>,
+    previous_mpris: &mut Option<Vec<MprisPlayerModel>>,
+    previous_upower: &mut Option<UPowerSnapshot>,
+    previous_tray: &mut Option<TraySnapshot>,
+    previous_network: &mut Option<NetworkSnapshot>,
+    previous_bluetooth: &mut Option<BluetoothSnapshot>,
+) {
+    if role.handles_session() {
+        let mpris = read_mpris(conn);
+        if previous_mpris.as_ref() != Some(&mpris) {
+            let _ = events.send(ServiceEvent::Mpris(mpris.clone()));
+            *previous_mpris = Some(mpris);
+        }
+        let tray = read_tray(conn);
+        if previous_tray.as_ref() != Some(&tray) {
+            let _ = events.send(ServiceEvent::Tray(tray.clone()));
+            *previous_tray = Some(tray);
+        }
+    }
+    if role.handles_system() {
+        if let Some(upower) = read_upower(conn) {
+            if previous_upower.as_ref() != Some(&upower) {
+                let _ = events.send(ServiceEvent::UPower(upower.clone()));
+                *previous_upower = Some(upower);
+            }
+        }
+        if let Some(network) = read_network(conn) {
+            if previous_network.as_ref() != Some(&network) {
+                let _ = events.send(ServiceEvent::Network(network.clone()));
+                *previous_network = Some(network);
+            }
+        }
+        if let Some(bluetooth) = read_bluetooth(conn) {
+            if previous_bluetooth.as_ref() != Some(&bluetooth) {
+                let _ = events.send(ServiceEvent::Bluetooth(bluetooth.clone()));
+                *previous_bluetooth = Some(bluetooth);
+            }
         }
     }
 }
@@ -461,45 +788,6 @@ fn get_all(
         "GetAll",
         &interface,
     )
-}
-
-fn poll_all(
-    conn: &zbus::blocking::Connection,
-    events: &Sender<ServiceEvent>,
-    previous_mpris: &mut Option<Vec<MprisPlayerModel>>,
-    previous_upower: &mut Option<UPowerSnapshot>,
-    previous_tray: &mut Option<TraySnapshot>,
-    previous_network: &mut Option<NetworkSnapshot>,
-    previous_bluetooth: &mut Option<BluetoothSnapshot>,
-) {
-    let mpris = read_mpris(conn);
-    if previous_mpris.as_ref() != Some(&mpris) {
-        let _ = events.send(ServiceEvent::Mpris(mpris.clone()));
-        *previous_mpris = Some(mpris);
-    }
-    if let Some(upower) = read_upower(conn) {
-        if previous_upower.as_ref() != Some(&upower) {
-            let _ = events.send(ServiceEvent::UPower(upower.clone()));
-            *previous_upower = Some(upower);
-        }
-    }
-    let tray = read_tray(conn);
-    if previous_tray.as_ref() != Some(&tray) {
-        let _ = events.send(ServiceEvent::Tray(tray.clone()));
-        *previous_tray = Some(tray);
-    }
-    if let Some(network) = read_network(conn) {
-        if previous_network.as_ref() != Some(&network) {
-            let _ = events.send(ServiceEvent::Network(network.clone()));
-            *previous_network = Some(network);
-        }
-    }
-    if let Some(bluetooth) = read_bluetooth(conn) {
-        if previous_bluetooth.as_ref() != Some(&bluetooth) {
-            let _ = events.send(ServiceEvent::Bluetooth(bluetooth.clone()));
-            *previous_bluetooth = Some(bluetooth);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1541,26 +1829,7 @@ fn execute_command(
     match command {
         LiveCommand::Mpris { bus_name, command } => execute_mpris(conn, bus_name, command),
         LiveCommand::SetPowerProfile { profile } => {
-            let (service, path, interface) = if get_all(
-                conn,
-                "net.hadess.PowerProfiles",
-                "/net/hadess/PowerProfiles",
-                POWER_PROFILES_INTERFACE,
-            )
-            .is_ok()
-            {
-                (
-                    "net.hadess.PowerProfiles",
-                    "/net/hadess/PowerProfiles",
-                    POWER_PROFILES_INTERFACE,
-                )
-            } else {
-                (
-                    UPOWER_SERVICE,
-                    "/org/freedesktop/UPower/PowerProfiles",
-                    "org.freedesktop.UPower.PowerProfiles",
-                )
-            };
+            let (service, path, interface) = power_profiles_endpoint(conn);
             call_method::<()>(
                 conn,
                 service,
@@ -1569,6 +1838,26 @@ fn execute_command(
                 "Set",
                 &(interface, "ActiveProfile", ZValue::from(profile.as_str())),
             )
+        }
+        LiveCommand::PowerProfileHold {
+            profile,
+            reason,
+            application_id,
+        } => {
+            let (service, path, interface) = power_profiles_endpoint(conn);
+            let _: u32 = call_method(
+                conn,
+                service,
+                path,
+                interface,
+                "HoldProfile",
+                &(profile.as_str(), reason.as_str(), application_id.as_str()),
+            )?;
+            Ok(())
+        }
+        LiveCommand::PowerProfileRelease { cookie } => {
+            let (service, path, interface) = power_profiles_endpoint(conn);
+            call_method::<()>(conn, service, path, interface, "ReleaseProfile", &(*cookie,))
         }
         LiveCommand::TrayActivate {
             service,
@@ -1703,6 +1992,50 @@ fn execute_command(
                 &path,
             )
         }
+        LiveCommand::NetworkForget { ssid } => {
+            let paths: Vec<OwnedObjectPath> = call_method(
+                conn,
+                NM_SETTINGS_SERVICE,
+                NM_SETTINGS_PATH,
+                NM_SETTINGS_INTERFACE,
+                "ListConnections",
+                &(),
+            )?;
+            let mut last_error = format!("no saved connection profile for '{ssid}'");
+            for path in paths {
+                let path_str = path.to_string();
+                let settings = call_method::<HashMap<String, HashMap<String, OwnedValue>>>(
+                    conn,
+                    NM_SETTINGS_SERVICE,
+                    &path_str,
+                    NM_SETTINGS_CONNECTION_INTERFACE,
+                    "GetSettings",
+                    &(),
+                );
+                let Ok(settings) = settings else { continue };
+                let id = settings
+                    .get("connection")
+                    .and_then(|section| section.get("id"))
+                    .map(|value| match from_zvalue(value) {
+                        LiveValue::String(s) => s,
+                        LiveValue::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+                        other => format!("{other:?}"),
+                    })
+                    .unwrap_or_default();
+                if id == *ssid {
+                    return call_method::<()>(
+                        conn,
+                        NM_SETTINGS_SERVICE,
+                        &path_str,
+                        NM_SETTINGS_CONNECTION_INTERFACE,
+                        "Delete",
+                        &(),
+                    );
+                }
+                last_error = format!("no saved connection profile for '{ssid}'");
+            }
+            Err(last_error)
+        }
         LiveCommand::BluetoothSetPowered { adapter, powered } => call_method::<()>(
             conn,
             BLUEZ_SERVICE,
@@ -1751,6 +2084,49 @@ fn execute_command(
             "Pair",
             &(),
         ),
+        LiveCommand::BluetoothForget { device } => {
+            let props = get_all(conn, BLUEZ_SERVICE, device, DEVICE_INTERFACE)?;
+            let adapter = value_map(&props)
+                .get("Adapter")
+                .and_then(LiveValue::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("device {device} has no Adapter property"))?;
+            let device_path = OwnedObjectPath::try_from(device.as_str())
+                .map_err(|err| err.to_string())?;
+            call_method::<()>(
+                conn,
+                BLUEZ_SERVICE,
+                &adapter,
+                ADAPTER_INTERFACE,
+                "RemoveDevice",
+                &device_path,
+            )
+        }
+    }
+}
+
+fn power_profiles_endpoint(
+    conn: &zbus::blocking::Connection,
+) -> (&'static str, &'static str, &'static str) {
+    if get_all(
+        conn,
+        "net.hadess.PowerProfiles",
+        "/net/hadess/PowerProfiles",
+        POWER_PROFILES_INTERFACE,
+    )
+    .is_ok()
+    {
+        (
+            "net.hadess.PowerProfiles",
+            "/net/hadess/PowerProfiles",
+            POWER_PROFILES_INTERFACE,
+        )
+    } else {
+        (
+            UPOWER_SERVICE,
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.UPower.PowerProfiles",
+        )
     }
 }
 

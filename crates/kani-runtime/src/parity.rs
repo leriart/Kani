@@ -10,6 +10,7 @@ use qml_syntax::PropertyKind;
 
 use crate::parity_meta;
 use crate::state::SharedState;
+use crate::services::send_live_command;
 use crate::types::add_prop;
 
 /// Install the full fixture metadata matrix, then upgrade Quickshell enum
@@ -1073,25 +1074,788 @@ fn parity_service_hooks(engine: &mut Engine, shared: SharedState) {
             Ok(QmlValue::Undefined)
         });
     });
-    engine.register_native_factory("BluetoothAdapter", |engine, object| {
-        engine.register_native_method(object, "setEnabled", |engine, object, args| {
-            let enabled = args.first().map(QmlValue::is_truthy).unwrap_or(false);
-            let _ = set_if_changed(engine, object, "enabled", QmlValue::Bool(enabled));
-            Ok(QmlValue::Undefined)
-        });
-        for (method, discovering) in [("startDiscovery", true), ("stopDiscovery", false)] {
-            engine.register_native_method(object, method, move |engine, object, _args| {
-                let _ = set_if_changed(
-                    engine,
-                    object,
-                    "discovering",
-                    QmlValue::Bool(discovering),
-                );
-                Ok(QmlValue::Undefined)
-            });
+    engine.register_native_factory("BluetoothAdapter", {
+        let shared = shared.clone();
+        move |engine, object| {
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "setEnabled", move |engine, object, args| {
+                    let enabled = args.first().map(QmlValue::is_truthy).unwrap_or(false);
+                    let path = engine
+                        .get_property(object, "path")
+                        .ok()
+                        .map(|v| v.to_js_string())
+                        .unwrap_or_default();
+                    let sent = if !path.is_empty() {
+                        send_live_command(
+                            &shared,
+                            kani_shell::services::LiveCommand::BluetoothSetPowered {
+                                adapter: path,
+                                powered: enabled,
+                            },
+                        )
+                    } else {
+                        false
+                    };
+                    if !sent {
+                        let _ = set_if_changed(engine, object, "enabled", QmlValue::Bool(enabled));
+                    }
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            for (method, discovering) in [("startDiscovery", true), ("stopDiscovery", false)] {
+                let shared = shared.clone();
+                engine.register_native_method(object, method, move |engine, object, _args| {
+                    let path = engine
+                        .get_property(object, "path")
+                        .ok()
+                        .map(|v| v.to_js_string())
+                        .unwrap_or_default();
+                    let sent = if !path.is_empty() {
+                        let command = if discovering {
+                            kani_shell::services::LiveCommand::BluetoothStartDiscovery { adapter: path }
+                        } else {
+                            kani_shell::services::LiveCommand::BluetoothStopDiscovery { adapter: path }
+                        };
+                        send_live_command(&shared, command)
+                    } else {
+                        false
+                    };
+                    if !sent {
+                        let _ = set_if_changed(
+                            engine,
+                            object,
+                            "discovering",
+                            QmlValue::Bool(discovering),
+                        );
+                    }
+                    Ok(QmlValue::Undefined)
+                });
+            }
         }
     });
-    let _ = shared;
+    register_live_auth_hooks(engine, shared);
+}
+
+
+// ---------------------------------------------------------------------------
+// Live Polkit / PAM bridge
+// ---------------------------------------------------------------------------
+
+fn pam_live_backend(shared: &SharedState) -> Option<(std::path::PathBuf, Vec<String>, String)> {
+    let state = shared.borrow();
+    let config = &state.config;
+    let helper = config.pam_helper.clone().or_else(|| {
+        if config.allow_real_processes && config.read_process_env {
+            crate::parity::env_pam_helper()
+        } else {
+            None
+        }
+    })?;
+    let args = if !config.pam_helper_args.is_empty() {
+        config.pam_helper_args.clone()
+    } else if config.read_process_env {
+        kani_shell::services::pam_helper_args_from_env()
+    } else {
+        Vec::new()
+    };
+    let service = config
+        .pam_service
+        .clone()
+        .unwrap_or_else(|| "login".into());
+    Some((helper, args, service))
+}
+
+fn env_pam_helper() -> Option<std::path::PathBuf> {
+    if std::env::var_os("KANI_PAM_HELPER").is_none() {
+        return None;
+    }
+    kani_shell::services::resolve_pam_helper()
+}
+
+fn system_bus_address(shared: &SharedState) -> Option<String> {
+    let state = shared.borrow();
+    state
+        .config
+        .service_system_bus_address
+        .clone()
+        .or_else(|| state.config.service_bus_address.clone())
+}
+
+fn emit_sig(engine: &mut Engine, object: ObjectId, signal: &str, args: Vec<QmlValue>) {
+    if engine.object(object).is_some() {
+        let _ = engine.emit_signal_now(object, signal, args);
+    }
+}
+
+fn set_prop_signal(
+    engine: &mut Engine,
+    object: ObjectId,
+    name: &str,
+    value: QmlValue,
+    signal: &str,
+) {
+    if engine.object(object).is_none() {
+        return;
+    }
+    let changed = engine
+        .get_property(object, name)
+        .map(|old| old != value)
+        .unwrap_or(true);
+    if changed {
+        let _ = engine.set_property(object, name, value);
+        if !signal.is_empty() {
+            emit_sig(engine, object, signal, Vec::new());
+        }
+    }
+}
+
+fn flow_snapshot_qml(snapshot: &kani_shell::services::LiveAuthFlowSnapshot) -> (QmlValue, QmlValue) {
+    let identities: Vec<QmlValue> = snapshot
+        .identities
+        .iter()
+        .map(|identity| {
+            let mut map = BTreeMap::new();
+            map.insert("kind".into(), QmlValue::String(identity.kind.clone()));
+            map.insert("id".into(), QmlValue::Number(identity.id as f64));
+            map.insert("name".into(), QmlValue::String(identity.name.clone()));
+            map.insert("displayName".into(), QmlValue::String(identity.name.clone()));
+            map.insert("uid".into(), QmlValue::Number(identity.id as f64));
+            QmlValue::Map(map)
+        })
+        .collect();
+    let selected = snapshot
+        .selected_identity
+        .as_ref()
+        .map(|identity| {
+            let mut map = BTreeMap::new();
+            map.insert("kind".into(), QmlValue::String(identity.kind.clone()));
+            map.insert("id".into(), QmlValue::Number(identity.id as f64));
+            map.insert("name".into(), QmlValue::String(identity.name.clone()));
+            map.insert("displayName".into(), QmlValue::String(identity.name.clone()));
+            map.insert("uid".into(), QmlValue::Number(identity.id as f64));
+            QmlValue::Map(map)
+        })
+        .unwrap_or(QmlValue::Null);
+    (QmlValue::Array(identities), selected)
+}
+
+fn apply_flow_snapshot(
+    engine: &mut Engine,
+    flow_object: ObjectId,
+    snapshot: &kani_shell::services::LiveAuthFlowSnapshot,
+) {
+    if engine.object(flow_object).is_none() {
+        return;
+    }
+    let (identities, selected) = flow_snapshot_qml(snapshot);
+    set_prop_signal(engine, flow_object, "message", QmlValue::String(snapshot.message.clone()), "");
+    set_prop_signal(engine, flow_object, "iconName", QmlValue::String(snapshot.icon_name.clone()), "");
+    set_prop_signal(engine, flow_object, "actionId", QmlValue::String(snapshot.action_id.clone()), "");
+    set_prop_signal(engine, flow_object, "cookie", QmlValue::String(snapshot.cookie.clone()), "");
+    set_prop_signal(engine, flow_object, "identities", identities, "");
+    set_prop_signal(engine, flow_object, "selectedIdentity", selected, "selectedIdentityChanged");
+    set_prop_signal(engine, flow_object, "isResponseRequired", QmlValue::Bool(snapshot.is_response_required), "isResponseRequiredChanged");
+    set_prop_signal(engine, flow_object, "inputPrompt", QmlValue::String(snapshot.input_prompt.clone()), "inputPromptChanged");
+    set_prop_signal(engine, flow_object, "responseVisible", QmlValue::Bool(snapshot.response_visible), "responseVisibleChanged");
+    set_prop_signal(engine, flow_object, "supplementaryMessage", QmlValue::String(snapshot.supplementary_message.clone()), "supplementaryMessageChanged");
+    set_prop_signal(engine, flow_object, "supplementaryIsError", QmlValue::Bool(snapshot.supplementary_is_error), "supplementaryIsErrorChanged");
+    set_prop_signal(engine, flow_object, "isCompleted", QmlValue::Bool(snapshot.is_completed), "isCompletedChanged");
+    set_prop_signal(engine, flow_object, "isSuccessful", QmlValue::Bool(snapshot.is_successful), "isSuccessfulChanged");
+    set_prop_signal(engine, flow_object, "isCancelled", QmlValue::Bool(snapshot.is_cancelled), "isCancelledChanged");
+    set_prop_signal(engine, flow_object, "failed", QmlValue::Bool(snapshot.failed), "failedChanged");
+}
+
+fn ensure_agent_flow(
+    engine: &mut Engine,
+    shared: &SharedState,
+    agent_object: ObjectId,
+) -> ObjectId {
+    if let Some(flow) = shared.borrow().services.polkit_agent_flows.get(&agent_object).copied() {
+        if engine.object(flow).is_some() {
+            return flow;
+        }
+    }
+    let flow = engine.create_object("AuthFlow", None);
+    {
+        let mut state = shared.borrow_mut();
+        state.services.polkit_agent_flows.insert(agent_object, flow);
+        state.services.polkit_flow_agents.insert(flow, agent_object);
+    }
+    let _ = engine.set_property(agent_object, "flow", QmlValue::Object(flow));
+    flow
+}
+
+fn start_live_pam(
+    engine: &mut Engine,
+    object: ObjectId,
+    shared: &SharedState,
+    args: &[QmlValue],
+) {
+    let Some((helper, helper_args, default_service)) = pam_live_backend(shared) else {
+        // Local in-memory fallback kept for isolated tests.
+        let _ = engine.set_property(object, "active", QmlValue::Bool(true));
+        let _ = engine.set_property(object, "responseRequired", QmlValue::Bool(true));
+        let _ = engine.set_property(object, "responseVisible", QmlValue::Bool(true));
+        let _ = engine.set_property(object, "message", QmlValue::String("Password: ".into()));
+        emit_sig(engine, object, "activeChanged", Vec::new());
+        emit_sig(engine, object, "responseRequiredChanged", Vec::new());
+        emit_sig(engine, object, "responseVisibleChanged", Vec::new());
+        emit_sig(engine, object, "messageChanged", Vec::new());
+        emit_sig(
+            engine,
+            object,
+            "pamMessage",
+            vec![
+                QmlValue::Number(1.0),
+                QmlValue::String("Password: ".into()),
+                QmlValue::Bool(false),
+            ],
+        );
+        return;
+    };
+    {
+        let mut state = shared.borrow_mut();
+        if let Some(mut previous) = state.services.pam_sessions.remove(&object) {
+            previous.abort();
+        }
+    }
+    let user = args
+        .first()
+        .map(QmlValue::to_js_string)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            engine
+                .get_property(object, "user")
+                .ok()
+                .map(|value| value.to_js_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_default();
+    let service = engine
+        .get_property(object, "config")
+        .ok()
+        .map(|value| value.to_js_string())
+        .filter(|value| !value.is_empty() && value != "login")
+        .unwrap_or(default_service);
+    let config_dir = engine
+        .get_property(object, "configDirectory")
+        .ok()
+        .map(|value| value.to_js_string())
+        .filter(|value| !value.is_empty());
+    match kani_shell::services::LivePamSession::start(
+        &helper,
+        &helper_args,
+        &user,
+        &service,
+        config_dir,
+    ) {
+        Ok(session) => {
+            shared
+                .borrow_mut()
+                .services
+                .pam_sessions
+                .insert(object, session);
+            let _ = engine.set_property(object, "user", QmlValue::String(user));
+            let _ = engine.set_property(object, "message", QmlValue::String(String::new()));
+            let _ = engine.set_property(object, "messageIsError", QmlValue::Bool(false));
+            let _ = set_if_changed(engine, object, "active", QmlValue::Bool(true));
+            let _ = set_if_changed(engine, object, "responseRequired", QmlValue::Bool(false));
+            let _ = set_if_changed(engine, object, "responseVisible", QmlValue::Bool(false));
+            emit_sig(engine, object, "activeChanged", Vec::new());
+            emit_sig(engine, object, "userChanged", Vec::new());
+        }
+        Err(err) => {
+            let _ = set_if_changed(engine, object, "active", QmlValue::Bool(false));
+            let _ = set_if_changed(engine, object, "message", QmlValue::String(err.clone()));
+            let _ = set_if_changed(engine, object, "messageIsError", QmlValue::Bool(true));
+            emit_sig(engine, object, "error", vec![QmlValue::String(err)]);
+            emit_sig(engine, object, "completed", vec![QmlValue::Number(2.0)]);
+        }
+    }
+}
+
+fn register_live_auth_hooks(engine: &mut Engine, shared: SharedState) {
+    // PamContext: live helper when configured, local scripted fallback otherwise.
+    engine.register_native_factory("PamContext", {
+        let shared = shared.clone();
+        move |engine, object| {
+            {
+                let shared_cleanup = shared.clone();
+                engine.register_native_destroy_hook(object, move |_engine, object| {
+                    let mut state = shared_cleanup.borrow_mut();
+                    if let Some(mut session) = state.services.pam_sessions.remove(&object) {
+                        session.abort();
+                    }
+                });
+            }
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "start", move |engine, object, args| {
+                    start_live_pam(engine, object, &shared, args);
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "authenticate", move |engine, object, args| {
+                    if let Some(user) = args.first() {
+                        let user_text = user.to_js_string();
+                        let _ = engine.set_property(object, "user", QmlValue::String(user_text));
+                        emit_sig(engine, object, "userChanged", Vec::new());
+                    }
+                    if pam_live_backend(&shared).is_some() {
+                        start_live_pam(engine, object, &shared, args);
+                    } else {
+                        let _ = engine.set_property(object, "active", QmlValue::Bool(true));
+                        emit_sig(engine, object, "activeChanged", Vec::new());
+                    }
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "respond", move |engine, object, args| {
+                    let value = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+                    let live = shared
+                        .borrow()
+                        .services
+                        .pam_sessions
+                        .contains_key(&object);
+                    if live {
+                        let result = {
+                            let mut state = shared.borrow_mut();
+                            match state.services.pam_sessions.get_mut(&object) {
+                                Some(session) => session.respond(&value),
+                                None => Err("PAM session not active".into()),
+                            }
+                        };
+                        let _ = engine.set_property(object, "responseRequired", QmlValue::Bool(false));
+                        let _ = engine.set_property(object, "responseVisible", QmlValue::Bool(false));
+                        emit_sig(engine, object, "responseRequiredChanged", Vec::new());
+                        emit_sig(engine, object, "responseVisibleChanged", Vec::new());
+                        if let Err(err) = result {
+                            let _ = engine.set_property(object, "active", QmlValue::Bool(false));
+                            let _ = engine.set_property(object, "messageIsError", QmlValue::Bool(true));
+                            let _ = engine.set_property(object, "message", QmlValue::String(err.clone()));
+                            emit_sig(engine, object, "error", vec![QmlValue::String(err)]);
+                            emit_sig(engine, object, "completed", vec![QmlValue::Number(2.0)]);
+                        }
+                    } else {
+                        let _ = engine.set_property(object, "active", QmlValue::Bool(false));
+                        let _ = engine.set_property(object, "responseRequired", QmlValue::Bool(false));
+                        let _ = engine.set_property(object, "responseVisible", QmlValue::Bool(false));
+                        emit_sig(engine, object, "activeChanged", Vec::new());
+                        emit_sig(engine, object, "responseRequiredChanged", Vec::new());
+                        emit_sig(engine, object, "responseVisibleChanged", Vec::new());
+                        emit_sig(engine, object, "completed", vec![QmlValue::Number(0.0)]);
+                    }
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "cancel", move |engine, object, _args| {
+                    let removed = shared.borrow_mut().services.pam_sessions.remove(&object);
+                    if let Some(mut session) = removed {
+                        session.abort();
+                    }
+                    let _ = engine.set_property(object, "active", QmlValue::Bool(false));
+                    let _ = engine.set_property(object, "responseRequired", QmlValue::Bool(false));
+                    let _ = engine.set_property(object, "responseVisible", QmlValue::Bool(false));
+                    emit_sig(engine, object, "activeChanged", Vec::new());
+                    emit_sig(engine, object, "responseRequiredChanged", Vec::new());
+                    emit_sig(engine, object, "completed", vec![QmlValue::Number(1.0)]);
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "abort", move |engine, object, _args| {
+                    let removed = shared.borrow_mut().services.pam_sessions.remove(&object);
+                    if let Some(mut session) = removed {
+                        session.abort();
+                    }
+                    let _ = engine.set_property(object, "active", QmlValue::Bool(false));
+                    let _ = engine.set_property(object, "responseRequired", QmlValue::Bool(false));
+                    emit_sig(engine, object, "activeChanged", Vec::new());
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            for m in ["onCompleted", "onError", "onMessage"] {
+                engine.register_native_method(object, m, |_e, _o, _a| Ok(QmlValue::Undefined));
+            }
+        }
+    });
+
+    // AuthFlow: routed to the owning live polkit agent when present, otherwise
+    // keeps the deterministic local fallback.
+    engine.register_native_factory("AuthFlow", {
+        let shared = shared.clone();
+        move |engine, object| {
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "request", move |engine, object, _args| {
+                    let agent = shared.borrow().services.polkit_flow_agents.get(&object).copied();
+                    if agent.is_none() {
+                        let _ = engine.set_property(object, "isCompleted", QmlValue::Bool(false));
+                        let _ = engine.set_property(object, "isResponseRequired", QmlValue::Bool(true));
+                        let _ = engine.set_property(object, "responseVisible", QmlValue::Bool(true));
+                    }
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            {
+                engine.register_native_method(object, "showError", |engine, object, args| {
+                    let message = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+                    let _ = engine.set_property(object, "supplementaryIsError", QmlValue::Bool(true));
+                    let _ = engine.set_property(object, "supplementaryMessage", QmlValue::String(message));
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            {
+                engine.register_native_method(object, "showInfo", |engine, object, args| {
+                    let message = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+                    let _ = engine.set_property(object, "supplementaryIsError", QmlValue::Bool(false));
+                    let _ = engine.set_property(object, "supplementaryMessage", QmlValue::String(message));
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "completed", move |engine, object, _args| {
+                    let live = shared
+                        .borrow()
+                        .services
+                        .polkit_flow_agents
+                        .contains_key(&object);
+                    if !live {
+                        let _ = engine.set_property(object, "isCompleted", QmlValue::Bool(true));
+                        let _ = engine.emit_signal_now(object, "authenticationSucceeded", Vec::new());
+                    }
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "submit", move |engine, object, args| {
+                    let value = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+                    let agent_object = shared
+                        .borrow()
+                        .services
+                        .polkit_flow_agents
+                        .get(&object)
+                        .copied();
+                    if let Some(agent_object) = agent_object {
+                        let result = shared
+                            .borrow()
+                            .services
+                            .polkit_agents
+                            .get(&agent_object)
+                            .ok_or_else(|| "polkit agent not active".to_string())
+                            .and_then(|agent| agent.submit(value));
+                        if let Err(err) = result {
+                            let _ = engine.set_property(object, "supplementaryIsError", QmlValue::Bool(true));
+                            let _ = engine.set_property(object, "supplementaryMessage", QmlValue::String(err.clone()));
+                            emit_sig(engine, object, "supplementaryIsErrorChanged", Vec::new());
+                            emit_sig(engine, object, "supplementaryMessageChanged", Vec::new());
+                        }
+                    } else {
+                        let _ = engine.set_property(object, "isResponseRequired", QmlValue::Bool(false));
+                        let _ = engine.set_property(object, "isCompleted", QmlValue::Bool(true));
+                        let _ = engine.set_property(object, "isSuccessful", QmlValue::Bool(true));
+                        let _ = engine.emit_signal_now(object, "authenticationSucceeded", Vec::new());
+                    }
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "cancelAuthenticationRequest", move |engine, object, _args| {
+                    let agent_object = shared
+                        .borrow()
+                        .services
+                        .polkit_flow_agents
+                        .get(&object)
+                        .copied();
+                    if let Some(agent_object) = agent_object {
+                        if let Some(agent) = shared.borrow().services.polkit_agents.get(&agent_object) {
+                            let _ = agent.cancel();
+                        }
+                    } else {
+                        let _ = engine.set_property(object, "isCancelled", QmlValue::Bool(true));
+                        let _ = engine.set_property(object, "isCompleted", QmlValue::Bool(true));
+                        let _ = engine.emit_signal_now(
+                            object,
+                            "authenticationRequestCancelled",
+                            Vec::new(),
+                        );
+                    }
+                    Ok(QmlValue::Undefined)
+                });
+            }
+        }
+    });
+
+    // PolkitAgent: registers a live agent on the configured bus when enabled
+    // and a PAM helper is available.
+    engine.register_native_factory("PolkitAgent", {
+        let shared = shared.clone();
+        move |engine, object| {
+            let _ = engine.set_property(object, "path", QmlValue::String(String::new()));
+            let _ = engine.set_property(object, "isActive", QmlValue::Bool(false));
+            let _ = engine.set_property(object, "flow", QmlValue::Null);
+            let enabled = shared.borrow().config.polkit_agent_enabled;
+            let address = system_bus_address(&shared);
+            let backend = pam_live_backend(&shared);
+            if enabled
+                && let (Some(address), Some((helper, helper_args, _service))) = (address, backend)
+            {
+                let config = kani_shell::services::LivePolkitConfig {
+                    object_path: format!("/org/kani/PolicyKit1/AuthenticationAgent{}", object.0),
+                    ..kani_shell::services::LivePolkitConfig::default()
+                };
+                let pam_service = shared
+                    .borrow()
+                    .config
+                    .pam_service
+                    .clone()
+                    .unwrap_or_else(|| "polkit-1".into());
+                let start_result = kani_shell::services::LivePolkitAgent::start(
+                    &address,
+                    config,
+                    helper,
+                    helper_args,
+                    pam_service,
+                );
+                match start_result {
+                    Ok(agent) => {
+                        let path = agent.path().to_string();
+                        shared
+                            .borrow_mut()
+                            .services
+                            .polkit_agents
+                            .insert(object, agent);
+                        let _ = engine.set_property(object, "path", QmlValue::String(path));
+                    }
+                    Err(err) => {
+                        shared
+                            .borrow_mut()
+                            .services
+                            .errors
+                            .push(format!("polkit: {err}"));
+                    }
+                }
+            }
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "cancel", move |engine, object, _args| {
+                    if let Some(agent) = shared.borrow().services.polkit_agents.get(&object) {
+                        let _ = agent.cancel();
+                    } else if let Some(flow) = engine
+                        .get_property(object, "flow")
+                        .ok()
+                        .and_then(|value| match value {
+                            QmlValue::Object(id) => Some(id),
+                            _ => None,
+                        })
+                    {
+                        let _ = engine.set_property(flow, "isCancelled", QmlValue::Bool(true));
+                        let _ = engine.set_property(flow, "isCompleted", QmlValue::Bool(true));
+                        emit_sig(engine, flow, "authenticationRequestCancelled", Vec::new());
+                    }
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            {
+                let shared = shared.clone();
+                engine.register_native_method(object, "respond", move |engine, object, args| {
+                    let value = args.first().map(QmlValue::to_js_string).unwrap_or_default();
+                    if let Some(agent) = shared.borrow().services.polkit_agents.get(&object) {
+                        if let Err(err) = agent.submit(value) {
+                            let _ = engine.set_property(object, "error", QmlValue::String(err));
+                        }
+                    }
+                    Ok(QmlValue::Undefined)
+                });
+            }
+            engine.register_native_method(object, "authorize", |_engine, _object, _args| {
+                Ok(QmlValue::Undefined)
+            });
+            {
+                let shared_cleanup = shared.clone();
+                engine.register_native_destroy_hook(object, move |_engine, object| {
+                    let mut state = shared_cleanup.borrow_mut();
+                    state.services.polkit_agents.remove(&object);
+                    if let Some(flow) = state.services.polkit_agent_flows.remove(&object) {
+                        state.services.polkit_flow_agents.remove(&flow);
+                    }
+                });
+            }
+        }
+    });
+}
+
+pub(crate) fn poll_live_auth(engine: &mut Engine, shared: &SharedState) {
+    let pam_batches: Vec<(ObjectId, Vec<kani_shell::services::LivePamEvent>)> = {
+        let mut state = shared.borrow_mut();
+        let objects: Vec<ObjectId> = state.services.pam_sessions.keys().copied().collect();
+        let mut batches = Vec::new();
+        for object in objects {
+            if let Some(session) = state.services.pam_sessions.get_mut(&object) {
+                let events = session.poll();
+                if !events.is_empty() {
+                    batches.push((object, events));
+                }
+                if session.is_finished() && !batches.iter().any(|(id, _)| *id == object) {
+                    // finished without events; drop below
+                }
+            }
+        }
+        for (object, events) in &batches {
+            let finished = events.iter().any(|event| {
+                matches!(
+                    event,
+                    kani_shell::services::LivePamEvent::Completed { .. }
+                        | kani_shell::services::LivePamEvent::Error(_)
+                )
+            });
+            if finished {
+                state.services.pam_sessions.remove(object);
+            }
+        }
+        batches
+    };
+    for (object, events) in pam_batches {
+        if engine.object(object).is_none() {
+            continue;
+        }
+        for event in events {
+            match event {
+                kani_shell::services::LivePamEvent::Prompt {
+                    text,
+                    is_error,
+                    response_required,
+                    response_visible,
+                    ..
+                } => {
+                    set_prop_signal(engine, object, "message", QmlValue::String(text.clone()), "messageChanged");
+                    set_prop_signal(engine, object, "messageIsError", QmlValue::Bool(is_error), "messageIsErrorChanged");
+                    set_prop_signal(engine, object, "responseRequired", QmlValue::Bool(response_required), "responseRequiredChanged");
+                    set_prop_signal(engine, object, "responseVisible", QmlValue::Bool(response_visible), "responseVisibleChanged");
+                    emit_sig(
+                        engine,
+                        object,
+                        "pamMessage",
+                        vec![
+                            QmlValue::Number(if is_error { 2.0 } else { 1.0 }),
+                            QmlValue::String(text),
+                            QmlValue::Bool(is_error),
+                        ],
+                    );
+                }
+                kani_shell::services::LivePamEvent::Completed { result } => {
+                    set_prop_signal(engine, object, "active", QmlValue::Bool(false), "activeChanged");
+                    set_prop_signal(engine, object, "responseRequired", QmlValue::Bool(false), "responseRequiredChanged");
+                    set_prop_signal(engine, object, "responseVisible", QmlValue::Bool(false), "responseVisibleChanged");
+                    emit_sig(engine, object, "completed", vec![QmlValue::Number(result as f64)]);
+                }
+                kani_shell::services::LivePamEvent::Error(message) => {
+                    set_prop_signal(engine, object, "active", QmlValue::Bool(false), "activeChanged");
+                    set_prop_signal(engine, object, "message", QmlValue::String(message.clone()), "messageChanged");
+                    set_prop_signal(engine, object, "messageIsError", QmlValue::Bool(true), "messageIsErrorChanged");
+                    set_prop_signal(engine, object, "responseRequired", QmlValue::Bool(false), "responseRequiredChanged");
+                    set_prop_signal(engine, object, "responseVisible", QmlValue::Bool(false), "responseVisibleChanged");
+                    emit_sig(engine, object, "error", vec![QmlValue::String(message)]);
+                    emit_sig(engine, object, "completed", vec![QmlValue::Number(2.0)]);
+                }
+            }
+        }
+    }
+
+    let polkit_batches: Vec<(ObjectId, Vec<kani_shell::services::LivePolkitEvent>)> = {
+        let state = shared.borrow();
+        state
+            .services
+            .polkit_agents
+            .iter()
+            .map(|(object, agent)| (*object, agent.drain_events()))
+            .filter(|(_, events)| !events.is_empty())
+            .collect()
+    };
+    for (agent_object, events) in polkit_batches {
+        if engine.object(agent_object).is_none() {
+            continue;
+        }
+        for event in events {
+            use kani_shell::services::LivePolkitEvent as Ev;
+            match event {
+                Ev::RegistrationChanged { registered } => {
+                    if !registered {
+                        let _ = engine.set_property(agent_object, "path", QmlValue::String(String::new()));
+                    }
+                    emit_sig(engine, agent_object, "isRegisteredChanged", Vec::new());
+                }
+                Ev::RequestStarted { flow } => {
+                    let flow_object = ensure_agent_flow(engine, shared, agent_object);
+                    apply_flow_snapshot(engine, flow_object, &flow);
+                    let _ = engine.set_property(agent_object, "isActive", QmlValue::Bool(true));
+                    emit_sig(
+                        engine,
+                        agent_object,
+                        "authenticationRequestStarted",
+                        vec![QmlValue::Object(flow_object)],
+                    );
+                    emit_sig(engine, agent_object, "flowChanged", Vec::new());
+                    emit_sig(engine, agent_object, "isActiveChanged", Vec::new());
+                }
+                Ev::FlowChanged { flow } => {
+                    let flow_object = ensure_agent_flow(engine, shared, agent_object);
+                    apply_flow_snapshot(engine, flow_object, &flow);
+                    emit_sig(engine, agent_object, "flowChanged", Vec::new());
+                }
+                Ev::Prompt { cookie: _, message, echo } => {
+                    let flow_object = ensure_agent_flow(engine, shared, agent_object);
+                    set_prop_signal(engine, flow_object, "isResponseRequired", QmlValue::Bool(true), "isResponseRequiredChanged");
+                    set_prop_signal(engine, flow_object, "inputPrompt", QmlValue::String(message), "inputPromptChanged");
+                    set_prop_signal(engine, flow_object, "responseVisible", QmlValue::Bool(echo), "responseVisibleChanged");
+                }
+                Ev::Supplementary { message, is_error, .. } => {
+                    let flow_object = ensure_agent_flow(engine, shared, agent_object);
+                    set_prop_signal(engine, flow_object, "supplementaryMessage", QmlValue::String(message), "supplementaryMessageChanged");
+                    set_prop_signal(engine, flow_object, "supplementaryIsError", QmlValue::Bool(is_error), "supplementaryIsErrorChanged");
+                }
+                Ev::AuthenticationFailed { flow } => {
+                    let flow_object = ensure_agent_flow(engine, shared, agent_object);
+                    apply_flow_snapshot(engine, flow_object, &flow);
+                    emit_sig(engine, flow_object, "authenticationFailed", Vec::new());
+                }
+                Ev::AuthenticationSucceeded { flow } => {
+                    let flow_object = ensure_agent_flow(engine, shared, agent_object);
+                    apply_flow_snapshot(engine, flow_object, &flow);
+                    emit_sig(engine, flow_object, "authenticationSucceeded", Vec::new());
+                    let _ = engine.set_property(agent_object, "isActive", QmlValue::Bool(false));
+                    emit_sig(engine, agent_object, "isActiveChanged", Vec::new());
+                }
+                Ev::AuthenticationCancelled { flow, .. } => {
+                    let flow_object = ensure_agent_flow(engine, shared, agent_object);
+                    apply_flow_snapshot(engine, flow_object, &flow);
+                    emit_sig(engine, flow_object, "authenticationRequestCancelled", Vec::new());
+                    let _ = engine.set_property(agent_object, "isActive", QmlValue::Bool(false));
+                    emit_sig(engine, agent_object, "isActiveChanged", Vec::new());
+                }
+                Ev::AuthenticationError { flow, message } => {
+                    let flow_object = ensure_agent_flow(engine, shared, agent_object);
+                    apply_flow_snapshot(engine, flow_object, &flow);
+                    set_prop_signal(engine, flow_object, "supplementaryMessage", QmlValue::String(message), "supplementaryMessageChanged");
+                    set_prop_signal(engine, flow_object, "supplementaryIsError", QmlValue::Bool(true), "supplementaryIsErrorChanged");
+                    emit_sig(engine, agent_object, "authenticationFailed", Vec::new());
+                    let _ = engine.set_property(agent_object, "isActive", QmlValue::Bool(false));
+                    emit_sig(engine, agent_object, "isActiveChanged", Vec::new());
+                }
+            }
+        }
+    }
 }
 
 fn set_if_changed(engine: &mut Engine, object: ObjectId, name: &str, value: QmlValue) -> bool {
