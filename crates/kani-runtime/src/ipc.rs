@@ -1135,6 +1135,7 @@ pub const IPC_CAPABILITIES: &[&str] = &[
     "streaming",
     "status",
     "frames",
+    "memory",
 ];
 
 /// One request received from a socket client, handed to the engine thread.
@@ -1174,6 +1175,7 @@ pub enum IpcSocketOp {
     Subscribe { target: String, signal: String, oneshot: bool },
     Status,
     Frames { action: String, arg: String },
+    Memory { action: String },
     Disconnect,
 }
 
@@ -1593,6 +1595,13 @@ fn serve_client(
             "frames" => IpcSocketOp::Frames {
                 action: str_field("action"),
                 arg: str_field("arg"),
+            },
+            "memory" | "reclaim" => IpcSocketOp::Memory {
+                action: if op_name == "reclaim" {
+                    "reclaim".to_string()
+                } else {
+                    str_field("action")
+                },
             },
             other => {
                 write_json_line(

@@ -120,3 +120,6 @@ impl HeadlessShell {
         self.document.diagnostics()
     }
 }
+
+/// Re-exports used by the SDK frame logging/reclaim paths.
+pub use kani_runtime::{serde_json, FrameMeterState, JsonlFrameLog};

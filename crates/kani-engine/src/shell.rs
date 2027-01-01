@@ -146,6 +146,8 @@ impl ShellRuntime {
         new_runtime.engine_mut().set_flush_hooks_enabled(true);
         match result {
             Ok(root) => {
+                let frame_state = self.runtime.take_frame_state();
+                new_runtime.restore_frame_state(frame_state);
                 self.runtime = new_runtime;
                 self.base_dir = None;
                 self.source_file = None;
@@ -181,6 +183,8 @@ impl ShellRuntime {
         new_runtime.engine_mut().set_flush_hooks_enabled(true);
         match result {
             Ok(root) => {
+                let frame_state = self.runtime.take_frame_state();
+                new_runtime.restore_frame_state(frame_state);
                 self.runtime = new_runtime;
                 self.base_dir = parent;
                 self.source_file = Some(path.to_path_buf());
@@ -271,6 +275,24 @@ impl ShellRuntime {
 
     pub fn runtime_mut(&mut self) -> &mut Runtime {
         &mut self.runtime
+    }
+
+    /// Deterministic memory reclaim pass for this shell runtime.
+    pub fn reclaim_memory(&mut self) -> kani_runtime::serde_json::Value {
+        self.runtime.reclaim_memory()
+    }
+
+    /// Start per-frame JSONL logging for this runtime.
+    pub fn start_frame_log(&mut self, path: &str) -> Result<(), String> {
+        self.runtime.start_frame_log(path)
+    }
+
+    pub fn stop_frame_log(&mut self) {
+        self.runtime.stop_frame_log();
+    }
+
+    pub fn frame_log_status(&self) -> Option<(&str, u64, &str, bool)> {
+        self.runtime.frame_log_status()
     }
 
     pub fn engine(&self) -> &Engine {

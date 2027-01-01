@@ -10,11 +10,16 @@ use std::fmt;
 use std::io;
 
 pub mod client;
+pub mod extensions;
 pub mod protocol;
 pub mod state;
 pub mod transport;
 
 pub use client::{ClientConfig, X11Client};
+pub use extensions::{
+    ExtensionInfo, RandrCrtcInfo, RandrMode, RandrOutputInfo, RandrScreenResources, RandrVersion,
+    X11ExtensionStatus, EXTENSION_RANDR, EXTENSION_XINPUT, OP_QUERY_EXTENSION,
+};
 pub use protocol::*;
 pub use state::{
     AtomCache, ConnectionPhase, EwmhAtoms, WindowType, X11Action, X11Geometry, X11InputEvent,

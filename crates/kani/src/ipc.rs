@@ -9,7 +9,8 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use kani_runtime::serde_json::{self, json, Value};
 
@@ -57,6 +58,7 @@ pub struct Client {
     reader: BufReader<UnixStream>,
     next_id: u64,
     pub hello: Hello,
+    pub last_generation: u64,
 }
 
 fn connect_path(path: &Path) -> Result<UnixStream, IpcError> {
@@ -103,6 +105,7 @@ impl Client {
                 capabilities: Vec::new(),
                 generation: 0,
             },
+            last_generation: 0,
         };
         let hello_request = json!({
             "type": "hello",
@@ -267,6 +270,10 @@ impl Client {
         self.request("frames", json!({ "action": action, "arg": arg }))
     }
 
+    pub fn memory(&mut self, action: &str) -> Result<Value, IpcError> {
+        self.request("memory", json!({ "action": action }))
+    }
+
     /// Subscribe and discard the acknowledgement, leaving the socket ready to
     /// stream events via [`Client::next_event`].
     pub fn subscribe(
@@ -275,6 +282,18 @@ impl Client {
         signal: &str,
         oneshot: bool,
     ) -> Result<u64, IpcError> {
+        self.subscribe_with_generation(target, signal, oneshot)
+            .map(|(subscription, _)| subscription)
+    }
+
+    /// Subscribe and also return the server handler generation that accepted
+    /// the subscription.
+    pub fn subscribe_with_generation(
+        &mut self,
+        target: &str,
+        signal: &str,
+        oneshot: bool,
+    ) -> Result<(u64, u64), IpcError> {
         let op = if oneshot { "wait" } else { "listen" };
         let result = self.request(
             op,
@@ -284,8 +303,13 @@ impl Client {
             .get("subscription")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let _ = self.stream.set_read_timeout(None);
-        Ok(subscription)
+        let generation = result
+            .get("generation")
+            .and_then(Value::as_u64)
+            .unwrap_or(self.hello.generation);
+        self.last_generation = generation;
+        let _ = self.reader.get_ref().set_read_timeout(None);
+        Ok((subscription, generation))
     }
 
     /// Read the next event line. Returns `Ok(None)` on a detached/reload
@@ -301,6 +325,183 @@ impl Client {
                 return Ok(None);
             }
             return Ok(Some(value));
+        }
+    }
+
+    /// Poll the next streaming event with a bounded timeout, distinguishing
+    /// signal events, reload detachment, timeouts and EOF/closed sockets.
+    pub fn poll_event(&mut self, timeout: Duration) -> EventPoll {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.stop_requested() {
+                return EventPoll::Closed;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return EventPoll::Timeout;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let _ = self.reader.get_ref().set_read_timeout(Some(remaining));
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => return EventPoll::Closed,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    if value.get("type").and_then(Value::as_str) != Some("event") {
+                        continue;
+                    }
+                    if value.get("event").and_then(Value::as_str) == Some("detached") {
+                        let generation = value
+                            .get("generation")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        return EventPoll::Detached { generation };
+                    }
+                    return EventPoll::Event(value);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        return EventPoll::Timeout;
+                    }
+                    continue;
+                }
+                Err(_) => return EventPoll::Closed,
+            }
+        }
+    }
+
+    fn stop_requested(&self) -> bool {
+        LISTEN_STOP.load(Ordering::SeqCst)
+    }
+}
+
+/// Result of one bounded event poll on a streaming IPC connection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventPoll {
+    Event(Value),
+    Detached { generation: u64 },
+    Timeout,
+    Closed,
+}
+
+static LISTEN_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Request a clean exit of any active `ipc listen` loop (used by SIGINT/SIGTERM
+/// handlers and tests).
+pub fn request_listen_stop() {
+    LISTEN_STOP.store(true, Ordering::SeqCst);
+}
+
+pub fn reset_listen_stop() {
+    LISTEN_STOP.store(false, Ordering::SeqCst);
+}
+
+/// Listen for signals across reload generations: on a `detached` event the
+/// client automatically re-subscribes on the same connection (or reconnects
+/// with bounded backoff if the socket closed). Matching events continue to be
+/// delivered without duplicate subscriptions. Ctrl-C/EOF exits cleanly.
+pub fn listen_loop(
+    instance_id: &str,
+    mut client: Client,
+    target: &str,
+    signal: &str,
+    mut on_event: impl FnMut(Value),
+) -> Result<(), IpcError> {
+    let retry_delay = Duration::from_millis(40);
+    let max_retry_attempts = 15u32;
+    client.subscribe_with_generation(target, signal, false)?;
+    loop {
+        if LISTEN_STOP.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match client.poll_event(Duration::from_millis(100)) {
+            EventPoll::Event(event) => {
+                on_event(event);
+            }
+            EventPoll::Timeout => continue,
+            EventPoll::Detached {
+                generation: detached_generation,
+            } => {
+                let mut attempts = 0u32;
+                let mut resubscribed = false;
+                while attempts < max_retry_attempts {
+                    if LISTEN_STOP.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    attempts += 1;
+                    match client.subscribe_with_generation(target, signal, false) {
+                        Ok((_sub, next_generation)) => {
+                            if detached_generation == 0
+                                || next_generation >= detached_generation
+                            {
+                                resubscribed = true;
+                                break;
+                            }
+                            // The server advertised a new generation but the
+                            // handler registry still belongs to the old one:
+                            // treat this as a terminal detach (legacy hosts)
+                            // rather than spinning or duplicating listeners.
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            // Reconnect if the same socket was closed during
+                            // the reload generation swap.
+                            if matches!(error, IpcError::Unreachable(_)) {
+                                std::thread::sleep(retry_delay);
+                                if let Ok(new_client) = Client::connect(instance_id) {
+                                    client = new_client;
+                                }
+                            } else {
+                                std::thread::sleep(retry_delay);
+                            }
+                        }
+                    }
+                }
+                if !resubscribed {
+                    return Ok(());
+                }
+            }
+            EventPoll::Closed => {
+                let mut attempts = 0u32;
+                let mut reconnected = false;
+                while attempts < max_retry_attempts {
+                    if LISTEN_STOP.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    attempts += 1;
+                    std::thread::sleep(retry_delay);
+                    match Client::connect(instance_id) {
+                        Ok(mut new_client) => match new_client
+                            .subscribe_with_generation(target, signal, false)
+                        {
+                            Ok((_sub, _next_generation)) => {
+                                client = new_client;
+                                reconnected = true;
+                                break;
+                            }
+                            Err(_) => {
+                                client = new_client;
+                            }
+                        },
+                        Err(_) => {}
+                    }
+                }
+                if !reconnected {
+                    return Ok(());
+                }
+            }
         }
     }
 }

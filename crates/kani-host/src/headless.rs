@@ -22,6 +22,7 @@ use kani_wayland::{CompositorEvent, EventLoop, InputRegion, Rect, SurfaceId};
 
 use crate::input::{route_input_events, HostInputState};
 use crate::{resolve_physical_size, window_render_size, HostError};
+use crate::x11_live::{X11LiveConfig, X11LiveController};
 
 /// Summary of an offscreen multi-window render pass.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -94,12 +95,15 @@ pub struct HeadlessShell {
     renderers: BTreeMap<WindowId, Renderer>,
     frame_dirty: bool,
     input_state: HostInputState,
+    x11_live: Option<X11LiveController>,
 }
 
 impl HeadlessShell {
     /// Create an empty headless shell for `screens` (the QML runtime exposes
     /// them through `Quickshell.screens`).
     pub fn new(config: RuntimeConfig, screens: Vec<ScreenInfo>) -> Self {
+        let production = config.read_process_env && config.allow_real_reads;
+        let x11_live = X11LiveController::from_environment(production);
         let runtime = ShellRuntime::with_screens(config, &screens);
         let mut session = Session::headless();
         session.set_screens(screens.clone());
@@ -121,6 +125,7 @@ impl HeadlessShell {
             renderers: BTreeMap::new(),
             frame_dirty: true,
             input_state: HostInputState::default(),
+            x11_live,
         }
     }
 
@@ -146,6 +151,7 @@ impl HeadlessShell {
             renderers: BTreeMap::new(),
             frame_dirty: true,
             input_state: HostInputState::default(),
+            x11_live: None,
         }
     }
 
@@ -352,6 +358,68 @@ impl HeadlessShell {
     /// Drain the headless X11 action log.
     pub fn x11_take_actions(&self) -> Vec<kani_runtime::X11HeadlessAction> {
         self.runtime.runtime().x11_take_actions()
+    }
+
+    /// Whether a live X11 worker is attached (production auto-connect or an
+    /// explicit test/injectable connection).
+    pub fn has_x11_live(&self) -> bool {
+        self.x11_live.is_some()
+    }
+
+    pub fn x11_live_status(&self) -> Option<crate::x11_live::X11LiveStatus> {
+        self.x11_live.as_ref().map(|worker| worker.status())
+    }
+
+    /// Start/replace a live X11 connection to `display` in a background
+    /// thread. Production shells call this automatically when `DISPLAY` is
+    /// set; tests can call it with a private mock server.
+    pub fn start_x11_live(&mut self, display: impl Into<String>) -> bool {
+        if let Some(mut old) = self.x11_live.take() {
+            old.shutdown();
+        }
+        self.x11_live = Some(X11LiveController::from_display(
+            display,
+            X11LiveConfig::default(),
+        ));
+        true
+    }
+
+    /// Attach an injected transport for deterministic live-X11 tests.
+    pub fn start_x11_live_transport(
+        &mut self,
+        transport: Box<dyn kani_wayland::x11::Transport>,
+        live_config: X11LiveConfig,
+    ) -> bool {
+        if let Some(mut old) = self.x11_live.take() {
+            old.shutdown();
+        }
+        self.x11_live = Some(X11LiveController::from_transport(transport, live_config));
+        true
+    }
+
+    /// Attach an already-created controller (for host frontends).
+    pub fn attach_x11_live(&mut self, controller: X11LiveController) {
+        if let Some(mut old) = self.x11_live.take() {
+            old.shutdown();
+        }
+        self.x11_live = Some(controller);
+    }
+
+    fn pump_x11_live(&mut self) -> usize {
+        let Some(worker) = self.x11_live.as_mut() else {
+            return 0;
+        };
+        let (events, _actions) = worker.pump(self.runtime.runtime_mut());
+        if events > 0 {
+            self.runtime.flush();
+            self.frame_dirty = true;
+        }
+        events
+    }
+
+    /// Public pump for host loops that drive frames manually.
+    pub fn poll_x11_live(&mut self) -> usize {
+        self.pump_x11_live()
     }
 
     pub fn runtime_mut(&mut self) -> &mut ShellRuntime {
@@ -1146,6 +1214,7 @@ impl HeadlessShell {
     /// Advance the QML runtime by `dt_ms`, flush bindings and drive one
     /// deterministic frame callback across every visible mapped window.
     pub fn tick(&mut self, dt_ms: f64) {
+        self.pump_x11_live();
         self.runtime.tick(dt_ms);
         self.runtime.flush();
         if self.runtime.take_manifest_changed() {
@@ -1153,6 +1222,7 @@ impl HeadlessShell {
             let _ = self.apply_manifest();
         }
         let _ = self.pump_protocol_actions();
+        self.pump_x11_live();
         self.ticks += 1;
         if self.runtime.take_frame_dirty() {
             self.frame_dirty = true;
@@ -1163,6 +1233,7 @@ impl HeadlessShell {
     /// Tick using dirty/present scheduling: only dirty visible windows get a
     /// frame callback request in this pass. Clean idle ticks do no present work.
     pub fn tick_dirty(&mut self, dt_ms: f64) {
+        self.pump_x11_live();
         self.runtime.tick(dt_ms);
         self.runtime.flush();
         if self.runtime.take_manifest_changed() {
@@ -1375,6 +1446,9 @@ impl HeadlessShell {
 
     /// Shut down every surface and popup cleanly.
     pub fn shutdown(&mut self) -> Result<(), HostError> {
+        if let Some(mut worker) = self.x11_live.take() {
+            worker.shutdown();
+        }
         self.release_protocol_bindings()?;
         self.session.shutdown()?;
         self.renderers.clear();

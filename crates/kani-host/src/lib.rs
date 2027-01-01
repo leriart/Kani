@@ -27,9 +27,13 @@ use kani_wayland::{InputRegion, Rect};
 
 pub mod headless;
 pub mod input;
+pub mod x11_live;
 
 pub use headless::{
     HeadlessReport, HeadlessShell, OffscreenSummary, OffscreenWindow,
+};
+pub use x11_live::{
+    X11LiveConfig, X11LiveController, X11LiveStatus,
 };
 pub use input::{
     key_output_to_qt, modifier_mask_from_xkb, pointer_button_from_evdev, qt_key_from_keysym,

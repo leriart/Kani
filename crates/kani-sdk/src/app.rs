@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kani_engine::QmlDocument;
-use kani_render::{RenderError, RenderStats, Renderer, Scene};
+use kani_engine::{serde_json, JsonlFrameLog, QmlDocument};
+use kani_render::{ReclaimMode, RenderError, RenderStats, Renderer, Scene};
 use kani_session::{ScreenInfo, Session, SessionError, SessionPlan, SessionStats};
 use kani_shell::io::{IpcError, IpcHandler, IpcRegistry};
 use kani_shell::register_engine_types;
@@ -227,6 +227,7 @@ pub struct ShellBuilder {
     log_sink: Option<LogSink>,
     diagnostic_hook: Option<DiagnosticHook>,
     frame_callback: Option<FrameCallback>,
+    frame_log_path: Option<PathBuf>,
     shutdown_policy: ShutdownPolicy,
     frame_interval: Duration,
     gpu_preview_size: Option<(u32, u32)>,
@@ -276,6 +277,7 @@ impl ShellBuilder {
             log_sink: None,
             diagnostic_hook: None,
             frame_callback: None,
+            frame_log_path: None,
             shutdown_policy: ShutdownPolicy::Manual,
             frame_interval: Duration::from_millis(16),
             gpu_preview_size: None,
@@ -508,6 +510,13 @@ impl ShellBuilder {
         self
     }
 
+    /// Enable per-frame JSONL logging to `path` (truncated when the app starts;
+    /// the file stays open and accumulates across reload generations).
+    pub fn with_frame_log(mut self, path: impl Into<PathBuf>) -> Self {
+        self.frame_log_path = Some(path.into());
+        self
+    }
+
     pub fn with_shutdown_policy(mut self, policy: ShutdownPolicy) -> Self {
         self.shutdown_policy = policy;
         self
@@ -620,6 +629,7 @@ impl ShellBuilder {
             log_sink,
             diagnostic_hook,
             frame_callback,
+            frame_log_path,
             shutdown_policy,
             frame_interval,
             gpu_preview_size,
@@ -718,6 +728,10 @@ impl ShellBuilder {
             log_sink,
             diagnostic_hook,
             frame_callback,
+            frame_log_path,
+            frame_log: None,
+            frame_log_frames: 0,
+            frame_log_total_ms: 0.0,
             shutdown_policy,
             frame_interval,
             gpu_preview_size,
@@ -791,6 +805,10 @@ pub struct KaniApp {
     log_sink: Option<LogSink>,
     diagnostic_hook: Option<DiagnosticHook>,
     frame_callback: Option<FrameCallback>,
+    frame_log_path: Option<PathBuf>,
+    frame_log: Option<JsonlFrameLog>,
+    frame_log_frames: u64,
+    frame_log_total_ms: f64,
     shutdown_policy: ShutdownPolicy,
     frame_interval: Duration,
     gpu_preview_size: Option<(u32, u32)>,
@@ -1344,6 +1362,21 @@ impl KaniApp {
         }
 
         self.init_gpu_preview();
+        if let Some(path) = self.frame_log_path.clone() {
+            let path_text = path.to_string_lossy().into_owned();
+            match JsonlFrameLog::create(path_text) {
+                Ok(log) => {
+                    self.frame_log = Some(log);
+                    self.frame_log_frames = 0;
+                    self.frame_log_total_ms = 0.0;
+                }
+                Err(error) => {
+                    let diag = SdkDiagnostic::warning(DiagnosticSource::Host, error)
+                        .with_generation(self.generation);
+                    self.push_diagnostic(diag);
+                }
+            }
+        }
         self.last_error = None;
         self.set_state(LifecycleState::Running);
         self.emit(KaniEvent::Started {
@@ -1551,8 +1584,10 @@ impl KaniApp {
         let mut summaries = Vec::with_capacity(snapshots.len());
         let mut frame_diags = Vec::new();
         let mut gpu_stats: Option<RenderStats> = None;
+        let mut frame_records: Vec<serde_json::Value> = Vec::new();
 
         for snapshot in snapshots {
+            let frame_started = std::time::Instant::now();
             let frame_index = self.frame_counter;
             self.frame_counter = self.frame_counter.wrapping_add(1);
             let info = FrameInfo {
@@ -1639,6 +1674,40 @@ impl KaniApp {
                 };
                 callback(&event);
             }
+            if self.frame_log.is_some() {
+                let frame_ms = frame_started.elapsed().as_secs_f64() * 1000.0;
+                self.frame_log_frames = self.frame_log_frames.saturating_add(1);
+                self.frame_log_total_ms += frame_ms;
+                let avg_ms = if self.frame_log_frames > 0 {
+                    self.frame_log_total_ms / self.frame_log_frames as f64
+                } else {
+                    0.0
+                };
+                let timestamp_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                frame_records.push(serde_json::json!({
+                    "timestamp_ms": timestamp_ms,
+                    "frame": frame_index.wrapping_add(1),
+                    "frame_ms": frame_ms,
+                    "avg_ms": avg_ms,
+                    "window": {
+                        "window_id": info.window_id.map(|id| id.0),
+                        "surface_id": info.surface_id.map(|id| id.raw()),
+                        "namespace": snapshot.namespace,
+                        "width": info.width,
+                        "height": info.height,
+                        "scale": info.scale,
+                        "generation": info.generation,
+                        "tick": info.tick,
+                        "frame_index": info.frame_index,
+                    },
+                    "scene_nodes": scene_nodes,
+                    "visible_nodes": visible_nodes,
+                    "rendered": rendered,
+                }));
+            }
             summaries.push(FrameSummary {
                 window_id: snapshot.window_id,
                 surface_id: snapshot.surface_id,
@@ -1651,6 +1720,11 @@ impl KaniApp {
                 rendered,
                 stats,
             });
+        }
+        if let Some(log) = self.frame_log.as_mut() {
+            for record in &frame_records {
+                log.write_value(record);
+            }
         }
         if let Some(stats) = gpu_stats {
             self.gpu_stats = Some(stats);
@@ -2032,6 +2106,9 @@ impl KaniApp {
         }
         self.gpu_renderer = None;
         self.gpu_stats = None;
+        if let Some(log) = self.frame_log.as_mut() {
+            log.close();
+        }
         self.document = None;
     }
 
@@ -2087,6 +2164,133 @@ impl KaniApp {
         let mut renderer = Renderer::new_headless(width.max(1), height.max(1))?;
         let pixels = renderer.render_to_rgba(scene)?;
         Ok(pixels)
+    }
+
+    /// Start (or replace) per-frame JSONL logging at runtime.
+    pub fn start_frame_log(&mut self, path: impl Into<PathBuf>) -> Result<(), String> {
+        let path = path.into();
+        self.frame_log_path = Some(path.clone());
+        let log = JsonlFrameLog::create(path.to_string_lossy().into_owned())?;
+        self.frame_log = Some(log);
+        self.frame_log_frames = 0;
+        self.frame_log_total_ms = 0.0;
+        Ok(())
+    }
+
+    /// Flush and close the SDK frame log.
+    pub fn stop_frame_log(&mut self) {
+        if let Some(log) = self.frame_log.as_mut() {
+            log.close();
+        }
+    }
+
+    /// `(path, lines, error, open)` frame log status.
+    pub fn frame_log_status(&self) -> Option<(String, u64, String, bool)> {
+        self.frame_log.as_ref().map(|log| {
+            (
+                log.path().to_string(),
+                log.lines(),
+                log.error().to_string(),
+                log.is_open(),
+            )
+        })
+    }
+
+    fn sdk_reclaim_stats(&self) -> serde_json::Value {
+        let (objects, scopes, bindings, async_jobs, diagnostics, qml_cache_files) =
+            match self.document.as_ref() {
+                Some(document) => {
+                    let engine = document.engine();
+                    let cache_files = engine
+                        .qml_cache_dir()
+                        .and_then(|dir| std::fs::read_dir(dir).ok())
+                        .map(|entries| entries.flatten().count())
+                        .unwrap_or(0);
+                    (
+                        engine.object_ids().len(),
+                        engine.scope_count(),
+                        engine.bindings().len(),
+                        engine.pending_async_jobs(),
+                        engine.diagnostics().len(),
+                        cache_files,
+                    )
+                }
+                None => (0, 0, 0, 0, 0, 0),
+            };
+        let renderer_cache_bytes = self
+            .gpu_renderer
+            .as_ref()
+            .map(|renderer| {
+                let stats = renderer.stats();
+                stats.glyph_cache_bytes
+                    + stats.glyph_atlas_bytes
+                    + stats.image_cache_bytes
+                    + stats.texture_cache_bytes
+                    + stats.layer_pool_bytes
+            })
+            .unwrap_or(0);
+        let renderer_textures = self
+            .gpu_renderer
+            .as_ref()
+            .map(|renderer| renderer.stats().textures)
+            .unwrap_or(0);
+        serde_json::json!({
+            "objects": objects,
+            "scopes": scopes,
+            "bindings": bindings,
+            "async_jobs": async_jobs,
+            "diagnostics": diagnostics,
+            "caches": {
+                "qml_cache_files": qml_cache_files,
+                "renderer_cache_bytes": renderer_cache_bytes,
+                "renderer_textures": renderer_textures,
+                "event_queue": self.events.len(),
+            },
+        })
+    }
+
+    /// Deterministic memory reclaim pass for the SDK host: flush pending
+    /// object destruction, clean the persistent QML cache, reclaim GPU
+    /// renderer caches and trim the bounded event queue while preserving the
+    /// live document, services and IPC registry.
+    pub fn reclaim_memory(&mut self) -> serde_json::Value {
+        let before = self.sdk_reclaim_stats();
+        let mut qml_cache_removed = 0u64;
+        if let Some(document) = self.document.as_mut() {
+            document.engine_mut().flush();
+            qml_cache_removed = document.engine_mut().cleanup_qml_cache();
+        }
+        let renderer_freed = if let Some(renderer) = self.gpu_renderer.as_mut() {
+            renderer.reclaim(ReclaimMode::Hidden)
+        } else {
+            0
+        };
+        if let Some(stats) = self.gpu_stats.as_mut() {
+            let _ = stats;
+        }
+        if self.events.len() > 64 {
+            let keep = self.events.len().saturating_sub(64);
+            for _ in 0..keep {
+                self.events.pop_front();
+            }
+        }
+        let after = self.sdk_reclaim_stats();
+        let before_cache = before["caches"]["renderer_cache_bytes"].as_u64().unwrap_or(0)
+            + before["caches"]["qml_cache_files"].as_u64().unwrap_or(0);
+        let after_cache = after["caches"]["renderer_cache_bytes"].as_u64().unwrap_or(0)
+            + after["caches"]["qml_cache_files"].as_u64().unwrap_or(0);
+        serde_json::json!({
+            "ok": true,
+            "action": "reclaim",
+            "before": before,
+            "after": after,
+            "reclaimed_cache_entries": 0,
+            "qml_cache_removed": qml_cache_removed,
+            "renderer_freed_bytes": renderer_freed,
+            "cache_bytes_before": before_cache,
+            "cache_bytes_after": after_cache,
+            "js_gc": "flush",
+        })
     }
 
     /// Programmatically queue a host reload request (handled by the next

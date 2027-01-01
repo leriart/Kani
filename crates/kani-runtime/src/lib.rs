@@ -69,6 +69,102 @@ pub use qt_dialogs::{DialogBackend, DialogFontSelection};
 
 use state::{RuntimeState, SharedState};
 
+/// Append-only JSON-lines frame writer shared by the runtime meter and SDK.
+pub struct JsonlFrameLog {
+    path: String,
+    file: Option<std::fs::File>,
+    lines: u64,
+    error: String,
+}
+
+impl std::fmt::Debug for JsonlFrameLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonlFrameLog")
+            .field("path", &self.path)
+            .field("lines", &self.lines)
+            .field("open", &self.file.is_some())
+            .finish()
+    }
+}
+
+impl JsonlFrameLog {
+    /// Open `path` for writing, truncating any previous contents.
+    pub fn create(path: impl Into<String>) -> Result<Self, String> {
+        let path = path.into();
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|error| format!("cannot open frame log {path}: {error}"))?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            lines: 0,
+            error: String::new(),
+        })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn lines(&self) -> u64 {
+        self.lines
+    }
+
+    pub fn error(&self) -> &str {
+        &self.error
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Write one JSON line and flush immediately so readers see frames live.
+    pub fn write_value(&mut self, value: &serde_json::Value) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        use std::io::Write;
+        let mut line = match serde_json::to_string(value) {
+            Ok(line) => line,
+            Err(error) => {
+                self.error = format!("frame log serialization failed: {error}");
+                return;
+            }
+        };
+        line.push('\n');
+        if let Err(error) = file.write_all(line.as_bytes()).and_then(|_| file.flush()) {
+            self.error = format!("frame log write failed: {error}");
+            self.file = None;
+            return;
+        }
+        self.lines = self.lines.saturating_add(1);
+    }
+
+    /// Flush and close the underlying file while preserving counters.
+    pub fn close(&mut self) {
+        if let Some(file) = self.file.as_mut() {
+            use std::io::Write;
+            if let Err(error) = file.flush() {
+                self.error = format!("frame log flush failed: {error}");
+            }
+        }
+        self.file = None;
+    }
+}
+
+/// Snapshot of frame-meter state preserved across a host-managed reload.
+pub struct FrameMeterState {
+    pub enabled: bool,
+    pub started_ms: u64,
+    pub count: u64,
+    pub last_ms: f64,
+    pub total_ms: f64,
+    pub log: Option<JsonlFrameLog>,
+}
+
 /// A configured headless QML/Quickshell runtime.
 pub struct Runtime {
     engine: Engine,
@@ -85,7 +181,9 @@ pub struct Runtime {
     frame_meter_count: u64,
     frame_meter_last_ms: f64,
     frame_meter_total_ms: f64,
+    frame_log: Option<JsonlFrameLog>,
     x11: Rc<RefCell<x11::X11HeadlessBackend>>,
+    x11_pointer: (i16, i16),
 }
 
 pub(crate) struct InstalledRuntime {
@@ -116,6 +214,7 @@ pub(crate) fn install_runtime_into(
                 height: screen.height.max(0) as u32,
                 scale: screen.scale,
                 primary: screen.primary,
+                refresh_mhz: 60_000,
             })
             .collect::<Vec<_>>();
         x11_backend.borrow_mut().set_screens(screens);
@@ -243,7 +342,9 @@ impl Runtime {
             frame_meter_count: 0,
             frame_meter_last_ms: 0.0,
             frame_meter_total_ms: 0.0,
+            frame_log: None,
             x11: installed.x11,
+            x11_pointer: (0, 0),
         }
     }
 
@@ -528,6 +629,7 @@ impl Runtime {
                     } else {
                         self.ipc_subscribe(client_id, &target, &signal)
                     };
+                    let generation = self.ipc_stats().generation;
                     result
                         .map(|subscription| {
                             serde_json::json!({
@@ -535,6 +637,7 @@ impl Runtime {
                                 "target": target,
                                 "signal": signal,
                                 "oneshot": oneshot,
+                                "generation": generation,
                             })
                         })
                         .map_err(|error| error.to_string())
@@ -542,6 +645,9 @@ impl Runtime {
                 ipc::IpcSocketOp::Status => Ok(self.status_json()),
                 ipc::IpcSocketOp::Frames { action, arg } => {
                     Ok(self.frames_action_json(&action, &arg))
+                }
+                ipc::IpcSocketOp::Memory { action } => {
+                    Ok(self.memory_action_json(&action))
                 }
                 ipc::IpcSocketOp::Disconnect => {
                     let removed = self.ipc_disconnect_client(client_id);
@@ -752,10 +858,139 @@ impl Runtime {
                 "socket": self.ipc_server.as_ref().map(|s| s.path().to_string_lossy().into_owned()),
             },
             "frames": self.frames_json(),
+            "memory": self.reclaim_stats_json(),
+            "x11": self.x11_status_json(),
+        })
+    }
+
+    fn reclaim_stats_json(&self) -> serde_json::Value {
+        let ipc_stats = self.ipc_stats();
+        let shared = self.shared.borrow();
+        let wayland = &shared.wayland_protocol;
+        let last_wayland_entries = wayland.last_corner_actions.len()
+            + wayland.last_global_shortcuts.len()
+            + wayland.last_effects.len()
+            + wayland.last_monitors.len()
+            + wayland.last_screencopy.len();
+        let cache_entries = shared.exec_log.len()
+            + shared.process_log.len()
+            + shared.raw_levels.len()
+            + shared.variants.len()
+            + shared.media.len()
+            + shared.files.len()
+            + shared.fonts.len()
+            + wayland.actions.len()
+            + last_wayland_entries
+            + ipc_stats.pending_events;
+        serde_json::json!({
+            "objects": self.engine.object_ids().len(),
+            "scopes": self.engine.scope_count(),
+            "bindings": self.engine.bindings().len(),
+            "async_jobs": self.engine.pending_async_jobs(),
+            "diagnostics": self.engine.diagnostics().len(),
+            "ipc_pending_events": ipc_stats.pending_events,
+            "caches": {
+                "exec_log": shared.exec_log.len(),
+                "process_log": shared.process_log.len(),
+                "raw_levels": shared.raw_levels.len(),
+                "variants": shared.variants.len(),
+                "media": shared.media.len(),
+                "files": shared.files.len(),
+                "fonts": shared.fonts.len(),
+                "wayland_actions": wayland.actions.len(),
+                "wayland_last": last_wayland_entries,
+                "total_entries": cache_entries,
+            },
+        })
+    }
+
+    /// Deterministic memory reclaim pass: flush pending object destruction,
+    /// clean the persistent QML cache, drop transient process/exec logs and
+    /// trim maps referencing objects that no longer exist. Root objects,
+    /// active QML services and live IPC subscriptions are preserved.
+    pub fn reclaim_memory(&mut self) -> serde_json::Value {
+        let before = self.reclaim_stats_json();
+        // Flush pending destroy queue / deferred bindings and run the
+        // persistent AST cache cleanup hook (JS arena GC if exposed by a
+        // future engine build is triggered through the same flush path).
+        self.engine.flush();
+        let qml_cache_removed = self.engine.cleanup_qml_cache();
+        let alive: std::collections::HashSet<ObjectId> = self
+            .engine
+            .object_ids()
+            .into_iter()
+            .filter(|id| self.engine.object(*id).is_some_and(|object| !object.destroyed))
+            .collect();
+        let mut cleared_logs = 0usize;
+        let mut trimmed_maps = 0usize;
+        {
+            let mut shared = self.shared.borrow_mut();
+            cleared_logs += shared.exec_log.len() + shared.process_log.len();
+            shared.exec_log.clear();
+            shared.process_log.clear();
+            let before_len = shared.raw_levels.len();
+            shared.raw_levels.retain(|object, _| alive.contains(object));
+            trimmed_maps += before_len.saturating_sub(shared.raw_levels.len());
+            let before_len = shared.variants.len();
+            shared.variants.retain(|object, _| alive.contains(object));
+            trimmed_maps += before_len.saturating_sub(shared.variants.len());
+            let before_len = shared.media.len();
+            shared.media.retain(|object, _| alive.contains(object));
+            trimmed_maps += before_len.saturating_sub(shared.media.len());
+            let alive_u64: std::collections::HashSet<u64> =
+                alive.iter().map(|id| id.0).collect();
+            let proto = &mut shared.wayland_protocol;
+            let before_len = proto.last_corner_actions.len();
+            proto.last_corner_actions.retain(|id, _| alive_u64.contains(id));
+            proto.last_global_shortcuts.retain(|id, _| alive_u64.contains(id));
+            proto.last_effects.retain(|id, _| alive_u64.contains(id));
+            proto.last_monitors.retain(|id, _| alive_u64.contains(id));
+            proto.last_screencopy.retain(|id, _| alive_u64.contains(id));
+            trimmed_maps += before_len.saturating_sub(proto.last_corner_actions.len());
+        }
+        // Drop finished/pending destroy entries that are already gone and
+        // settle any bindings created by trimming.
+        self.engine.flush();
+        let after = self.reclaim_stats_json();
+        let before_caches = before["caches"]["total_entries"].as_u64().unwrap_or(0);
+        let after_caches = after["caches"]["total_entries"].as_u64().unwrap_or(0);
+        let before_objects = before["objects"].as_u64().unwrap_or(0);
+        let after_objects = after["objects"].as_u64().unwrap_or(0);
+        let reclaimed_cache_entries = before_caches.saturating_sub(after_caches);
+        serde_json::json!({
+            "ok": true,
+            "action": "reclaim",
+            "before": before,
+            "after": after,
+            "reclaimed_cache_entries": reclaimed_cache_entries,
+            "reclaimed_objects": before_objects.saturating_sub(after_objects),
+            "qml_cache_removed": qml_cache_removed,
+            "cleared_log_entries": cleared_logs,
+            "trimmed_map_entries": trimmed_maps,
+            "js_gc": "flush",
+            "rss_kb": process_rss_kb(),
         })
     }
 
     fn frames_json(&self) -> serde_json::Value {
+        let log = self.frame_log.as_ref();
+        let diagnostic = if let Some(log) = log {
+            if !log.error().is_empty() {
+                log.error().to_string()
+            } else if log.lines() == 0 {
+                if log.is_open() {
+                    "frame log enabled but no frames logged yet".to_string()
+                } else {
+                    "frame log stopped with no frames logged".to_string()
+                }
+            } else {
+                String::new()
+            }
+        } else if self.frame_meter_enabled {
+            String::new()
+        } else {
+            String::new()
+        };
         serde_json::json!({
             "enabled": self.frame_meter_enabled,
             "count": self.frame_meter_count,
@@ -765,17 +1000,85 @@ impl Runtime {
             "average_ms": if self.frame_meter_count > 0 {
                 self.frame_meter_total_ms / self.frame_meter_count as f64
             } else { 0.0 },
+            "file": log.map(|log| log.path().to_string()),
+            "logging": log.is_some_and(|log| log.is_open()),
+            "logged_lines": log.map(|log| log.lines()).unwrap_or(0),
+            "log_error": log.map(|log| log.error().to_string()).filter(|e| !e.is_empty()),
+            "diagnostic": if diagnostic.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(diagnostic) },
         })
     }
 
-    fn frames_action_json(&mut self, action: &str, arg: &str) -> serde_json::Value {
+    /// Start logging per-frame records to `path` (truncating existing data)
+    /// and enable the frame meter.
+    pub fn start_frame_log(&mut self, path: &str) -> Result<(), String> {
+        let log = JsonlFrameLog::create(path)?;
+        self.frame_log = Some(log);
+        self.frame_meter_enabled = true;
+        self.frame_meter_started_ms = self.ticks.saturating_mul(16);
+        self.frame_meter_count = 0;
+        self.frame_meter_last_ms = 0.0;
+        self.frame_meter_total_ms = 0.0;
+        Ok(())
+    }
+
+    /// Flush and close the frame log without discarding its status counters.
+    pub fn stop_frame_log(&mut self) {
+        if let Some(log) = self.frame_log.as_mut() {
+            log.close();
+        }
+    }
+
+    /// Frame log path/count/error snapshot for diagnostics/tests.
+    pub fn frame_log_status(&self) -> Option<(&str, u64, &str, bool)> {
+        self.frame_log
+            .as_ref()
+            .map(|log| (log.path(), log.lines(), log.error(), log.is_open()))
+    }
+
+    /// Preserve frame-meter settings and the open log file across a
+    /// host-managed runtime replacement/reload.
+    pub fn take_frame_state(&mut self) -> FrameMeterState {
+        FrameMeterState {
+            enabled: self.frame_meter_enabled,
+            started_ms: self.frame_meter_started_ms,
+            count: self.frame_meter_count,
+            last_ms: self.frame_meter_last_ms,
+            total_ms: self.frame_meter_total_ms,
+            log: self.frame_log.take(),
+        }
+    }
+
+    pub fn restore_frame_state(&mut self, state: FrameMeterState) {
+        self.frame_meter_enabled = state.enabled;
+        self.frame_meter_started_ms = state.started_ms;
+        self.frame_meter_count = state.count;
+        self.frame_meter_last_ms = state.last_ms;
+        self.frame_meter_total_ms = state.total_ms;
+        self.frame_log = state.log;
+    }
+
+    pub fn frames_action_json(&mut self, action: &str, arg: &str) -> serde_json::Value {
+        let mut error: Option<String> = None;
         match action {
             "start" | "start-presentation" => {
-                self.frame_meter_enabled = true;
-                self.frame_meter_started_ms = self.ticks.saturating_mul(16);
-                self.frame_meter_count = 0;
-                self.frame_meter_last_ms = 0.0;
-                self.frame_meter_total_ms = 0.0;
+                if !arg.is_empty() {
+                    let path = if action == "start-presentation" {
+                        format!("{arg}.presentation.jsonl")
+                    } else {
+                        arg.to_string()
+                    };
+                    if let Err(err) = self.start_frame_log(&path) {
+                        error = Some(err);
+                        self.frame_meter_enabled = false;
+                    }
+                } else {
+                    self.frame_log = None;
+                    self.frame_meter_enabled = true;
+                    self.frame_meter_started_ms = self.ticks.saturating_mul(16);
+                    self.frame_meter_count = 0;
+                    self.frame_meter_last_ms = 0.0;
+                    self.frame_meter_total_ms = 0.0;
+                }
             }
             "reset" => {
                 self.frame_meter_count = 0;
@@ -784,16 +1087,57 @@ impl Runtime {
             }
             "stop" => {
                 self.frame_meter_enabled = false;
+                self.stop_frame_log();
+            }
+            "memory" => {
+                if arg == "reclaim" {
+                    let report = self.reclaim_memory();
+                    return serde_json::json!({
+                        "action": "memory",
+                        "arg": arg,
+                        "reclaim": report,
+                        "frames": self.frames_json(),
+                        "status": self.status_json(),
+                        "ok": report["ok"],
+                    });
+                }
             }
             "stats" | "" => {}
             _ => {}
         }
+        let frames = self.frames_json();
+        let diagnostic = frames
+            .get("diagnostic")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         serde_json::json!({
             "action": if action.is_empty() { "stats" } else { action },
             "arg": arg,
-            "frames": self.frames_json(),
+            "frames": frames,
             "status": self.status_json(),
+            "ok": error.is_none(),
+            "error": error,
+            "diagnostic": diagnostic,
         })
+    }
+
+    /// `memory`/`memory reclaim` IPC action.
+    pub fn memory_action_json(&mut self, action: &str) -> serde_json::Value {
+        match action {
+            "reclaim" => serde_json::json!({
+                "action": "reclaim",
+                "reclaim": self.reclaim_memory(),
+                "status": self.status_json(),
+                "ok": true,
+            }),
+            _ => serde_json::json!({
+                "action": if action.is_empty() { "stats" } else { action },
+                "rss_kb": process_rss_kb(),
+                "stats": self.reclaim_stats_json(),
+                "status": self.status_json(),
+                "ok": true,
+            }),
+        }
     }
 
     /// Flush pending bindings and sync newly created/updated `IpcHandler`s
@@ -804,10 +1148,73 @@ impl Runtime {
 
     pub(crate) fn note_frame_tick(&mut self, dt_ms: f64) {
         self.ticks = self.ticks.saturating_add(1);
-        if self.frame_meter_enabled {
-            self.frame_meter_count = self.frame_meter_count.saturating_add(1);
-            self.frame_meter_last_ms = dt_ms.max(0.0);
-            self.frame_meter_total_ms += dt_ms.max(0.0);
+        if !self.frame_meter_enabled {
+            return;
+        }
+        self.frame_meter_count = self.frame_meter_count.saturating_add(1);
+        self.frame_meter_last_ms = dt_ms.max(0.0);
+        self.frame_meter_total_ms += dt_ms.max(0.0);
+        if self.frame_log.is_none() {
+            return;
+        }
+        let frame_index = self.frame_meter_count;
+        let frame_ms = self.frame_meter_last_ms;
+        let average_ms = if self.frame_meter_count > 0 {
+            self.frame_meter_total_ms / self.frame_meter_count as f64
+        } else {
+            0.0
+        };
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let manifest = self.manifest();
+        let windows: Vec<serde_json::Value> = manifest
+            .windows
+            .iter()
+            .map(|window| {
+                serde_json::json!({
+                    "type": window.type_name,
+                    "id": window.id_name,
+                    "role": window.role,
+                    "namespace": window.spec.namespace,
+                    "output": window.spec.output,
+                    "size": window.spec.size.map(|(w, h)| serde_json::json!([w, h])),
+                    "visible": window.spec.visible,
+                })
+            })
+            .collect();
+        let window_count = windows.len();
+        let records: Vec<serde_json::Value> = if windows.is_empty() {
+            vec![serde_json::json!({
+                "timestamp_ms": timestamp_ms,
+                "frame": frame_index,
+                "frame_ms": frame_ms,
+                "avg_ms": average_ms,
+                "window_count": 0,
+                "windows": [],
+            })]
+        } else {
+            windows
+                .into_iter()
+                .enumerate()
+                .map(|(index, window)| {
+                    serde_json::json!({
+                        "timestamp_ms": timestamp_ms,
+                        "frame": frame_index,
+                        "frame_ms": frame_ms,
+                        "avg_ms": average_ms,
+                        "window_index": index,
+                        "window_count": window_count,
+                        "window": window,
+                    })
+                })
+                .collect()
+        };
+        if let Some(log) = self.frame_log.as_mut() {
+            for record in &records {
+                log.write_value(record);
+            }
         }
     }
 
@@ -923,6 +1330,7 @@ impl Runtime {
                     height: screen.height.max(0) as u32,
                     scale: screen.scale,
                     primary: screen.primary,
+                    refresh_mhz: 60_000,
                 })
                 .collect(),
         );
@@ -941,6 +1349,271 @@ impl Runtime {
         }
         let value = quickshell_advanced::build_screens_value(&mut self.engine, &screens);
         let _ = self.engine.set_property(self.quickshell, "screens", value);
+    }
+
+    /// Apply one live X11 event (snapshot or input) from a host worker.
+    pub fn apply_x11_live_event(&mut self, event: x11::X11LiveEvent) {
+        match event {
+            x11::X11LiveEvent::Snapshot(snapshot) => self.apply_x11_live_snapshot(&snapshot),
+            x11::X11LiveEvent::Input(input) => {
+                self.dispatch_x11_input(input);
+            }
+            x11::X11LiveEvent::Diagnostic(message) => {
+                {
+                    let mut backend = self.x11.borrow_mut();
+                    backend.error = message;
+                }
+                let backend = self.x11.borrow().clone();
+                crate::x11::notify_x11_live(&mut self.engine, &backend, &[], &[], None, false);
+            }
+        }
+    }
+
+    /// Merge a live X11 session snapshot into the QML `X11Connection` model
+    /// and `X11Window`/spaces state, emitting change signals.
+    pub fn apply_x11_live_snapshot(&mut self, snapshot: &x11::X11LiveSnapshot) {
+        // Keep Quickshell.screens in sync with real RandR outputs when present.
+        if !snapshot.screens.is_empty() {
+            let runtime_screens: Vec<Screen> = snapshot
+                .screens
+                .iter()
+                .map(|screen| {
+                    let mut out = Screen::new(
+                        screen.name.clone(),
+                        screen.width.max(1) as i32,
+                        screen.height.max(1) as i32,
+                        if screen.scale > 0.0 { screen.scale } else { 1.0 },
+                        screen.primary,
+                    );
+                    out.x = screen.x;
+                    out.y = screen.y;
+                    out
+                })
+                .collect();
+            let changed = {
+                let current = &self.shared.borrow().screens;
+                current.len() != runtime_screens.len()
+                    || current
+                        .iter()
+                        .zip(runtime_screens.iter())
+                        .any(|(a, b)| {
+                            a.name != b.name
+                                || a.width != b.width
+                                || a.height != b.height
+                                || a.x != b.x
+                                || a.y != b.y
+                                || a.scale != b.scale
+                                || a.primary != b.primary
+                        })
+            };
+            if changed {
+                self.set_screens(runtime_screens);
+            }
+        }
+        let (added, removed, connected_event, reconnected) = {
+            let mut backend = self.x11.borrow_mut();
+            let was_connected = backend.connected;
+            let old_reconnect = backend.reconnect_count;
+            let previous_non_panel: Vec<u32> = backend
+                .windows
+                .keys()
+                .copied()
+                .filter(|id| {
+                    !backend
+                        .panels
+                        .values()
+                        .any(|panel| panel.window_id == *id)
+                })
+                .collect();
+            let incoming_ids: std::collections::BTreeSet<u32> =
+                snapshot.windows.iter().map(|window| window.id).collect();
+            let panel_ids: std::collections::BTreeSet<u32> = backend
+                .panels
+                .values()
+                .map(|panel| panel.window_id)
+                .collect();
+            let removed: Vec<u32> = previous_non_panel
+                .iter()
+                .copied()
+                .filter(|id| !incoming_ids.contains(id))
+                .collect();
+            let added: Vec<u32> = snapshot
+                .windows
+                .iter()
+                .filter(|window| {
+                    !panel_ids.contains(&window.id) && !backend.windows.contains_key(&window.id)
+                })
+                .map(|window| window.id)
+                .collect();
+            for id in &removed {
+                backend.windows.remove(id);
+            }
+            for window in &snapshot.windows {
+                if panel_ids.contains(&window.id) {
+                    continue;
+                }
+                backend.windows.insert(window.id, window.clone());
+            }
+            backend.connected = snapshot.connected;
+            if !snapshot.display.is_empty() {
+                backend.display = snapshot.display.clone();
+            }
+            if !snapshot.server_name.is_empty() {
+                backend.name = snapshot.server_name.clone();
+            }
+            backend.error = snapshot.error.clone();
+            if let Some(first) = snapshot.diagnostics.first() {
+                if backend.error.is_empty() {
+                    backend.error = first.clone();
+                }
+            }
+            if !snapshot.screens.is_empty() {
+                backend.screens = snapshot.screens.clone();
+            }
+            backend.active_window = snapshot.active_window;
+            backend.current_workspace = snapshot.current_workspace;
+            backend.workspace_count = snapshot.workspace_count.max(1);
+            backend.atoms = snapshot.atoms.clone();
+            backend.root_properties = snapshot.root_properties.clone();
+            backend.extension_status = snapshot.extension_status.clone();
+            let reconnected = snapshot.reconnect_count > old_reconnect || old_reconnect > 0 && snapshot.connected && !was_connected;
+            if snapshot.reconnect_count > backend.reconnect_count {
+                backend.reconnect_count = snapshot.reconnect_count;
+            }
+            let connected_event = if was_connected != snapshot.connected {
+                Some(snapshot.connected)
+            } else {
+                None
+            };
+            (added, removed, connected_event, reconnected)
+        };
+        let backend = self.x11.borrow().clone();
+        crate::x11::notify_x11_live(
+            &mut self.engine,
+            &backend,
+            &added,
+            &removed,
+            connected_event,
+            reconnected,
+        );
+    }
+
+    /// Dispatch a live X11 key/pointer event into the QML engine.
+    pub fn dispatch_x11_input(&mut self, input: x11::X11LiveInput) {
+        match input {
+            x11::X11LiveInput::Key {
+                keycode,
+                state,
+                pressed,
+                ..
+            } => {
+                let (key, text) = x11::translate_x11_key(keycode, state);
+                let modifiers = x11::x11_modifier_mask(state);
+                if pressed {
+                    self.engine.key_press_with_modifiers(key, &text, modifiers);
+                } else {
+                    self.engine.key_release_with_modifiers(key, &text, modifiers);
+                }
+            }
+            x11::X11LiveInput::RawKey {
+                keycode, pressed, ..
+            } => {
+                let (key, text) = x11::translate_x11_key(keycode, 0);
+                if pressed {
+                    self.engine.key_press_with_modifiers(key, &text, InputModifiers::NONE);
+                } else {
+                    self.engine
+                        .key_release_with_modifiers(key, &text, InputModifiers::NONE);
+                }
+            }
+            x11::X11LiveInput::Button {
+                button,
+                x,
+                y,
+                state,
+                pressed,
+                ..
+            } => {
+                self.x11_pointer = (x, y);
+                let modifiers = x11::x11_modifier_mask(state);
+                let px = x as f64;
+                let py = y as f64;
+                match button {
+                    4 if pressed => {
+                        self.engine.wheel(px, py, 0.0, 120.0, modifiers);
+                    }
+                    5 if pressed => {
+                        self.engine.wheel(px, py, 0.0, -120.0, modifiers);
+                    }
+                    _ => {
+                        let pointer = match button {
+                            1 => Some(PointerButton::Left),
+                            2 => Some(PointerButton::Middle),
+                            3 => Some(PointerButton::Right),
+                            8 => Some(PointerButton::Back),
+                            9 => Some(PointerButton::Forward),
+                            _ => None,
+                        };
+                        if let Some(pointer) = pointer {
+                            if pressed {
+                                self.engine.mouse_press(px, py, pointer, modifiers);
+                            } else {
+                                self.engine.mouse_release(px, py, pointer, modifiers);
+                            }
+                        }
+                    }
+                }
+            }
+            x11::X11LiveInput::RawButton {
+                button,
+                pressed,
+                ..
+            } => {
+                let (x, y) = self.x11_pointer;
+                self.dispatch_x11_input(x11::X11LiveInput::Button {
+                    button,
+                    time: 0,
+                    x,
+                    y,
+                    state: 0,
+                    pressed,
+                });
+            }
+            x11::X11LiveInput::Motion { x, y, state, .. } => {
+                self.x11_pointer = (x, y);
+                let modifiers = x11::x11_modifier_mask(state);
+                self.engine.mouse_move(x as f64, y as f64, 0, modifiers);
+            }
+            x11::X11LiveInput::RawMotion { .. } => {}
+            x11::X11LiveInput::Focus { .. } => {}
+        }
+    }
+
+    /// Live X11 connection diagnostics snapshot for `status_json`.
+    pub fn x11_status_json(&self) -> serde_json::Value {
+        let backend = self.x11.borrow();
+        serde_json::json!({
+            "connected": backend.connected,
+            "display": backend.display,
+            "name": backend.name,
+            "reconnect_count": backend.reconnect_count,
+            "windows": backend.windows.len(),
+            "screens": backend.screens.iter().map(|screen| serde_json::json!({
+                "name": screen.name,
+                "x": screen.x,
+                "y": screen.y,
+                "width": screen.width,
+                "height": screen.height,
+                "refresh_mhz": screen.refresh_mhz,
+                "primary": screen.primary,
+            })).collect::<Vec<_>>(),
+            "active_window": backend.active_window,
+            "current_workspace": backend.current_workspace,
+            "workspace_count": backend.workspace_count,
+            "extension_status": backend.extension_status,
+            "root_properties": backend.root_properties,
+            "error": backend.error,
+        })
     }
 
     /// Headless X11 backend state (inspect windows, panels, workspace, atoms).

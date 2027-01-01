@@ -34,6 +34,7 @@ pub const OP_GET_SELECTION_OWNER: u8 = 23;
 pub const OP_CONVERT_SELECTION: u8 = 24;
 pub const OP_SEND_EVENT: u8 = 25;
 pub const OP_GET_INPUT_FOCUS: u8 = 43;
+pub const OP_QUERY_EXTENSION: u8 = 98;
 
 // CreateWindow classes.
 pub const WINDOW_CLASS_COPY_FROM_PARENT: u16 = 0;
@@ -1411,6 +1412,19 @@ pub enum X11Event {
         first_keycode: u8,
         count: u8,
     },
+    /// X11 GenericEvent (type 35), used by XInput2 raw input.
+    GenericEvent {
+        extension: u8,
+        evtype: u16,
+        device_id: u16,
+        data: Vec<u8>,
+    },
+    /// Unknown extension event carrying its raw payload for opt-in handlers.
+    ExtensionEvent {
+        code: u8,
+        detail: u8,
+        data: Vec<u8>,
+    },
     Unknown {
         code: u8,
         send_event: bool,
@@ -1602,7 +1616,7 @@ pub fn decode_packet(packet: &[u8]) -> Result<X11Packet, X11Error> {
     let send_event = kind & 0x80 != 0;
     let code = kind & 0x7f;
     let detail = packet[1];
-    let event = decode_event(code, detail, sequence, &packet[4..32])?;
+    let event = decode_event(code, detail, sequence, &packet[4..])?;
     Ok(X11Packet::Event {
         sequence,
         send_event,
@@ -1888,6 +1902,34 @@ fn decode_event(code: u8, detail: u8, sequence: u16, p: &[u8]) -> Result<X11Even
             first_keycode: c.u8()?,
             count: c.u8()?,
         },
+        35 => {
+            // GenericEvent: bytes 0..4 are the generic length field, then
+            // evtype/device-id at payload offsets 4 and 6 (wire bytes 8..12).
+            let extension = detail;
+            let evtype = p
+                .get(4..6)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .unwrap_or(0);
+            let device_id = p
+                .get(6..8)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .unwrap_or(0);
+            let data = p.get(8..).unwrap_or(&[]).to_vec();
+            X11Event::GenericEvent {
+                extension,
+                evtype,
+                device_id,
+                data,
+            }
+        }
+        other if other >= 64 => {
+            let data = p.to_vec();
+            X11Event::ExtensionEvent {
+                code: other,
+                detail,
+                data,
+            }
+        }
         other => X11Event::Unknown {
             code: other,
             send_event: false,

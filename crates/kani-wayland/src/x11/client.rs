@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::X11Error;
+use super::extensions::*;
 use super::protocol::*;
 use super::transport::{DisplayTarget, Transport};
 
@@ -489,6 +490,92 @@ impl X11Client {
     pub fn convert_selection(&mut self, request: &ConvertSelection) -> Result<u16, X11Error> {
         let bytes = request.encode()?;
         self.send_request(&bytes)
+    }
+
+    // -----------------------------------------------------------------------
+    // Extension requests (QueryExtension, RandR, XInput2)
+    // -----------------------------------------------------------------------
+
+    /// Query whether a named extension is present and where its opcodes live.
+    pub fn query_extension(&mut self, name: &str) -> Result<ExtensionInfo, X11Error> {
+        let request = encode_query_extension(name)?;
+        let reply = self.roundtrip(&request)?;
+        parse_extension_reply(&reply)
+    }
+
+    pub fn randr_query_version(
+        &mut self,
+        opcode: u8,
+        major: u32,
+        minor: u32,
+    ) -> Result<RandrVersion, X11Error> {
+        let request = encode_randr_query_version(opcode, major, minor)?;
+        let reply = self.roundtrip(&request)?;
+        parse_randr_query_version_reply(&reply)
+    }
+
+    pub fn randr_get_screen_resources(
+        &mut self,
+        opcode: u8,
+        window: Window,
+        current: bool,
+    ) -> Result<RandrScreenResources, X11Error> {
+        let request = encode_randr_get_screen_resources(opcode, window, current)?;
+        let reply = self.roundtrip(&request)?;
+        parse_randr_screen_resources_reply(&reply)
+    }
+
+    pub fn randr_get_output_info(
+        &mut self,
+        opcode: u8,
+        output: u32,
+        config_timestamp: u32,
+    ) -> Result<RandrOutputInfo, X11Error> {
+        let request = encode_randr_get_output_info(opcode, output, config_timestamp)?;
+        let reply = self.roundtrip(&request)?;
+        parse_randr_output_info_reply(&reply)
+    }
+
+    pub fn randr_get_crtc_info(
+        &mut self,
+        opcode: u8,
+        crtc: u32,
+        config_timestamp: u32,
+    ) -> Result<RandrCrtcInfo, X11Error> {
+        let request = encode_randr_get_crtc_info(opcode, crtc, config_timestamp)?;
+        let reply = self.roundtrip(&request)?;
+        parse_randr_crtc_info_reply(&reply, crtc)
+    }
+
+    pub fn randr_select_input(
+        &mut self,
+        opcode: u8,
+        window: Window,
+        enable: u32,
+    ) -> Result<u16, X11Error> {
+        let request = encode_randr_select_input(opcode, window, enable)?;
+        self.send_request(&request)
+    }
+
+    pub fn xi_query_version(
+        &mut self,
+        opcode: u8,
+        major: u16,
+        minor: u16,
+    ) -> Result<(u16, u16), X11Error> {
+        let request = encode_xi_query_version(opcode, major, minor)?;
+        let reply = self.roundtrip(&request)?;
+        parse_xi_query_version_reply(&reply)
+    }
+
+    pub fn xi_select_events(
+        &mut self,
+        opcode: u8,
+        window: Window,
+        masks: &[(u16, u32)],
+    ) -> Result<u16, X11Error> {
+        let request = encode_xi_select_events(opcode, window, masks)?;
+        self.send_request(&request)
     }
 
     pub fn get_input_focus(&mut self) -> Result<InputFocusReply, X11Error> {

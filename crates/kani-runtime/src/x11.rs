@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use qml_runtime::{Engine, ObjectId, QmlValue};
+use qml_runtime::{Engine, InputModifiers, ObjectId, QmlValue};
 use qml_syntax::PropertyKind;
 
 use crate::types::{add_prop, mutate_type, new_type};
@@ -25,6 +25,8 @@ pub struct X11HeadlessScreen {
     pub height: u32,
     pub scale: f64,
     pub primary: bool,
+    /// Output refresh rate in milli-Hertz (0 when unknown).
+    pub refresh_mhz: u32,
 }
 
 impl Default for X11HeadlessScreen {
@@ -37,6 +39,7 @@ impl Default for X11HeadlessScreen {
             height: 1080,
             scale: 1.0,
             primary: true,
+            refresh_mhz: 60_000,
         }
     }
 }
@@ -49,6 +52,7 @@ pub struct X11HeadlessWindow {
     pub title: String,
     pub class_name: String,
     pub instance_name: String,
+    pub app_id: String,
     pub window_type: String,
     pub workspace: Option<u32>,
     pub mapped: bool,
@@ -69,6 +73,7 @@ impl X11HeadlessWindow {
             title: String::new(),
             class_name: String::new(),
             instance_name: String::new(),
+            app_id: String::new(),
             window_type: "normal".into(),
             workspace: None,
             mapped: false,
@@ -192,6 +197,7 @@ pub enum X11HeadlessAction {
 pub struct X11HeadlessBackend {
     pub connected: bool,
     pub display: String,
+    pub name: String,
     pub reconnect_count: u32,
     pub screens: Vec<X11HeadlessScreen>,
     pub windows: BTreeMap<u32, X11HeadlessWindow>,
@@ -200,6 +206,8 @@ pub struct X11HeadlessBackend {
     pub current_workspace: u32,
     pub workspace_count: u32,
     pub atoms: BTreeMap<String, u32>,
+    pub root_properties: BTreeMap<String, String>,
+    pub extension_status: String,
     pub actions: Vec<X11HeadlessAction>,
     pub error: String,
     next_atom: u32,
@@ -218,6 +226,7 @@ impl X11HeadlessBackend {
         Self {
             connected: false,
             display: String::new(),
+            name: String::new(),
             reconnect_count: 0,
             screens: vec![X11HeadlessScreen::default()],
             windows: BTreeMap::new(),
@@ -226,6 +235,8 @@ impl X11HeadlessBackend {
             current_workspace: 0,
             workspace_count: 1,
             atoms: BTreeMap::new(),
+            root_properties: BTreeMap::new(),
+            extension_status: String::new(),
             actions: Vec::new(),
             error: String::new(),
             next_atom: 100,
@@ -729,6 +740,221 @@ impl X11HeadlessBackend {
     }
 }
 
+/// One logical output reported by a live X11/RandR connection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct X11LiveSnapshot {
+    pub display: String,
+    pub server_name: String,
+    pub connected: bool,
+    pub error: String,
+    pub reconnect_count: u32,
+    pub screens: Vec<X11HeadlessScreen>,
+    pub windows: Vec<X11HeadlessWindow>,
+    pub active_window: Option<u32>,
+    pub current_workspace: u32,
+    pub workspace_count: u32,
+    pub atoms: BTreeMap<String, u32>,
+    pub root_properties: BTreeMap<String, String>,
+    pub extension_status: String,
+    pub diagnostics: Vec<String>,
+}
+
+impl Default for X11LiveSnapshot {
+    fn default() -> Self {
+        Self {
+            display: String::new(),
+            server_name: String::new(),
+            connected: false,
+            error: String::new(),
+            reconnect_count: 0,
+            screens: Vec::new(),
+            windows: Vec::new(),
+            active_window: None,
+            current_workspace: 0,
+            workspace_count: 1,
+            atoms: BTreeMap::new(),
+            root_properties: BTreeMap::new(),
+            extension_status: String::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+/// Input event delivered by the live X11 reader (core or XInput2 raw).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum X11LiveInput {
+    Key {
+        keycode: u8,
+        time: u32,
+        state: u16,
+        pressed: bool,
+    },
+    Button {
+        button: u8,
+        time: u32,
+        x: i16,
+        y: i16,
+        state: u16,
+        pressed: bool,
+    },
+    Motion {
+        time: u32,
+        x: i16,
+        y: i16,
+        state: u16,
+    },
+    RawKey {
+        keycode: u8,
+        time: u32,
+        pressed: bool,
+    },
+    RawButton {
+        button: u8,
+        time: u32,
+        pressed: bool,
+    },
+    RawMotion {
+        time: u32,
+    },
+    Focus {
+        window: u32,
+        focused: bool,
+    },
+}
+
+/// Events sent from a live X11 worker thread to the runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub enum X11LiveEvent {
+    Snapshot(Box<X11LiveSnapshot>),
+    Input(X11LiveInput),
+    Diagnostic(String),
+}
+
+/// Translate an X11 keyboard state mask (Shift/Control/Mod1/Mod4) into the
+/// QML/Qt modifier flag bits.
+pub fn x11_modifier_mask(state: u16) -> InputModifiers {
+    let mut mask = InputModifiers::NONE;
+    if state & 0x0001 != 0 {
+        mask = mask | InputModifiers::SHIFT;
+    }
+    if state & 0x0004 != 0 {
+        mask = mask | InputModifiers::CTRL;
+    }
+    if state & 0x0008 != 0 {
+        mask = mask | InputModifiers::ALT;
+    }
+    if state & 0x0040 != 0 {
+        mask = mask | InputModifiers::META;
+    }
+    mask
+}
+
+/// Built-in US-layout X11 keycode translation to `(Qt key code, text)`.
+/// This is deliberately tiny and deterministic: it covers printable ASCII,
+/// navigation keys, function keys and modifier keys without requiring an XKB
+/// keymap file.
+pub fn translate_x11_key(keycode: u8, state: u16) -> (u32, String) {
+    let shifted = state & 0x0001 != 0;
+    let caps = state & 0x0002 != 0;
+    let ctrl = state & 0x0004 != 0;
+    let (key, normal, shift): (u32, Option<&str>, Option<&str>) = match keycode {
+        9 => (0x0100_0000, Some(""), Some("")),          // Escape
+        22 => (0x0100_0003, Some(""), Some("")),         // Backspace
+        23 => (0x0100_0001, Some("	"), Some("	")),     // Tab
+        36 => (0x0100_0004, Some("
+"), Some("
+")),     // Return
+        65 => (32, Some(" "), Some(" ")),                // Space
+        111 => (0x0100_0013, Some(""), Some("")),        // Up
+        113 => (0x0100_0012, Some(""), Some("")),        // Left
+        114 => (0x0100_0015, Some(""), Some("")),        // Down
+        116 => (0x0100_0014, Some(""), Some("")),        // Right
+        110 => (0x0100_0010, Some(""), Some("")),        // Home
+        115 => (0x0100_0011, Some(""), Some("")),        // End
+        119 => (0x0100_0007, Some(""), Some("")),        // Delete
+        112 => (0x0100_0016, Some(""), Some("")),        // Prior/PageUp
+        117 => (0x0100_0017, Some(""), Some("")),        // Next/PageDown
+        67 => (0x0100_0030, Some(""), Some("")),         // F1
+        68 => (0x0100_0031, Some(""), Some("")),
+        69 => (0x0100_0032, Some(""), Some("")),
+        70 => (0x0100_0033, Some(""), Some("")),
+        71 => (0x0100_0034, Some(""), Some("")),
+        72 => (0x0100_0035, Some(""), Some("")),
+        73 => (0x0100_0036, Some(""), Some("")),
+        74 => (0x0100_0037, Some(""), Some("")),
+        75 => (0x0100_0038, Some(""), Some("")),
+        76 => (0x0100_0039, Some(""), Some("")),
+        95 => (0x0100_003a, Some(""), Some("")),
+        96 => (0x0100_003b, Some(""), Some("")),
+        10 => (49, Some("1"), Some("!")),
+        11 => (50, Some("2"), Some("@")),
+        12 => (51, Some("3"), Some("#")),
+        13 => (52, Some("4"), Some("$")),
+        14 => (53, Some("5"), Some("%")),
+        15 => (54, Some("6"), Some("^")),
+        16 => (55, Some("7"), Some("&")),
+        17 => (56, Some("8"), Some("*")),
+        18 => (57, Some("9"), Some("(")),
+        19 => (48, Some("0"), Some(")")),
+        20 => (45, Some("-"), Some("_")),
+        21 => (61, Some("="), Some("+")),
+        24 => (81, Some("q"), Some("Q")),
+        25 => (87, Some("w"), Some("W")),
+        26 => (69, Some("e"), Some("E")),
+        27 => (82, Some("r"), Some("R")),
+        28 => (84, Some("t"), Some("T")),
+        29 => (89, Some("y"), Some("Y")),
+        30 => (85, Some("u"), Some("U")),
+        31 => (73, Some("i"), Some("I")),
+        32 => (79, Some("o"), Some("O")),
+        33 => (80, Some("p"), Some("P")),
+        34 => (91, Some("["), Some("{")),
+        35 => (93, Some("]"), Some("}")),
+        38 => (65, Some("a"), Some("A")),
+        39 => (83, Some("s"), Some("S")),
+        40 => (68, Some("d"), Some("D")),
+        41 => (70, Some("f"), Some("F")),
+        42 => (71, Some("g"), Some("G")),
+        43 => (72, Some("h"), Some("H")),
+        44 => (74, Some("j"), Some("J")),
+        45 => (75, Some("k"), Some("K")),
+        46 => (76, Some("l"), Some("L")),
+        47 => (59, Some(";"), Some(":")),
+        48 => (39, Some("'"), Some("\"")),
+        49 => (96, Some("`"), Some("~")),
+        51 => (92, Some("\\"), Some("|")),
+        52 => (90, Some("z"), Some("Z")),
+        53 => (88, Some("x"), Some("X")),
+        54 => (67, Some("c"), Some("C")),
+        55 => (86, Some("v"), Some("V")),
+        56 => (66, Some("b"), Some("B")),
+        57 => (78, Some("n"), Some("N")),
+        58 => (77, Some("m"), Some("M")),
+        59 => (44, Some(","), Some("<")),
+        60 => (46, Some("."), Some(">")),
+        61 => (47, Some("/"), Some("?")),
+        _ => (keycode as u32, None, None),
+    };
+    if matches!(keycode, 37 | 50 | 62 | 64 | 105 | 108 | 66 | 77 | 133 | 134) {
+        return (key, String::new());
+    }
+    let mut text = if shifted { shift.unwrap_or("") } else { normal.unwrap_or("") }.to_string();
+    if (65..=90).contains(&key) {
+        let upper = shifted ^ caps;
+        let mut ch = (key as u8) as char;
+        if upper {
+            ch = ch.to_ascii_uppercase();
+        } else {
+            ch = ch.to_ascii_lowercase();
+        }
+        text = ch.to_string();
+    }
+    if ctrl && !text.is_empty() {
+        text.clear();
+    }
+    (key, text)
+}
+
 // ---------------------------------------------------------------------------
 // QML type metadata
 // ---------------------------------------------------------------------------
@@ -841,12 +1067,19 @@ pub(crate) fn install_x11_types(engine: &mut Engine) {
                 PropertyKind::String,
                 QmlValue::String(String::new()),
             ),
+            (
+                "name",
+                PropertyKind::String,
+                QmlValue::String(String::new()),
+            ),
             ("screens", PropertyKind::List, QmlValue::Array(Vec::new())),
             ("windows", PropertyKind::List, QmlValue::Array(Vec::new())),
             ("activeWindow", PropertyKind::Int, QmlValue::Number(0.0)),
             ("currentWorkspace", PropertyKind::Int, QmlValue::Number(0.0)),
             ("workspaceCount", PropertyKind::Int, QmlValue::Number(1.0)),
             ("atoms", PropertyKind::Var, QmlValue::Map(BTreeMap::new())),
+            ("rootProperties", PropertyKind::Var, QmlValue::Map(BTreeMap::new())),
+            ("extensionStatus", PropertyKind::String, QmlValue::String(String::new())),
             ("reconnectCount", PropertyKind::Int, QmlValue::Number(0.0)),
             (
                 "error",
@@ -922,6 +1155,11 @@ pub(crate) fn install_x11_types(engine: &mut Engine) {
             ),
             (
                 "instanceName",
+                PropertyKind::String,
+                QmlValue::String(String::new()),
+            ),
+            (
+                "appId",
                 PropertyKind::String,
                 QmlValue::String(String::new()),
             ),
@@ -1522,6 +1760,7 @@ fn window_to_qml(id: u32, window: &X11HeadlessWindow, active: Option<u32>) -> Qm
         "instanceName".into(),
         QmlValue::String(window.instance_name.clone()),
     );
+    map.insert("appId".into(), QmlValue::String(window.app_id.clone()));
     map.insert(
         "windowType".into(),
         QmlValue::String(window.window_type.clone()),
@@ -1578,6 +1817,12 @@ fn sync_connection_properties(
         "display",
         QmlValue::String(backend.display.clone()),
     );
+    let _ = set_if_changed(
+        engine,
+        object,
+        "name",
+        QmlValue::String(backend.name.clone()),
+    );
     let screens = backend
         .screens
         .iter()
@@ -1590,6 +1835,8 @@ fn sync_connection_properties(
             map.insert("height".into(), QmlValue::Number(screen.height as f64));
             map.insert("scale".into(), QmlValue::Number(screen.scale));
             map.insert("primary".into(), QmlValue::Bool(screen.primary));
+            map.insert("refreshRate".into(), QmlValue::Number(screen.refresh_mhz as f64 / 1000.0));
+            map.insert("refreshMhz".into(), QmlValue::Number(screen.refresh_mhz as f64));
             QmlValue::Map(map)
         })
         .collect::<Vec<_>>();
@@ -1623,6 +1870,22 @@ fn sync_connection_properties(
         atoms.insert(name.clone(), QmlValue::Number(*atom as f64));
     }
     let atoms_changed = set_if_changed(engine, object, "atoms", QmlValue::Map(atoms));
+    let mut root_properties = BTreeMap::new();
+    for (name, value) in &backend.root_properties {
+        root_properties.insert(name.clone(), QmlValue::String(value.clone()));
+    }
+    let _ = set_if_changed(
+        engine,
+        object,
+        "rootProperties",
+        QmlValue::Map(root_properties),
+    );
+    let _ = set_if_changed(
+        engine,
+        object,
+        "extensionStatus",
+        QmlValue::String(backend.extension_status.clone()),
+    );
     let reconnect = set_if_changed(
         engine,
         object,
@@ -1670,6 +1933,53 @@ fn sync_connection_properties(
     let _ = workspace_count;
 }
 
+/// Synchronize and emit QML X11 signals after a live backend update.
+pub(crate) fn notify_x11_live(
+    engine: &mut Engine,
+    backend: &X11HeadlessBackend,
+    added_windows: &[u32],
+    removed_windows: &[u32],
+    connected_event: Option<bool>,
+    reconnected: bool,
+) {
+    let ids = engine.object_ids();
+    for id in ids {
+        if engine.type_name(id) != Some("X11Connection") {
+            continue;
+        }
+        sync_connection_properties(engine, id, backend, true);
+        for window in added_windows {
+            emit_connection_event(engine, id, "windowAdded", vec![QmlValue::Number(*window as f64)]);
+        }
+        for window in removed_windows {
+            emit_connection_event(engine, id, "windowRemoved", vec![QmlValue::Number(*window as f64)]);
+        }
+        if let Some(connected) = connected_event {
+            if connected {
+                emit_connection_event(engine, id, "connectedChanged", vec![]);
+            } else {
+                emit_connection_event(engine, id, "disconnected", vec![]);
+            }
+        }
+        if reconnected {
+            emit_connection_event(engine, id, "reconnected", vec![]);
+        }
+        if !backend.error.is_empty() {
+            emit_connection_event(
+                engine,
+                id,
+                "errorOccurred",
+                vec![QmlValue::String(backend.error.clone())],
+            );
+        }
+    }
+    for id in engine.object_ids() {
+        if engine.type_name(id) == Some("X11Window") {
+            sync_window_properties(engine, id, backend, true);
+        }
+    }
+}
+
 fn window_id(engine: &Engine, object: ObjectId) -> u32 {
     let window_id = read_f64(engine, object, "windowId").unwrap_or(0.0);
     if window_id > 0.0 {
@@ -1710,6 +2020,22 @@ fn sync_window_properties(
         object,
         "instanceName",
         QmlValue::String(window.instance_name.clone()),
+    );
+    let app_id = if window.app_id.is_empty() {
+        if !window.instance_name.is_empty() {
+            window.instance_name.clone()
+        } else {
+            window.class_name.clone()
+        }
+    } else {
+        window.app_id.clone()
+    };
+    let _ = set_if_changed(engine, object, "appId", QmlValue::String(app_id));
+    let _ = set_if_changed(
+        engine,
+        object,
+        "pid",
+        QmlValue::Number(window.pid.unwrap_or(0) as f64),
     );
     let type_changed = set_if_changed(
         engine,

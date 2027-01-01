@@ -90,7 +90,7 @@ impl DisplayTarget {
 
 /// Minimal stream abstraction implemented by `UnixStream`/`TcpStream`, so the
 /// wire client can be tested against an injected socket or fake transport.
-pub trait Transport: Read + Write {
+pub trait Transport: Read + Write + Send {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()>;
     fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()>;
     fn shutdown(&mut self) -> io::Result<()>;

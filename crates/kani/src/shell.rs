@@ -22,6 +22,7 @@ use kani_engine::{
 };
 use kani_host::{
     fallback_window_config, screens_from_outputs, HeadlessReport, HeadlessShell, ShellHost,
+    X11LiveController,
 };
 use kani_runtime::{QmlCacheConfig, RuntimeConfig};
 use kani_session::{PopupRequest, ScreenInfo, SessionPlan, WindowId};
@@ -335,6 +336,11 @@ fn headless_shell(
             }
         }
     });
+    if let Some(path) = env_nonempty("KANI_FRAMES_FILE") {
+        if let Err(error) = headless.runtime_mut().start_frame_log(&path) {
+            eprintln!("kani: could not start frame log: {error}");
+        }
+    }
     headless.run_ticks(ticks);
     let report = headless.report();
     println!(
@@ -553,6 +559,7 @@ fn run_wayland(
     verbose: bool,
 ) -> Result<i32, String> {
     let mut host = ShellHost::connect_bare().map_err(|err| err.to_string())?;
+    let mut x11_live = X11LiveController::from_environment(true);
     let mut screens: Vec<ScreenInfo> =
         screens_from_outputs(host.adapter().session().backend());
     if screens.is_empty() {
@@ -603,6 +610,11 @@ fn run_wayland(
         "kani",
         format!("Configuration Loaded: {}", root_file.display()),
     );
+    if let Some(path) = env_nonempty("KANI_FRAMES_FILE") {
+        if let Err(error) = runtime.start_frame_log(&path) {
+            log::emit(log::Level::Warn, "kani", format!("Could not start frame log: {error}"));
+        }
+    }
 
     // Present one frame with native process polling paused so bulk helper
     // output (for example the first icon index build) cannot delay mapping.
@@ -662,6 +674,9 @@ fn run_wayland(
     let mut mtimes = shell_files_mtimes(root_file);
     let mut last_reload_check = Instant::now();
     loop {
+        if let Some(worker) = x11_live.as_mut() {
+            let _ = worker.pump(runtime.runtime_mut());
+        }
         let _ = host.poll().map_err(|err| err.to_string())?;
         let routed = host.route_pending_input(runtime.engine_mut(), &window_objects);
         if routed > 0 {
@@ -695,6 +710,9 @@ fn run_wayland(
             let actions = runtime.runtime_mut().wayland_take_actions();
             let _ = host.apply_runtime_protocol_actions(actions);
             host.poll_protocol_to_runtime(runtime.runtime_mut());
+        }
+        if let Some(worker) = x11_live.as_mut() {
+            let _ = worker.pump(runtime.runtime_mut());
         }
         runtime.runtime_mut().poll_ipc();
 
@@ -820,6 +838,9 @@ fn run_wayland(
     }
     for popup in popup_ids {
         let _ = host.adapter_mut().session_mut().close_popup(popup);
+    }
+    if let Some(mut worker) = x11_live.take() {
+        worker.shutdown();
     }
     let _ = host.shutdown();
     if let Some(server) = &ipc_server {

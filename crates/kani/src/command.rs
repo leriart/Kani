@@ -6,7 +6,7 @@
 use crate::cli::{Cli, Ipc};
 use crate::instance::{self, InstanceInfo};
 use crate::ipc::{Client, IpcError};
-use kani_runtime::serde_json::Value;
+use kani_runtime::serde_json::{self, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -529,21 +529,31 @@ pub fn ipc(cli: &Cli, cmd: &Ipc) -> i32 {
                 None => Err(IpcError::Reply("IPC subscription detached by reload".into())),
             })
         }),
-        Ipc::Listen { target, signal } => client.subscribe(target, signal, false).and_then(|_| {
-            loop {
-                match client.next_event()? {
-                    Some(event) => {
-                        use std::io::Write;
-                        let text = crate::ipc::format_event(&event);
-                        if !text.is_empty() {
-                            println!("{text}");
-                            let _ = std::io::stdout().flush();
-                        }
-                    }
-                    None => return Ok(()),
-                }
+        Ipc::Listen { target, signal } => {
+            crate::ipc::reset_listen_stop();
+            extern "C" fn listen_signal_handler(_sig: libc::c_int) {
+                crate::ipc::request_listen_stop();
             }
-        }),
+            let previous_int = unsafe {
+                libc::signal(libc::SIGINT, listen_signal_handler as *const () as libc::sighandler_t)
+            };
+            let previous_term = unsafe {
+                libc::signal(libc::SIGTERM, listen_signal_handler as *const () as libc::sighandler_t)
+            };
+            let outcome = crate::ipc::listen_loop(id, client, target, signal, |event| {
+                use std::io::Write;
+                let text = crate::ipc::format_event(&event);
+                if !text.is_empty() {
+                    println!("{text}");
+                    let _ = std::io::stdout().flush();
+                }
+            });
+            unsafe {
+                libc::signal(libc::SIGINT, previous_int);
+                libc::signal(libc::SIGTERM, previous_term);
+            }
+            outcome
+        }
     };
     match outcome {
         Ok(()) => 0,
@@ -654,20 +664,34 @@ pub fn frames(cli: &Cli, action: &str, arg: &str) -> i32 {
                 match Client::connect(&info.instance_id) {
                     Ok(mut client) => match client.frames(action, arg) {
                         Ok(result) => {
+                            let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                            if let Some(error) = result.get("error").and_then(Value::as_str) {
+                                eprintln!("kani frames: {error}");
+                                return 255;
+                            }
+                            if let Some(diagnostic) = result.get("diagnostic").and_then(Value::as_str) {
+                                eprintln!("kani frames: {diagnostic}");
+                            }
                             let status = result.get("status").cloned().unwrap_or_else(|| result.clone());
                             let inspection = crate::shell::inspect_config(cli);
                             let frames = result.get("frames").cloned().unwrap_or(Value::Null);
+                            let file = frames.get("file").and_then(Value::as_str).unwrap_or("");
+                            let logged = frames.get("logged_lines").and_then(Value::as_u64).unwrap_or(0);
+                            let logging = frames.get("logging").and_then(Value::as_bool).unwrap_or(false);
                             println!(
-                                "kani frames: {} (enabled={}, count={}, avg {:.2} ms); session: {}; RSS {:.1} MB; {} objects",
+                                "kani frames: {} (enabled={}, count={}, avg {:.2} ms, file={}, logging={}, lines={}); session: {}; RSS {:.1} MB; {} objects",
                                 action,
                                 frames.get("enabled").and_then(Value::as_bool).unwrap_or(false),
                                 frames.get("count").and_then(Value::as_u64).unwrap_or(0),
                                 frames.get("average_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                                if file.is_empty() { "-" } else { file },
+                                logging,
+                                logged,
                                 counts_from_inspection(&inspection),
                                 status.get("rss_kb").and_then(Value::as_u64).unwrap_or(0) as f64 / 1024.0,
                                 status.get("objects").and_then(Value::as_u64).unwrap_or(0),
                             );
-                            return 0;
+                            return if ok { 0 } else { 255 };
                         }
                         Err(error) => {
                             eprintln!("kani frames: {}", error.message());
@@ -681,6 +705,121 @@ pub fn frames(cli: &Cli, action: &str, arg: &str) -> i32 {
                 }
             }
         }
+    }
+    // Live `memory reclaim` runs the deterministic reclaim pass over IPC.
+    if action == "memory" && arg == "reclaim" {
+        if let Some((info, _)) = &live {
+            match Client::connect(&info.instance_id) {
+                Ok(mut client) => match client.memory("reclaim") {
+                    Ok(result) => {
+                        let report = result.get("reclaim").cloned().unwrap_or(Value::Null);
+                        let status = result.get("status").cloned().unwrap_or(Value::Null);
+                        let before = report.get("before").cloned().unwrap_or(Value::Null);
+                        let after = report.get("after").cloned().unwrap_or(Value::Null);
+                        let caches = |stats: &Value| {
+                            stats
+                                .get("caches")
+                                .and_then(|c| c.get("total_entries"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                        };
+                        println!(
+                            "memory reclaim: pure-Rust JS GC/pending-destroy flush + cache trim; caches {} -> {} entries (reclaimed {}); objects {} -> {}; cleared logs {}; trimmed maps {}; qml cache removed {}; RSS {:.1} MB ({} KiB); IPC {} handler(s)/{} client(s)",
+                            caches(&before),
+                            caches(&after),
+                            report.get("reclaimed_cache_entries").and_then(Value::as_u64).unwrap_or(0),
+                            before.get("objects").and_then(Value::as_u64).unwrap_or(0),
+                            after.get("objects").and_then(Value::as_u64).unwrap_or(0),
+                            report.get("cleared_log_entries").and_then(Value::as_u64).unwrap_or(0),
+                            report.get("trimmed_map_entries").and_then(Value::as_u64).unwrap_or(0),
+                            report.get("qml_cache_removed").and_then(Value::as_u64).unwrap_or(0),
+                            status.get("rss_kb").and_then(Value::as_u64).unwrap_or(0) as f64 / 1024.0,
+                            status.get("rss_kb").and_then(Value::as_u64).unwrap_or(0),
+                            status.get("ipc").and_then(|i| i.get("handlers")).and_then(Value::as_u64).unwrap_or(0),
+                            status.get("ipc").and_then(|i| i.get("socket_clients")).and_then(Value::as_u64).unwrap_or(0),
+                        );
+                        return 0;
+                    }
+                    Err(error) => {
+                        eprintln!("memory reclaim: {}", error.message());
+                        return 255;
+                    }
+                },
+                Err(error) => {
+                    eprintln!("Could not reach instance {}: {}", info.instance_id, error.message());
+                    return 255;
+                }
+            }
+        }
+    }
+    // Headless one-shot `frames start FILE`: write a single deterministic
+    // frame record so the CLI still behaves usefully without a live instance.
+    if action == "start" && !arg.is_empty() {
+        let path = arg.to_string();
+        let inspection = crate::shell::inspect_config(cli);
+        let windows: Vec<Value> = inspection
+            .as_ref()
+            .map(|info| {
+                info.windows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, description)| {
+                        serde_json::json!({
+                            "window_index": index,
+                            "window_count": info.windows.len(),
+                            "window": description,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut log = match kani_runtime::JsonlFrameLog::create(&path) {
+            Ok(log) => log,
+            Err(error) => {
+                eprintln!("kani frames: {error}");
+                return 255;
+            }
+        };
+        if windows.is_empty() {
+            log.write_value(&serde_json::json!({
+                "timestamp_ms": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                "frame": 1,
+                "frame_ms": 0.0,
+                "avg_ms": 0.0,
+                "window_count": 0,
+                "windows": [],
+                "headless": true,
+            }));
+        } else {
+            for window in windows {
+                log.write_value(&serde_json::json!({
+                    "timestamp_ms": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                    "frame": 1,
+                    "frame_ms": 0.0,
+                    "avg_ms": 0.0,
+                    "headless": true,
+                    "window_index": window["window_index"],
+                    "window_count": window["window_count"],
+                    "window": window["window"],
+                }));
+            }
+        }
+        let lines = log.lines();
+        log.close();
+        println!(
+            "kani frames: start (enabled=true, count=1, avg 0.00 ms, file={}, logging=false, lines={}); session: {}; RSS {:.1} MB",
+            path,
+            lines,
+            counts_from_inspection(&inspection),
+            kani_runtime::process_rss_kb() as f64 / 1024.0,
+        );
+        return 0;
     }
     let inspection = crate::shell::inspect_config(cli);
     let counts = counts_from_inspection(&inspection);
@@ -742,14 +881,23 @@ pub fn frames(cli: &Cli, action: &str, arg: &str) -> i32 {
             print_ui_windows(&inspection, status);
         }
         other => {
+            if let Some(diagnostic) = frames.get("diagnostic").and_then(Value::as_str) {
+                eprintln!("kani frames: {diagnostic}");
+            }
+            let file = frames.get("file").and_then(Value::as_str).unwrap_or("-");
+            let logging = frames.get("logging").and_then(Value::as_bool).unwrap_or(false);
+            let lines = frames.get("logged_lines").and_then(Value::as_u64).unwrap_or(0);
             println!(
-                "kani frames: frame meter stats ({}): enabled={}, count={}, ticks={}, last {:.2} ms, avg {:.2} ms; RSS {:.1} MB, {} objects; session: {counts}",
+                "kani frames: frame meter stats ({}): enabled={}, count={}, ticks={}, last {:.2} ms, avg {:.2} ms, file={}, logging={}, lines={}; RSS {:.1} MB, {} objects; session: {counts}",
                 other,
                 frames.get("enabled").and_then(Value::as_bool).unwrap_or(false),
                 frames.get("count").and_then(Value::as_u64).unwrap_or(0),
                 frames.get("ticks").and_then(Value::as_u64).unwrap_or(0),
                 frames.get("last_ms").and_then(Value::as_f64).unwrap_or(0.0),
                 frames.get("average_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                file,
+                logging,
+                lines,
                 rss_kb as f64 / 1024.0,
                 objects,
             );

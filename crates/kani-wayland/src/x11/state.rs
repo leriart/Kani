@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::X11Error;
 use super::client::{ClientConfig, X11Client};
+use super::extensions::*;
 use super::protocol::*;
 use super::transport::{DisplayTarget, Transport};
 
@@ -101,6 +102,7 @@ pub struct X11Output {
     pub depth: u8,
     pub visual: VisualId,
     pub primary: bool,
+    pub refresh_mhz: u32,
 }
 
 /// Atom name/id cache with both directions.
@@ -146,6 +148,12 @@ impl AtomCache {
 
     pub fn is_empty(&self) -> bool {
         self.by_name.is_empty()
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&str, Atom)> {
+        self.by_name
+            .iter()
+            .map(|(name, atom)| (name.as_str(), *atom))
     }
 }
 
@@ -248,6 +256,9 @@ pub enum X11InputEvent {
     FocusOut { window: Window },
     Enter { window: Window, x: i16, y: i16 },
     Leave { window: Window },
+    RawKey { keycode: u8, time: u32, pressed: bool },
+    RawButton { button: u8, time: u32, pressed: bool },
+    RawMotion { time: u32 },
 }
 
 /// Basic keyboard/pointer state.
@@ -496,6 +507,16 @@ pub enum X11SessionEvent {
         count: u8,
     },
     Input(X11InputEvent),
+    OutputsChanged {
+        outputs: Vec<X11Output>,
+    },
+    RandrEvent {
+        code: u8,
+        detail: u8,
+    },
+    ExtensionsChanged {
+        status: X11ExtensionStatus,
+    },
     Error(X11ErrorPacket),
 }
 
@@ -521,6 +542,10 @@ pub struct X11State {
     pub reconnect_count: u32,
     pub ewmh_enabled: bool,
     pub ewmh_atoms: EwmhAtoms,
+    pub root_properties: BTreeMap<String, String>,
+    pub extensions: X11ExtensionStatus,
+    pub randr_timestamp: u32,
+    pub randr_config_timestamp: u32,
     pending_actions: VecDeque<X11Action>,
 }
 
@@ -551,6 +576,10 @@ impl X11State {
             reconnect_count: 0,
             ewmh_enabled: false,
             ewmh_atoms: EwmhAtoms::default(),
+            root_properties: BTreeMap::new(),
+            extensions: X11ExtensionStatus::default(),
+            randr_timestamp: 0,
+            randr_config_timestamp: 0,
             pending_actions: VecDeque::new(),
         }
     }
@@ -578,6 +607,7 @@ impl X11State {
                 depth: screen.root_depth,
                 visual: screen.root_visual,
                 primary: screen.number == 0,
+                refresh_mhz: 0,
             })
             .collect();
         self.root = setup.root();
@@ -586,6 +616,10 @@ impl X11State {
         self.active_window = None;
         self.atoms = AtomCache::new();
         self.ewmh_atoms = EwmhAtoms::default();
+        self.root_properties.clear();
+        self.extensions = X11ExtensionStatus::default();
+        self.randr_timestamp = 0;
+        self.randr_config_timestamp = 0;
         self.input = X11InputState::default();
         self.current_workspace = 0;
         self.number_of_desktops = self.number_of_desktops.max(1);
@@ -1222,6 +1256,90 @@ impl X11State {
                 first_keycode: *first_keycode,
                 count: *count,
             }],
+            X11Event::GenericEvent {
+                extension,
+                evtype,
+                device_id,
+                data,
+            } => {
+                if self.extensions.xinput2_opcode == Some(*extension) {
+                    match *evtype {
+                        XI_RAW_KEY_PRESS | XI_RAW_KEY_RELEASE => {
+                            let (_, detail) = parse_xi_raw_event(*evtype, data, *device_id)
+                                .unwrap_or((*device_id, 0));
+                            let keycode = detail as u8;
+                            let pressed = *evtype == XI_RAW_KEY_PRESS;
+                            let time = data
+                                .get(0..4)
+                                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                .unwrap_or(0);
+                            if pressed {
+                                self.input.keys_down.insert(keycode);
+                            } else {
+                                self.input.keys_down.remove(&keycode);
+                            }
+                            let key = X11KeyEvent {
+                                keycode,
+                                time,
+                                window: 0,
+                                state: self.input.modifiers,
+                                pressed,
+                            };
+                            self.input.last_key = Some(key);
+                            vec![X11SessionEvent::Input(if pressed {
+                                X11InputEvent::RawKey { keycode, time, pressed: true }
+                            } else {
+                                X11InputEvent::RawKey { keycode, time, pressed: false }
+                            })]
+                        }
+                        XI_RAW_BUTTON_PRESS | XI_RAW_BUTTON_RELEASE => {
+                            let (_, detail) = parse_xi_raw_event(*evtype, data, *device_id)
+                                .unwrap_or((*device_id, 0));
+                            let button = detail as u8;
+                            let pressed = *evtype == XI_RAW_BUTTON_PRESS;
+                            let time = data
+                                .get(0..4)
+                                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                .unwrap_or(0);
+                            if pressed {
+                                self.input.buttons_down.insert(button);
+                            } else {
+                                self.input.buttons_down.remove(&button);
+                            }
+                            vec![X11SessionEvent::Input(X11InputEvent::RawButton {
+                                button,
+                                time,
+                                pressed,
+                            })]
+                        }
+                        XI_RAW_MOTION => {
+                            let time = data
+                                .get(0..4)
+                                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                .unwrap_or(0);
+                            vec![X11SessionEvent::Input(X11InputEvent::RawMotion { time })]
+                        }
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+            X11Event::ExtensionEvent { code, detail, .. } => {
+                if self.extensions.randr_first_event == Some(*code)
+                    || self
+                        .extensions
+                        .randr_first_event
+                        .is_some_and(|first| code == &first.wrapping_add(1))
+                {
+                    vec![X11SessionEvent::RandrEvent {
+                        code: *code,
+                        detail: *detail,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
             X11Event::Unknown { .. } => Vec::new(),
         }
     }
@@ -1459,6 +1577,24 @@ impl X11State {
             return Vec::new();
         };
         let mut events = Vec::new();
+        if self.root == Some(window) {
+            let rendered = match format {
+                32 => decode_property_u32(data)
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                16 => data
+                    .chunks_exact(2)
+                    .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]).to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => decode_property_string(data),
+            };
+            if self.root_properties.get(&name).map(String::as_str) != Some(rendered.as_str()) {
+                self.root_properties.insert(name.clone(), rendered);
+            }
+        }
         match name.as_str() {
             "WM_NAME" | "_NET_WM_NAME" | "_NET_WM_VISIBLE_NAME" => {
                 if self.root == Some(window) {
@@ -1622,6 +1758,9 @@ impl X11State {
             return Vec::new();
         };
         let mut events = Vec::new();
+        if self.root == Some(window) {
+            self.root_properties.remove(&name);
+        }
         match name.as_str() {
             "WM_NAME" | "_NET_WM_NAME" | "_NET_WM_VISIBLE_NAME" => {
                 if let Some(entry) = self.windows.get_mut(&window) {
@@ -1862,6 +2001,222 @@ impl X11Session {
     /// Inform the state machine about a transport error.
     pub fn note_error(&mut self, error: &X11Error) {
         self.handle_client_error(error);
+    }
+
+    /// Discover RandR/XInput2 support, query RandR outputs/CRTCs and select
+    /// raw input events. Missing extensions are reported in the returned
+    /// status instead of failing the connection.
+    pub fn enable_extensions(&mut self) -> X11ExtensionStatus {
+        let mut status = X11ExtensionStatus::default();
+        let root = self.state.root.unwrap_or(0);
+        let setup_screen = self.state.screens.first().cloned();
+        let mut randr_opcode = None;
+        if let Some(client) = self.client.as_mut() {
+            match client.query_extension(EXTENSION_RANDR) {
+                Ok(info) if info.usable() => {
+                    randr_opcode = Some(info.major_opcode);
+                    status.randr_opcode = Some(info.major_opcode);
+                    status.randr_first_event = Some(info.first_event);
+                    match client.randr_query_version(info.major_opcode, 1, 4) {
+                        Ok(version) => {
+                            status.randr = true;
+                            status.randr_major = version.major;
+                            status.randr_minor = version.minor;
+                        }
+                        Err(error) => status
+                            .diagnostics
+                            .push(format!("RandR QueryVersion failed: {error}")),
+                    }
+                    if status.randr {
+                        let mask = RANDR_SCREEN_CHANGE_NOTIFY_MASK
+                            | RANDR_CRTC_CHANGE_NOTIFY_MASK
+                            | RANDR_OUTPUT_CHANGE_NOTIFY_MASK
+                            | RANDR_OUTPUT_PROPERTY_NOTIFY_MASK;
+                        if let Err(error) = client.randr_select_input(info.major_opcode, root, mask)
+                        {
+                            status
+                                .diagnostics
+                                .push(format!("RandR SelectInput failed: {error}"));
+                        }
+                    }
+                }
+                Ok(_) => status
+                    .diagnostics
+                    .push("RandR extension not present".to_string()),
+                Err(error) => status
+                    .diagnostics
+                    .push(format!("RandR QueryExtension failed: {error}")),
+            }
+            match client.query_extension(EXTENSION_XINPUT) {
+                Ok(info) if info.usable() => {
+                    status.xinput2_opcode = Some(info.major_opcode);
+                    match client.xi_query_version(info.major_opcode, 2, 2) {
+                        Ok((major, minor)) => {
+                            status.xinput2 = true;
+                            status.xinput2_major = major;
+                            status.xinput2_minor = minor;
+                        }
+                        Err(error) => status
+                            .diagnostics
+                            .push(format!("XInput2 QueryVersion failed: {error}")),
+                    }
+                    if status.xinput2 {
+                        let masks = [(XI_ALL_DEVICES, xi_raw_event_mask())];
+                        if let Err(error) =
+                            client.xi_select_events(info.major_opcode, root, &masks)
+                        {
+                            status
+                                .diagnostics
+                                .push(format!("XInput2 SelectEvents failed: {error}"));
+                        }
+                    }
+                }
+                Ok(_) => status
+                    .diagnostics
+                    .push("XInput2 extension not present".to_string()),
+                Err(error) => status
+                    .diagnostics
+                    .push(format!("XInput2 QueryExtension failed: {error}")),
+            }
+        }
+        self.state.extensions = status.clone();
+        if let Some(opcode) = randr_opcode {
+            if status.randr {
+                if let Err(error) = self.refresh_randr_with_opcode(opcode, setup_screen.as_ref()) {
+                    self.state
+                        .extensions
+                        .diagnostics
+                        .push(format!("RandR resources query failed: {error}"));
+                    self.handle_client_error(&error);
+                    status = self.state.extensions.clone();
+                } else {
+                    status = self.state.extensions.clone();
+                }
+            }
+        }
+        if let Some(client) = self.client.as_mut() {
+            let _ = client.flush();
+        }
+        self.events.push_back(X11SessionEvent::ExtensionsChanged {
+            status: status.clone(),
+        });
+        status
+    }
+
+    /// Re-query RandR outputs (for hotplug/change events).
+    pub fn refresh_randr(&mut self) {
+        let Some(opcode) = self.state.extensions.randr_opcode else {
+            return;
+        };
+        let setup_screen = self.state.screens.first().cloned();
+        match self.refresh_randr_with_opcode(opcode, setup_screen.as_ref()) {
+            Ok(()) => {}
+            Err(error) => {
+                self.state
+                    .extensions
+                    .diagnostics
+                    .push(format!("RandR refresh failed: {error}"));
+                self.handle_client_error(&error);
+            }
+        }
+    }
+
+    fn refresh_randr_with_opcode(
+        &mut self,
+        opcode: u8,
+        setup_screen: Option<&X11Screen>,
+    ) -> Result<(), X11Error> {
+        let root = self.state.root.unwrap_or(0);
+        let client = self
+            .client
+            .as_mut()
+            .ok_or(X11Error::ConnectionClosed)?;
+        let resources = match client.randr_get_screen_resources(opcode, root, true) {
+            Ok(resources) => resources,
+            Err(_) => client.randr_get_screen_resources(opcode, root, false)?,
+        };
+        let mut outputs = Vec::new();
+        for output_id in &resources.outputs {
+            let info = match client.randr_get_output_info(
+                opcode,
+                *output_id,
+                resources.config_timestamp,
+            ) {
+                Ok(info) => info,
+                Err(_) => continue,
+            };
+            if !info.connected() {
+                continue;
+            }
+            let Some(crtc_id) = info.crtc else { continue };
+            let crtc = match client
+                .randr_get_crtc_info(opcode, crtc_id, resources.config_timestamp)
+            {
+                Ok(crtc) => crtc,
+                Err(_) => continue,
+            };
+            if crtc.width == 0 || crtc.height == 0 {
+                continue;
+            }
+            let refresh_mhz = resources
+                .modes
+                .iter()
+                .find(|mode| mode.id == crtc.mode)
+                .map(|mode| mode.refresh_mhz)
+                .or_else(|| {
+                    let mode_id = *info.preferred.first()?;
+                    resources
+                        .modes
+                        .iter()
+                        .find(|mode| mode.id == mode_id)
+                        .map(|mode| mode.refresh_mhz)
+                })
+                .unwrap_or(0);
+            let primary = outputs.is_empty();
+            outputs.push(X11Output {
+                index: outputs.len(),
+                name: if info.name.is_empty() {
+                    format!("X11-{output_id}")
+                } else {
+                    info.name.clone()
+                },
+                root,
+                geometry: X11Geometry {
+                    x: crtc.x,
+                    y: crtc.y,
+                    width: crtc.width,
+                    height: crtc.height,
+                    border_width: 0,
+                },
+                width_mm: info.mm_width.min(u16::MAX as u32) as u16,
+                height_mm: info.mm_height.min(u16::MAX as u32) as u16,
+                depth: setup_screen.map(|s| s.root_depth).unwrap_or(24),
+                visual: setup_screen.map(|s| s.root_visual).unwrap_or(0),
+                primary,
+                refresh_mhz,
+            });
+        }
+        if outputs.is_empty() {
+            // Keep the setup screen as a fallback output when RandR reports
+            // nothing usable (for example during output reconfiguration).
+            let _ = client.flush();
+            return Ok(());
+        }
+        let changed = self.state.outputs != outputs;
+        self.state.randr_timestamp = resources.timestamp;
+        self.state.randr_config_timestamp = resources.config_timestamp;
+        if changed {
+            self.state.outputs = outputs.clone();
+            if let Some(first) = outputs.first() {
+                if let Some(screen) = self.state.screens.first_mut() {
+                    screen.width = first.geometry.width;
+                    screen.height = first.geometry.height;
+                }
+            }
+            self.events
+                .push_back(X11SessionEvent::OutputsChanged { outputs });
+        }
+        Ok(())
     }
 
     pub fn allocate_id(&mut self) -> Result<Window, X11Error> {
@@ -2586,7 +2941,13 @@ impl X11Session {
                 Ok(Some(event)) => {
                     first = false;
                     let events = self.state.handle_event(&event);
+                    let randr_changed = events
+                        .iter()
+                        .any(|event| matches!(event, X11SessionEvent::RandrEvent { .. }));
                     self.push_events(events);
+                    if randr_changed {
+                        self.refresh_randr();
+                    }
                     self.flush_actions()?;
                 }
                 Ok(None) => break,
