@@ -975,6 +975,12 @@ impl WaylandClient {
         &self.state.model
     }
 
+    /// Mutable access to the pure compositor state (used by the host to drain
+    /// queued input events and for synthetic test injection).
+    pub fn state_mut(&mut self) -> &mut CompositorState {
+        &mut self.state.model
+    }
+
     pub fn capabilities(&self) -> SurfaceCapabilities {
         self.state.capabilities()
     }

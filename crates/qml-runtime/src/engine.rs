@@ -447,6 +447,7 @@ pub struct Engine {
     pub(crate) text_input_focus_was_active: HashSet<ObjectId>,
     pub(crate) focus_updating: bool,
     pub(crate) key_event_object: Option<ObjectId>,
+    pub(crate) input_state: crate::input::InputState,
     pub(crate) timer_on_start_fired: HashSet<ObjectId>,
     pub(crate) group_objects: FastMap<(ObjectId, String), ObjectId>,
     pub(crate) group_owners: FastMap<ObjectId, ObjectId>,
@@ -579,6 +580,7 @@ impl Engine {
             text_input_focus_was_active: HashSet::new(),
             focus_updating: false,
             key_event_object: None,
+            input_state: crate::input::InputState::default(),
             timer_on_start_fired: HashSet::new(),
             group_objects: FastMap::default(),
             group_owners: FastMap::default(),
@@ -1803,6 +1805,23 @@ impl Engine {
                 ("SectionOnly", 2.0),
             ],
             "Keys" => &[("BeforeItem", 1.0), ("AfterItem", 2.0)],
+            "Item" => &[
+                ("TopLeft", 0.0),
+                ("Top", 1.0),
+                ("TopRight", 2.0),
+                ("Left", 3.0),
+                ("Center", 4.0),
+                ("Right", 5.0),
+                ("BottomLeft", 6.0),
+                ("Bottom", 7.0),
+                ("BottomRight", 8.0),
+            ],
+            "Drag" => &[
+                ("XAxis", 1.0),
+                ("YAxis", 2.0),
+                ("XAndYAxis", 3.0),
+                ("Both", 3.0),
+            ],
             "TextInput" => &[
                 ("Normal", 0.0),
                 ("Password", 1.0),
@@ -8160,6 +8179,9 @@ impl Engine {
         );
         self.behavior_bypass = prev_behavior;
 
+        if pressed && self.dispatch_shortcut_key(event) {
+            return true;
+        }
         let Some(focused) = self.active_focus_item() else {
             return false;
         };
@@ -8200,6 +8222,9 @@ impl Engine {
                     break;
                 }
             }
+        }
+        if !accepted && pressed {
+            accepted = self.handle_control_key_event(focused, event);
         }
         if !accepted && pressed {
             let (shift, _ctrl, _alt, _meta) = key_mods(event.modifiers);

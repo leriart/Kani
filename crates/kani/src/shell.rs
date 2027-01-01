@@ -650,6 +650,10 @@ fn run_wayland(
     let mut last_reload_check = Instant::now();
     loop {
         let _ = host.poll().map_err(|err| err.to_string())?;
+        let routed = host.route_pending_input(runtime.engine_mut(), &window_objects);
+        if routed > 0 {
+            runtime.flush();
+        }
         if live_escape_or_closed(&host) {
             break;
         }
@@ -707,6 +711,7 @@ fn run_wayland(
                                 }
                                 runtime.runtime_mut().poll_ipc();
                                 plan = new_plan;
+                                host.input_state_mut().reset();
                                 popup_ids = open_live_popups(&mut host, &plan, &window_objects);
                                 log::emit(
                                     log::Level::Info,

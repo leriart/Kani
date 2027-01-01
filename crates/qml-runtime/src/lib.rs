@@ -32,6 +32,7 @@ pub mod binding;
 pub(crate) mod async_loader;
 pub mod cache;
 pub mod engine;
+pub mod input;
 pub mod fast_hash;
 pub(crate) mod geometry;
 pub mod error;
@@ -60,4 +61,5 @@ pub use object::{
     BuiltinKind, FunctionDef, Handler, MethodMeta, ObjectId, Property, PropertyId, PropertyMeta, QmlObject,
     ScopeData, ScopeId, SignalDef, SignalMeta, TypeMetadata, TypeRegistry,
 };
+pub use input::{InputModifiers, PointerButton};
 pub use value::{FunctionRef, QmlValue};

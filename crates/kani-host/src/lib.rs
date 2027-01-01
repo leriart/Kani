@@ -26,9 +26,14 @@ use kani_runtime::{
 use kani_wayland::{InputRegion, Rect};
 
 pub mod headless;
+pub mod input;
 
 pub use headless::{
     HeadlessReport, HeadlessShell, OffscreenSummary, OffscreenWindow,
+};
+pub use input::{
+    key_output_to_qt, modifier_mask_from_xkb, pointer_button_from_evdev, qt_key_from_keysym,
+    route_input_events, HostInputState,
 };
 
 /// One-window fallback used when a QML root does not declare shell windows
@@ -130,6 +135,7 @@ pub struct ShellHost {
     last_lock_event: Option<(bool, bool, String, Option<u32>)>,
     last_idle: HashMap<u64, bool>,
     last_shortcut_active: HashMap<u64, bool>,
+    input_state: HostInputState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +204,7 @@ impl ShellHost {
             last_lock_event: None,
             last_idle: HashMap::new(),
             last_shortcut_active: HashMap::new(),
+            input_state: HostInputState::default(),
         }
     }
 
@@ -270,6 +277,43 @@ impl ShellHost {
         self.pump_initial_configure(8)?;
         self.sync_renderers()?;
         Ok(ids)
+    }
+
+    /// Drain compositor input events queued since the last call (live client
+    /// protocol dispatch populates the platform state).
+    pub fn take_input_events(&mut self) -> Vec<kani_wayland::CompositorInputEvent> {
+        self.adapter
+            .session_mut()
+            .backend_mut()
+            .state_mut()
+            .take_input_events()
+    }
+
+    pub fn input_state(&self) -> &HostInputState {
+        &self.input_state
+    }
+
+    pub fn input_state_mut(&mut self) -> &mut HostInputState {
+        &mut self.input_state
+    }
+
+    /// Route queued platform input events into the QML window objects.
+    pub fn route_pending_input(
+        &mut self,
+        engine: &mut kani_engine::Engine,
+        window_objects: &std::collections::BTreeMap<WindowId, kani_engine::ObjectId>,
+    ) -> usize {
+        let events = self.take_input_events();
+        if events.is_empty() {
+            return 0;
+        }
+        let mut surface_objects = std::collections::BTreeMap::new();
+        for record in self.adapter.windows() {
+            if let (Some(surface), Some(object)) = (record.surface, window_objects.get(&record.id)) {
+                surface_objects.insert(surface, *object);
+            }
+        }
+        route_input_events(&mut self.input_state, engine, &surface_objects, &events)
     }
 
     /// Pump pending compositor events and frame callbacks.

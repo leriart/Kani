@@ -106,7 +106,7 @@ pub use spec::{
     ResolvedSpec, SpecError, SurfaceKind, WindowSpec,
 };
 pub use state::{
-    Action, CompositorEvent, CompositorState, FocusTarget, GlobalInfo, KeyEvent, KeyState,
+    Action, CompositorEvent, CompositorInputEvent, CompositorState, FocusTarget, GlobalInfo, KeyEvent, KeyState,
     OutputId, OutputInfo, PopupId, PopupPhase, PopupSpec, PopupState, StateConfig, StateError,
     SurfaceId, SurfacePhase, SurfaceState,
 };

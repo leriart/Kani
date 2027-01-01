@@ -45,7 +45,10 @@ use std::sync::{Arc, Mutex};
 pub use kani_shell::window::{
     Anchors, KeyboardInteractivity, Layer, Margins, WindowSpec,
 };
-pub use qml_runtime::{Diagnostic, Engine, EngineConfig, LoadError, ObjectId, QmlCacheConfig, QmlValue};
+pub use qml_runtime::{
+    Diagnostic, Engine, EngineConfig, InputModifiers, KeyEvent as InputKeyEvent, LoadError, ObjectId,
+    PointerButton, QmlCacheConfig, QmlValue,
+};
 pub use serde_json;
 pub use quickshell::{
     ManifestWindow, RuntimeManifest, WindowKind, build_manifest,
@@ -221,6 +224,102 @@ impl Runtime {
 
     pub fn engine_mut(&mut self) -> &mut Engine {
         &mut self.engine
+    }
+
+    // ------------------------------------------------------------------
+    // Headless input forwarding (window logical coordinates)
+    // ------------------------------------------------------------------
+
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<ObjectId> {
+        self.engine.hit_test(x, y)
+    }
+
+    pub fn hit_test_in(&self, root: Option<ObjectId>, x: f64, y: f64) -> Option<ObjectId> {
+        self.engine.hit_test_in(root, x, y)
+    }
+
+    pub fn mouse_press(&mut self, x: f64, y: f64, button: PointerButton, modifiers: InputModifiers) -> bool {
+        self.engine.mouse_press(x, y, button, modifiers)
+    }
+
+    pub fn mouse_press_in(&mut self, root: Option<ObjectId>, x: f64, y: f64, button: PointerButton, modifiers: InputModifiers) -> bool {
+        self.engine.mouse_press_in(root, x, y, button, modifiers)
+    }
+
+    pub fn mouse_move(&mut self, x: f64, y: f64, buttons: u32, modifiers: InputModifiers) -> bool {
+        self.engine.mouse_move(x, y, buttons, modifiers)
+    }
+
+    pub fn mouse_move_in(&mut self, root: Option<ObjectId>, x: f64, y: f64, buttons: u32, modifiers: InputModifiers) -> bool {
+        self.engine.mouse_move_in(root, x, y, buttons, modifiers)
+    }
+
+    pub fn mouse_release(&mut self, x: f64, y: f64, button: PointerButton, modifiers: InputModifiers) -> bool {
+        self.engine.mouse_release(x, y, button, modifiers)
+    }
+
+    pub fn mouse_release_in(&mut self, root: Option<ObjectId>, x: f64, y: f64, button: PointerButton, modifiers: InputModifiers) -> bool {
+        self.engine.mouse_release_in(root, x, y, button, modifiers)
+    }
+
+    pub fn hover(&mut self, x: f64, y: f64) -> bool {
+        self.engine.hover(x, y)
+    }
+
+    pub fn hover_in(&mut self, root: Option<ObjectId>, x: f64, y: f64) -> bool {
+        self.engine.hover_in(root, x, y)
+    }
+
+    pub fn pointer_leave(&mut self) {
+        self.engine.pointer_leave();
+    }
+
+    pub fn pointer_leave_in(&mut self, root: Option<ObjectId>) {
+        self.engine.pointer_leave_in(root);
+    }
+
+    pub fn wheel(&mut self, x: f64, y: f64, delta_x: f64, delta_y: f64, modifiers: InputModifiers) -> bool {
+        self.engine.wheel(x, y, delta_x, delta_y, modifiers)
+    }
+
+    pub fn wheel_in(&mut self, root: Option<ObjectId>, x: f64, y: f64, delta_x: f64, delta_y: f64, modifiers: InputModifiers) -> bool {
+        self.engine.wheel_in(root, x, y, delta_x, delta_y, modifiers)
+    }
+
+    pub fn tap(&mut self, x: f64, y: f64, button: PointerButton, modifiers: InputModifiers) -> bool {
+        self.engine.tap(x, y, button, modifiers)
+    }
+
+    pub fn tap_in(&mut self, root: Option<ObjectId>, x: f64, y: f64, button: PointerButton, modifiers: InputModifiers) -> bool {
+        self.engine.tap_in(root, x, y, button, modifiers)
+    }
+
+    pub fn touch_begin(&mut self, id: u64, x: f64, y: f64, modifiers: InputModifiers) -> bool {
+        self.engine.touch_begin(id, x, y, modifiers)
+    }
+
+    pub fn touch_begin_in(&mut self, root: Option<ObjectId>, id: u64, x: f64, y: f64, modifiers: InputModifiers) -> bool {
+        self.engine.touch_begin_in(root, id, x, y, modifiers)
+    }
+
+    pub fn touch_update(&mut self, id: u64, x: f64, y: f64, modifiers: InputModifiers) -> bool {
+        self.engine.touch_update(id, x, y, modifiers)
+    }
+
+    pub fn touch_end(&mut self, id: u64) -> bool {
+        self.engine.touch_end(id)
+    }
+
+    pub fn touch_cancel(&mut self) -> bool {
+        self.engine.touch_cancel()
+    }
+
+    pub fn key_press_with_modifiers(&mut self, key: u32, text: &str, modifiers: InputModifiers) -> bool {
+        self.engine.key_press_with_modifiers(key, text, modifiers)
+    }
+
+    pub fn key_release_with_modifiers(&mut self, key: u32, text: &str, modifiers: InputModifiers) -> bool {
+        self.engine.key_release_with_modifiers(key, text, modifiers)
     }
 
     pub fn quickshell_object(&self) -> ObjectId {

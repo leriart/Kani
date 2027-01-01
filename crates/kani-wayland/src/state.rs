@@ -20,7 +20,7 @@ use crate::pointer::{
     TouchEvent, TouchFrame, TouchState,
 };
 use crate::pool::{SurfaceKey, SurfacePool};
-use crate::xkb::{KeyOutput, XkbError, XkbState};
+use crate::xkb::{KeyOutput, Modifiers as XkbModifiers, XkbError, XkbState};
 use crate::popup::{
     Anchor, ConstraintAdjustment, ConstraintSolution, Gravity, PopupRect, Positioner,
 };
@@ -354,6 +354,28 @@ pub struct PopupState {
     /// Most recently acknowledged reposition token.
     pub last_reposition_token: Option<u32>,
     pub reposition_count: u64,
+}
+
+/// Input event queued by the compositor state for host routing into QML.
+///
+/// Unlike [`Action`]s (which the live client consumes to drive protocol
+/// objects), these are drained by the shell host/frontend and dispatched to the
+/// QML scene of the focused surface.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompositorInputEvent {
+    Key {
+        target: Option<FocusTarget>,
+        keycode: u32,
+        state: KeyState,
+        output: Option<KeyOutput>,
+        modifiers: XkbModifiers,
+    },
+    PointerFrame {
+        frame: PointerFrame,
+        modifiers: XkbModifiers,
+    },
+    TouchFrame(TouchFrame),
+    PointerCancel,
 }
 
 /// Events that can be injected into [`CompositorState`].
@@ -711,6 +733,7 @@ pub struct CompositorState {
     last_pointer_frame: Option<PointerFrame>,
     last_touch_frame: Option<TouchFrame>,
     last_text_input_edit: Option<AppliedTextEdit>,
+    input_events: Vec<CompositorInputEvent>,
 }
 
 impl Default for CompositorState {
@@ -749,6 +772,7 @@ impl CompositorState {
             last_pointer_frame: None,
             last_touch_frame: None,
             last_text_input_edit: None,
+            input_events: Vec::new(),
         }
     }
 
@@ -764,6 +788,16 @@ impl CompositorState {
     /// Drain pending side effects.
     pub fn take_actions(&mut self) -> Vec<Action> {
         std::mem::take(&mut self.actions)
+    }
+
+    /// Input events queued for QML host routing since the last drain.
+    pub fn pending_input_events(&self) -> &[CompositorInputEvent] {
+        &self.input_events
+    }
+
+    /// Drain queued input events for host routing into the QML tree.
+    pub fn take_input_events(&mut self) -> Vec<CompositorInputEvent> {
+        std::mem::take(&mut self.input_events)
     }
 
     pub fn pool(&self) -> &SurfacePool {
@@ -1767,6 +1801,14 @@ impl CompositorState {
                 };
                 self.last_key = Some(key_event);
                 self.last_key_output = self.xkb.handle_key(key, state);
+                let modifiers = self.xkb.modifiers();
+                self.input_events.push(CompositorInputEvent::Key {
+                    target: self.keyboard_focus,
+                    keycode: key,
+                    state,
+                    output: self.last_key_output.clone(),
+                    modifiers,
+                });
                 // Escape (evdev keycode 1) dismisses a focused popup.
                 if state == KeyState::Pressed && key == 1 {
                     if let Some(FocusTarget::Popup(id)) = self.keyboard_focus {
@@ -1876,15 +1918,23 @@ impl CompositorState {
                 if let Some(frame) = self.pointer.handle_event(PointerEvent::Frame) {
                     self.pointer_position = frame.position;
                     self.last_pointer_frame = Some(frame.clone());
+                    let modifiers = self.xkb.modifiers();
+                    self.input_events.push(CompositorInputEvent::PointerFrame {
+                        frame: frame.clone(),
+                        modifiers,
+                    });
                     self.actions.push(Action::PointerFrame(frame));
                 }
             }
             CompositorEvent::PointerCancel => {
                 let _ = self.pointer.handle_event(PointerEvent::Cancel);
+                self.input_events.push(CompositorInputEvent::PointerCancel);
             }
             CompositorEvent::Touch(event) => {
                 if let Some(frame) = self.touch.handle_event(event) {
                     self.last_touch_frame = Some(frame.clone());
+                    self.input_events
+                        .push(CompositorInputEvent::TouchFrame(frame.clone()));
                     self.actions.push(Action::TouchFrame(frame));
                 }
             }

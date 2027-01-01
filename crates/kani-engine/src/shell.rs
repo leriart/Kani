@@ -188,6 +188,110 @@ impl ShellRuntime {
         self.runtime.engine_mut()
     }
 
+    pub fn hit_test_in(&self, root: Option<ObjectId>, x: f64, y: f64) -> Option<ObjectId> {
+        self.runtime.engine().hit_test_in(root, x, y)
+    }
+
+    pub fn mouse_press_in(
+        &mut self,
+        root: Option<ObjectId>,
+        x: f64,
+        y: f64,
+        button: qml_runtime::PointerButton,
+        modifiers: qml_runtime::InputModifiers,
+    ) -> bool {
+        self.runtime.engine_mut().mouse_press_in(root, x, y, button, modifiers)
+    }
+
+    pub fn mouse_move_in(
+        &mut self,
+        root: Option<ObjectId>,
+        x: f64,
+        y: f64,
+        buttons: u32,
+        modifiers: qml_runtime::InputModifiers,
+    ) -> bool {
+        self.runtime.engine_mut().mouse_move_in(root, x, y, buttons, modifiers)
+    }
+
+    pub fn mouse_release_in(
+        &mut self,
+        root: Option<ObjectId>,
+        x: f64,
+        y: f64,
+        button: qml_runtime::PointerButton,
+        modifiers: qml_runtime::InputModifiers,
+    ) -> bool {
+        self.runtime.engine_mut().mouse_release_in(root, x, y, button, modifiers)
+    }
+
+    pub fn hover_in(&mut self, root: Option<ObjectId>, x: f64, y: f64) -> bool {
+        self.runtime.engine_mut().hover_in(root, x, y)
+    }
+
+    pub fn wheel_in(
+        &mut self,
+        root: Option<ObjectId>,
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+        modifiers: qml_runtime::InputModifiers,
+    ) -> bool {
+        self.runtime.engine_mut().wheel_in(root, x, y, delta_x, delta_y, modifiers)
+    }
+
+    pub fn pointer_leave_in(&mut self, root: Option<ObjectId>) {
+        self.runtime.engine_mut().pointer_leave_in(root);
+    }
+
+    pub fn touch_begin_in(
+        &mut self,
+        root: Option<ObjectId>,
+        id: u64,
+        x: f64,
+        y: f64,
+        modifiers: qml_runtime::InputModifiers,
+    ) -> bool {
+        self.runtime.engine_mut().touch_begin_in(root, id, x, y, modifiers)
+    }
+
+    pub fn touch_update(
+        &mut self,
+        id: u64,
+        x: f64,
+        y: f64,
+        modifiers: qml_runtime::InputModifiers,
+    ) -> bool {
+        self.runtime.engine_mut().touch_update(id, x, y, modifiers)
+    }
+
+    pub fn touch_end(&mut self, id: u64) -> bool {
+        self.runtime.engine_mut().touch_end(id)
+    }
+
+    pub fn touch_cancel(&mut self) -> bool {
+        self.runtime.engine_mut().touch_cancel()
+    }
+
+    pub fn key_press_with_modifiers(
+        &mut self,
+        key: u32,
+        text: &str,
+        modifiers: qml_runtime::InputModifiers,
+    ) -> bool {
+        self.runtime.engine_mut().key_press_with_modifiers(key, text, modifiers)
+    }
+
+    pub fn key_release_with_modifiers(
+        &mut self,
+        key: u32,
+        text: &str,
+        modifiers: qml_runtime::InputModifiers,
+    ) -> bool {
+        self.runtime.engine_mut().key_release_with_modifiers(key, text, modifiers)
+    }
+
     /// Exposed screens in session form.
     pub fn screens(&self) -> Vec<ScreenInfo> {
         self.runtime

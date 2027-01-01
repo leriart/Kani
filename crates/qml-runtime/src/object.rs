@@ -252,6 +252,8 @@ impl TypeRegistry {
             .with_property("opacity", PropertyKind::Real, QmlValue::Number(1.0))
             .with_property("scale", PropertyKind::Real, QmlValue::Number(1.0))
             .with_property("rotation", PropertyKind::Real, QmlValue::Number(0.0))
+            .with_property("transformOrigin", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_property("transform", PropertyKind::List, QmlValue::Array(Vec::new()))
             .with_property("visible", PropertyKind::Bool, QmlValue::Bool(true))
             .with_property("enabled", PropertyKind::Bool, QmlValue::Bool(true))
             .with_property("clip", PropertyKind::Bool, QmlValue::Bool(false))
@@ -291,6 +293,126 @@ impl TypeRegistry {
         );
 
         self.register(
+            TypeMetadata::new("MouseArea")
+                .with_property("x", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("y", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("width", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("height", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("implicitWidth", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("implicitHeight", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("z", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("opacity", PropertyKind::Real, QmlValue::Number(1.0))
+                .with_property("scale", PropertyKind::Real, QmlValue::Number(1.0))
+                .with_property("rotation", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("transformOrigin", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("transform", PropertyKind::List, QmlValue::Array(Vec::new()))
+                .with_property("visible", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_property("enabled", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_property("clip", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("focus", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("activeFocus", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("activeFocusOnTab", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("focusScope", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("acceptedButtons", PropertyKind::Int, QmlValue::Number(1.0))
+                .with_property("cursorShape", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("hoverEnabled", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("pressed", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("containsMouse", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("containsPress", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("pressedButtons", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("preventStealing", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("propagateComposedEvents", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("mouseX", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("mouseY", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_signal("pressed", &["mouse"])
+                .with_signal("released", &["mouse"])
+                .with_signal("clicked", &["mouse"])
+                .with_signal("doubleClicked", &["mouse"])
+                .with_signal("entered", &[])
+                .with_signal("exited", &[])
+                .with_signal("positionChanged", &["mouse"])
+                .with_signal("wheel", &["wheel"])
+                .with_signal("canceled", &["mouse"])
+                .with_signal("pressAndHold", &["mouse"])
+                .with_signal("dragStarted", &["mouse"])
+                .with_signal("dragUpdated", &["mouse"])
+                .with_signal("dragFinished", &["mouse"])
+                .with_default_property("data"),
+        );
+        self.register(
+            TypeMetadata::new("drag")
+                .with_property("target", PropertyKind::Var, QmlValue::Null)
+                .with_property("axis", PropertyKind::Int, QmlValue::Number(3.0))
+                .with_property("threshold", PropertyKind::Real, QmlValue::Number(10.0))
+                .with_property("minimumX", PropertyKind::Real, QmlValue::Number(f64::NEG_INFINITY))
+                .with_property("maximumX", PropertyKind::Real, QmlValue::Number(f64::INFINITY))
+                .with_property("minimumY", PropertyKind::Real, QmlValue::Number(f64::NEG_INFINITY))
+                .with_property("maximumY", PropertyKind::Real, QmlValue::Number(f64::INFINITY))
+                .with_property("active", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("filterChildren", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("smoothed", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_signal("activeChanged", &[]),
+        );
+        self.register(
+            TypeMetadata::new("Shortcut")
+                .with_property("sequence", PropertyKind::String, QmlValue::String(String::new()))
+                .with_property("enabled", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_signal("activated", &[])
+                .with_signal("activatedAmbiguously", &[]),
+        );
+        for name in ["HoverHandler", "PointHandler", "TapHandler", "DragHandler", "WheelHandler"] {
+            let mut meta = TypeMetadata::new(name)
+                .with_property("x", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("y", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("width", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("height", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("visible", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_property("enabled", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_property("active", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("hovered", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("pressed", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("acceptedButtons", PropertyKind::Int, QmlValue::Number(1.0))
+                .with_property("acceptedModifiers", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("acceptedDevices", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("blocking", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("point", PropertyKind::Var, QmlValue::Undefined)
+                .with_property("position", PropertyKind::Var, QmlValue::Undefined);
+            if name == "TapHandler" {
+                meta = meta
+                    .with_property("gesturePolicy", PropertyKind::Int, QmlValue::Number(0.0))
+                    .with_property("longPressThreshold", PropertyKind::Real, QmlValue::Number(0.5))
+                    .with_property("doubleTap", PropertyKind::Bool, QmlValue::Bool(false))
+                    .with_signal("tapped", &[])
+                    .with_signal("doubleTapped", &[])
+                    .with_signal("longPressed", &[])
+                    .with_signal("pressed", &[])
+                    .with_signal("canceled", &[]);
+            }
+            if name == "DragHandler" {
+                meta = meta
+                    .with_property("target", PropertyKind::Var, QmlValue::Null)
+                    .with_property("dragThreshold", PropertyKind::Real, QmlValue::Number(10.0))
+                    .with_property("translation", PropertyKind::Var, QmlValue::Undefined)
+                    .with_property("centroid", PropertyKind::Var, QmlValue::Undefined)
+                    .with_signal("dragStarted", &[])
+                    .with_signal("dragUpdated", &[])
+                    .with_signal("dragFinished", &[])
+                    .with_signal("translationChanged", &[]);
+            }
+            if name == "WheelHandler" {
+                meta = meta
+                    .with_property("rotation", PropertyKind::Real, QmlValue::Number(0.0))
+                    .with_property("targetScale", PropertyKind::Real, QmlValue::Number(1.0))
+                    .with_signal("wheel", &[])
+                    .with_signal("pointChanged", &[]);
+            }
+            if name == "HoverHandler" || name == "PointHandler" {
+                meta = meta.with_signal("pointChanged", &[]);
+            }
+            self.register(meta);
+        }
+
+        self.register(
             TypeMetadata::new("TextInput")
                 .with_property("x", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("y", PropertyKind::Real, QmlValue::Number(0.0))
@@ -302,6 +424,8 @@ impl TypeRegistry {
                 .with_property("opacity", PropertyKind::Real, QmlValue::Number(1.0))
                 .with_property("scale", PropertyKind::Real, QmlValue::Number(1.0))
                 .with_property("rotation", PropertyKind::Real, QmlValue::Number(0.0))
+                .with_property("transformOrigin", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("transform", PropertyKind::List, QmlValue::Array(Vec::new()))
                 .with_property("visible", PropertyKind::Bool, QmlValue::Bool(true))
                 .with_property("enabled", PropertyKind::Bool, QmlValue::Bool(true))
                 .with_property("clip", PropertyKind::Bool, QmlValue::Bool(false))

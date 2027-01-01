@@ -20,6 +20,7 @@ use kani_session::{
 };
 use kani_wayland::{CompositorEvent, EventLoop, InputRegion, Rect, SurfaceId};
 
+use crate::input::{route_input_events, HostInputState};
 use crate::{resolve_physical_size, window_render_size, HostError};
 
 /// Summary of an offscreen multi-window render pass.
@@ -92,6 +93,7 @@ pub struct HeadlessShell {
     gpu: Option<GpuShared>,
     renderers: BTreeMap<WindowId, Renderer>,
     frame_dirty: bool,
+    input_state: HostInputState,
 }
 
 impl HeadlessShell {
@@ -118,6 +120,7 @@ impl HeadlessShell {
             gpu: None,
             renderers: BTreeMap::new(),
             frame_dirty: true,
+            input_state: HostInputState::default(),
         }
     }
 
@@ -142,6 +145,7 @@ impl HeadlessShell {
             gpu: None,
             renderers: BTreeMap::new(),
             frame_dirty: true,
+            input_state: HostInputState::default(),
         }
     }
 
@@ -285,6 +289,48 @@ impl HeadlessShell {
         self.renderers.retain(|id, _| live_ids.contains(id));
         self.frame_dirty = true;
         Ok(())
+    }
+
+    pub fn input_state(&self) -> &HostInputState {
+        &self.input_state
+    }
+
+    /// Drain Wayland/compositor input events queued by the headless session
+    /// and dispatch them into the QML window objects.
+    pub fn route_pending_input(&mut self) -> usize {
+        let events = self
+            .session
+            .backend_mut()
+            .state_mut()
+            .take_input_events();
+        if events.is_empty() {
+            return 0;
+        }
+        let mut surface_objects = BTreeMap::new();
+        for record in self.session.windows() {
+            if let (Some(surface), Some(object)) = (record.surface, self.window_objects.get(&record.id)) {
+                surface_objects.insert(surface, *object);
+            }
+        }
+        let handled = route_input_events(
+            &mut self.input_state,
+            self.runtime.engine_mut(),
+            &surface_objects,
+            &events,
+        );
+        self.runtime.flush();
+        if handled > 0 {
+            self.frame_dirty = true;
+        }
+        handled
+    }
+
+    /// Inject a synthetic compositor event through the headless session and
+    /// route any resulting pointer/touch/key input into QML immediately.
+    pub fn send_input_event(&mut self, event: CompositorEvent) -> Vec<kani_wayland::Action> {
+        let actions = self.session.inject_event(event);
+        let _ = self.route_pending_input();
+        actions
     }
 
     pub fn runtime(&self) -> &ShellRuntime {

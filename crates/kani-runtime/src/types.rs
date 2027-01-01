@@ -242,6 +242,7 @@ pub fn register_qtquick_types(engine: &mut Engine) {
         "HoverHandler",
         "PointHandler",
         "TapHandler",
+        "DragHandler",
         "WheelHandler",
         "Shortcut",
         "IdleInhibitor",
@@ -421,9 +422,74 @@ pub fn register_qtquick_types(engine: &mut Engine) {
             ("hoverEnabled", PropertyKind::Bool, QmlValue::Bool(false)),
             ("pressed", PropertyKind::Bool, QmlValue::Bool(false)),
             ("containsMouse", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("containsPress", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("pressedButtons", PropertyKind::Int, QmlValue::Number(0.0)),
             ("preventStealing", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("propagateComposedEvents", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("mouseX", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("mouseY", PropertyKind::Real, QmlValue::Number(0.0)),
         ],
     );
+    mutate_type(engine, "MouseArea", |meta| {
+        for (name, params) in [
+            ("pressed", vec!["mouse"]),
+            ("released", vec!["mouse"]),
+            ("clicked", vec!["mouse"]),
+            ("doubleClicked", vec!["mouse"]),
+            ("entered", vec![]),
+            ("exited", vec![]),
+            ("positionChanged", vec!["mouse"]),
+            ("wheel", vec!["wheel"]),
+            ("canceled", vec!["mouse"]),
+            ("pressAndHold", vec!["mouse"]),
+            ("dragStarted", vec!["mouse"]),
+            ("dragUpdated", vec!["mouse"]),
+            ("dragFinished", vec!["mouse"]),
+        ] {
+            if !meta.signals.iter().any(|s| s.name == name) {
+                meta.signals.push(qml_runtime::SignalMeta {
+                    name: name.into(),
+                    params: params.into_iter().map(str::to_string).collect(),
+                });
+            }
+        }
+        for (method, params) in [("cancelPressed", vec![])] {
+            if !meta.methods.iter().any(|m| m.name == method) {
+                meta.methods.push(qml_runtime::MethodMeta {
+                    name: method.into(),
+                    params: params.into_iter().map(str::to_string).collect(),
+                    description: String::new(),
+                });
+            }
+        }
+    });
+    // MouseArea.drag grouped properties.
+    new_type(engine, "drag", |meta| {
+        for (prop, kind, value) in [
+            ("target", PropertyKind::Var, QmlValue::Null),
+            ("axis", PropertyKind::Int, QmlValue::Number(3.0)),
+            ("threshold", PropertyKind::Real, QmlValue::Number(10.0)),
+            ("minimumX", PropertyKind::Real, QmlValue::Number(f64::NEG_INFINITY)),
+            ("maximumX", PropertyKind::Real, QmlValue::Number(f64::INFINITY)),
+            ("minimumY", PropertyKind::Real, QmlValue::Number(f64::NEG_INFINITY)),
+            ("maximumY", PropertyKind::Real, QmlValue::Number(f64::INFINITY)),
+            ("active", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("filterChildren", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("smoothed", PropertyKind::Bool, QmlValue::Bool(false)),
+        ] {
+            if meta.property(prop).is_none() {
+                add_prop(meta, prop, kind, value, false);
+            }
+        }
+    });
+    mutate_type(engine, "drag", |meta| {
+        if !meta.signals.iter().any(|s| s.name == "activeChanged") {
+            meta.signals.push(qml_runtime::SignalMeta {
+                name: "activeChanged".into(),
+                params: vec![],
+            });
+        }
+    });
     with_props(
         engine,
         "Flickable",
@@ -1263,7 +1329,7 @@ pub fn register_qtquick_types(engine: &mut Engine) {
         "ScriptAction",
         &[("script", PropertyKind::Var, QmlValue::Undefined)],
     );
-    for name in ["HoverHandler", "PointHandler", "TapHandler", "WheelHandler"] {
+    for name in ["HoverHandler", "PointHandler", "TapHandler", "DragHandler", "WheelHandler"] {
         with_props(
             engine,
             name,
@@ -1281,6 +1347,114 @@ pub fn register_qtquick_types(engine: &mut Engine) {
             ],
         );
     }
+    mutate_type(engine, "TapHandler", |meta| {
+        for (prop, kind, value) in [
+            ("gesturePolicy", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("longPressThreshold", PropertyKind::Real, QmlValue::Number(0.5)),
+            ("doubleTap", PropertyKind::Bool, QmlValue::Bool(false)),
+        ] {
+            if meta.property(prop).is_none() {
+                add_prop(meta, prop, kind, value, false);
+            }
+        }
+        for signal in [
+            "tapped",
+            "doubleTapped",
+            "pressed",
+            "longPressed",
+            "canceled",
+            "pressedChanged",
+            "activeChanged",
+        ] {
+            if !meta.signals.iter().any(|s| s.name == signal) {
+                meta.signals.push(qml_runtime::SignalMeta {
+                    name: signal.into(),
+                    params: vec![],
+                });
+            }
+        }
+    });
+    mutate_type(engine, "PointHandler", |meta| {
+        for signal in ["pressed", "released", "pointChanged", "activeChanged"] {
+            if !meta.signals.iter().any(|s| s.name == signal) {
+                meta.signals.push(qml_runtime::SignalMeta {
+                    name: signal.into(),
+                    params: vec![],
+                });
+            }
+        }
+    });
+    mutate_type(engine, "HoverHandler", |meta| {
+        for signal in ["hoveredChanged", "pointChanged", "activeChanged"] {
+            if !meta.signals.iter().any(|s| s.name == signal) {
+                meta.signals.push(qml_runtime::SignalMeta {
+                    name: signal.into(),
+                    params: vec![],
+                });
+            }
+        }
+    });
+    mutate_type(engine, "DragHandler", |meta| {
+        for (prop, kind, value) in [
+            ("target", PropertyKind::Var, QmlValue::Null),
+            ("dragThreshold", PropertyKind::Real, QmlValue::Number(10.0)),
+            ("translation", PropertyKind::Var, QmlValue::Undefined),
+            ("persistentTranslation", PropertyKind::Var, QmlValue::Undefined),
+            ("centroid", PropertyKind::Var, QmlValue::Undefined),
+            ("centroidScene", PropertyKind::Var, QmlValue::Undefined),
+            ("axis", PropertyKind::Int, QmlValue::Number(3.0)),
+            ("xAxis.active", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("yAxis.active", PropertyKind::Bool, QmlValue::Bool(false)),
+        ] {
+            if meta.property(prop).is_none() {
+                add_prop(meta, prop, kind, value, false);
+            }
+        }
+        for signal in [
+            "dragStarted",
+            "dragUpdated",
+            "dragFinished",
+            "translationChanged",
+            "centroidChanged",
+            "activeChanged",
+            "canceled",
+        ] {
+            if !meta.signals.iter().any(|s| s.name == signal) {
+                meta.signals.push(qml_runtime::SignalMeta {
+                    name: signal.into(),
+                    params: vec![],
+                });
+            }
+        }
+    });
+    mutate_type(engine, "WheelHandler", |meta| {
+        for (prop, kind, value) in [
+            ("target", PropertyKind::Var, QmlValue::Null),
+            ("orientation", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("rotation", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("targetScale", PropertyKind::Real, QmlValue::Number(1.0)),
+            ("targetRotation", PropertyKind::Real, QmlValue::Number(0.0)),
+        ] {
+            if meta.property(prop).is_none() {
+                add_prop(meta, prop, kind, value, false);
+            }
+        }
+        for signal in [
+            "wheel",
+            "rotationChanged",
+            "targetScaleChanged",
+            "targetRotationChanged",
+            "pointChanged",
+            "activeChanged",
+        ] {
+            if !meta.signals.iter().any(|s| s.name == signal) {
+                meta.signals.push(qml_runtime::SignalMeta {
+                    name: signal.into(),
+                    params: vec![],
+                });
+            }
+        }
+    });
     with_props(
         engine,
         "Shortcut",
@@ -1293,6 +1467,12 @@ pub fn register_qtquick_types(engine: &mut Engine) {
         if !meta.signals.iter().any(|s| s.name == "activated") {
             meta.signals.push(qml_runtime::SignalMeta {
                 name: "activated".into(),
+                params: vec![],
+            });
+        }
+        if !meta.signals.iter().any(|s| s.name == "activatedAmbiguously") {
+            meta.signals.push(qml_runtime::SignalMeta {
+                name: "activatedAmbiguously".into(),
                 params: vec![],
             });
         }
@@ -1669,6 +1849,27 @@ pub fn register_qtquick_types(engine: &mut Engine) {
             ("BottomLeft", 6.0),
             ("Bottom", 7.0),
             ("BottomRight", 8.0),
+        ],
+    );
+    install_enum(
+        engine,
+        "Drag",
+        &[
+            ("XAxis", 1.0),
+            ("YAxis", 2.0),
+            ("XAndYAxis", 3.0),
+            ("Both", 3.0),
+        ],
+    );
+    install_enum(
+        engine,
+        "TapHandler",
+        &[
+            ("GrabWithinBounds", 0.0),
+            ("GrabOutsideBounds", 1.0),
+            ("DragThreshold", 2.0),
+            ("WithinBounds", 3.0),
+            ("ReleaseWithinBounds", 4.0),
         ],
     );
     install_enum(
