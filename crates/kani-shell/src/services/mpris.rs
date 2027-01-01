@@ -390,7 +390,12 @@ pub enum MprisCommand {
     Seek(i64),
     SetPosition { track_id: String, position_us: i64 },
     SetVolume(f64),
+    SetLoopStatus(LoopStatus),
+    SetShuffle(bool),
+    SetRate(f64),
     OpenUri(String),
+    Raise,
+    Quit,
 }
 
 /// Injectable transport used by [`MprisService`] to execute commands.

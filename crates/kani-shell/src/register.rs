@@ -333,6 +333,36 @@ fn register_service_types(registry: &mut TypeRegistry) {
             .with_method("paste", &[], "Read clipboard text")
             .with_method("clear", &[], "Clear clipboard"),
     );
+
+    registry.register(
+        TypeMetadata::new("Greetd")
+            .with_readonly_property("available", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_readonly_property("state", PropertyKind::Int, QmlValue::Number(0.0))
+            .with_readonly_property("user", PropertyKind::String, QmlValue::String(String::new()))
+            .with_method("createSession", &["user"], "Start authentication")
+            .with_method("cancelSession", &[], "Cancel authentication")
+            .with_method("respond", &["response"], "Respond to a prompt")
+            .with_method("launch", &["command", "environment", "quit"], "Launch session")
+            .with_signal("authMessage", &["message", "error", "responseRequired", "echoResponse"])
+            .with_signal("authFailure", &["message"])
+            .with_signal("readyToLaunch", &[])
+            .with_signal("launched", &[])
+            .with_signal("stateChanged", &[])
+            .with_signal("userChanged", &[]),
+    );
+    registry.register(
+        TypeMetadata::new("GreetdState")
+            .with_method("toString", &["value"], "Human-readable state"),
+    );
+    registry.register(
+        TypeMetadata::new("PowerProfiles")
+            .with_property("profile", PropertyKind::Int, QmlValue::Number(1.0))
+            .with_readonly_property("hasPerformanceProfile", PropertyKind::Bool, QmlValue::Bool(false))
+            .with_readonly_property("degradationReason", PropertyKind::String, QmlValue::String(String::new()))
+            .with_readonly_property("holds", PropertyKind::List, QmlValue::Array(Vec::new()))
+            .with_signal("profileChanged", &[])
+            .with_signal("holdsChanged", &[]),
+    );
 }
 
 #[cfg(test)]

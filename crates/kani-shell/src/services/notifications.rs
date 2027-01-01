@@ -30,6 +30,15 @@ impl CloseReason {
     pub fn as_u32(self) -> u32 {
         self as u32
     }
+
+    pub fn from_u32(value: u32) -> Self {
+        match value {
+            1 => CloseReason::Expired,
+            2 => CloseReason::Dismissed,
+            3 => CloseReason::ClosedByCall,
+            _ => CloseReason::Undefined,
+        }
+    }
 }
 
 /// Notification urgency hint.
@@ -82,6 +91,16 @@ pub struct NotificationRecord {
     pub urgency: Urgency,
     pub transient: bool,
     pub resident: bool,
+    /// Freedesktop `desktop-entry` hint.
+    pub desktop_entry: String,
+    /// `image-path` / `image_data` hint rendered as a string path or URI.
+    pub image: String,
+    /// Placeholder text for an inline reply action, when advertised.
+    pub inline_reply_placeholder: String,
+    /// Whether the notification exposes an inline reply action.
+    pub has_inline_reply: bool,
+    /// `category` hint.
+    pub category: String,
 }
 
 impl NotificationRecord {
@@ -94,6 +113,28 @@ impl NotificationRecord {
 
     pub fn default_action(&self) -> Option<&str> {
         self.action_label("default")
+    }
+
+    /// The inline-reply action key (`inline-reply`) if present.
+    pub fn inline_reply_action(&self) -> Option<&str> {
+        self.actions
+            .iter()
+            .find(|(key, _)| key == "inline-reply" || key == "reply")
+            .map(|(key, _)| key.as_str())
+    }
+
+    pub fn action_placeholder(&self, key: &str) -> Option<&str> {
+        self.action_label(key)
+    }
+
+    /// Resolves a hint string value.
+    pub fn hint_str(&self, key: &str) -> Option<&str> {
+        self.hints.get(key).and_then(VariantValue::as_str)
+    }
+
+    /// Returns the urgency as the QML enum integer.
+    pub fn urgency_u8(&self) -> u8 {
+        self.urgency as u8
     }
 }
 
@@ -158,8 +199,11 @@ impl<T: NotificationTransport> NotificationServer<T> {
                 "body".into(),
                 "body-markup".into(),
                 "body-hyperlinks".into(),
+                "body-images".into(),
                 "icon-static".into(),
                 "actions".into(),
+                "action-icons".into(),
+                "inline-reply".into(),
                 "persistence".into(),
             ],
             notifications: HashMap::new(),
@@ -267,6 +311,51 @@ impl<T: NotificationTransport> NotificationServer<T> {
             .get("resident")
             .and_then(VariantValue::as_bool)
             .unwrap_or(false);
+        let desktop_entry = request
+            .hints
+            .get("desktop-entry")
+            .or_else(|| request.hints.get("desktop_entry"))
+            .and_then(VariantValue::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let image = request
+            .hints
+            .get("image-path")
+            .or_else(|| request.hints.get("image_path"))
+            .or_else(|| request.hints.get("image-data"))
+            .or_else(|| request.hints.get("image_data"))
+            .and_then(VariantValue::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let category = request
+            .hints
+            .get("category")
+            .and_then(VariantValue::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let has_inline_reply = request
+            .actions
+            .iter()
+            .any(|(key, _)| key == "inline-reply" || key == "reply")
+            || request
+                .hints
+                .get("inline-reply")
+                .and_then(VariantValue::as_bool)
+                .unwrap_or(false);
+        let inline_reply_placeholder = request
+            .hints
+            .get("inline-reply-placeholder")
+            .or_else(|| request.hints.get("x-kde-reply-placeholder-text"))
+            .and_then(VariantValue::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                request
+                    .actions
+                    .iter()
+                    .find(|(key, _)| key == "inline-reply" || key == "reply")
+                    .map(|(_, label)| label.clone())
+            })
+            .unwrap_or_default();
         self.notifications.insert(
             id,
             NotificationRecord {
@@ -282,6 +371,11 @@ impl<T: NotificationTransport> NotificationServer<T> {
                 urgency,
                 transient,
                 resident,
+                desktop_entry,
+                image,
+                inline_reply_placeholder,
+                has_inline_reply,
+                category,
             },
         );
         id
@@ -320,17 +414,46 @@ impl<T: NotificationTransport> NotificationServer<T> {
     /// Handles an action invocation for a notification. The `"default"`
     /// action emits `ActionInvoked` and dismisses the notification; other
     /// actions emit `ActionInvoked` and leave it open unless the action does
-    /// not exist.
+    /// not exist. Inline-reply actions also accept a reply payload via
+    /// [`Self::invoke_reply`].
     pub fn invoke_action(&mut self, id: u32, action: &str) -> bool {
         let Some(record) = self.notifications.get(&id) else {
             return false;
         };
-        if record.action_label(action).is_none() {
+        let label = record.action_label(action);
+        let known_key = label.is_some()
+            || (record.has_inline_reply && (action == "inline-reply" || action == "reply"));
+        if !known_key {
             return false;
         }
         self.transport.emit_action_invoked(id, action);
         if action == "default" {
             self.close(id, CloseReason::Dismissed);
+        }
+        true
+    }
+
+    /// Invokes the inline reply action with a reply string. Returns false when
+    /// the notification has no inline reply or has already vanished.
+    pub fn invoke_reply(&mut self, id: u32, reply: &str) -> bool {
+        let Some(record) = self.notifications.get(&id) else {
+            return false;
+        };
+        if !record.has_inline_reply {
+            return false;
+        }
+        let action = record
+            .inline_reply_action()
+            .unwrap_or("inline-reply")
+            .to_string();
+        self.transport.emit_action_invoked(id, &action);
+        // Keep the notification open unless the server explicitly closes it;
+        // store the last reply payload in hints for UI observers.
+        if let Some(record) = self.notifications.get_mut(&id) {
+            record.hints.insert(
+                "inline-reply-text".into(),
+                VariantValue::String(reply.to_string()),
+            );
         }
         true
     }
@@ -343,6 +466,20 @@ impl<T: NotificationTransport> NotificationServer<T> {
         let token = self.transport.activation_token(id)?;
         self.transport.emit_closed(id, CloseReason::Undefined);
         Some(token)
+    }
+
+    /// Emits an activation token signal without closing the notification
+    /// (matches the daemon's explicit activation-token path).
+    pub fn emit_activation_token_signal(&mut self, id: u32) -> Option<String> {
+        if !self.notifications.contains_key(&id) {
+            return None;
+        }
+        self.transport.activation_token(id)
+    }
+
+    /// Returns the close reason as the QML enum integer.
+    pub fn close_reason(reason: CloseReason) -> u32 {
+        reason.as_u32()
     }
 }
 

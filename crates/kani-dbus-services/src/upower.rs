@@ -608,6 +608,53 @@ impl UPowerService {
         self.set_active_profile(profile).await
     }
 
+    /// Requests an application hold on a power profile (`HoldProfile`).
+    pub async fn hold_profile(
+        &self,
+        application_id: &str,
+        reason: &str,
+        profile: PowerProfile,
+    ) -> Result<u32> {
+        let profile_str = profile.as_dbus().ok_or_else(|| {
+            Error::InvalidArgument(format!("unsupported power profile: {profile:?}"))
+        })?;
+        let endpoint = self
+            .endpoint()
+            .await
+            .ok_or(Error::PowerProfilesUnavailable)?;
+        let hold: u32 = self
+            .connection
+            .call_method(
+                Some(endpoint.service),
+                endpoint.path,
+                Some(endpoint.interface),
+                "HoldProfile",
+                &(application_id, reason, profile_str),
+            )
+            .await?
+            .body()
+            .deserialize()?;
+        Ok(hold)
+    }
+
+    /// Releases a previously requested PowerProfiles hold (`ReleaseProfile`).
+    pub async fn release_profile(&self, hold_id: u32) -> Result<()> {
+        let endpoint = self
+            .endpoint()
+            .await
+            .ok_or(Error::PowerProfilesUnavailable)?;
+        self.connection
+            .call_method(
+                Some(endpoint.service),
+                endpoint.path,
+                Some(endpoint.interface),
+                "ReleaseProfile",
+                &(hold_id,),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Applies a `PropertiesChanged` payload to pure state (also used directly
     /// by tests).
     pub fn apply_properties_changed(

@@ -29,6 +29,7 @@
 pub mod convert;
 pub mod mpris;
 pub mod notifications;
+pub mod pipewire;
 pub mod upower;
 
 use std::fmt;

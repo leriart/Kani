@@ -26,6 +26,7 @@
 pub mod brightness;
 pub mod clipboard;
 pub mod codec;
+pub mod greetd;
 pub mod pam;
 pub mod polkit;
 

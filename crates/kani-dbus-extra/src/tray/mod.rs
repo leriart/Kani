@@ -434,6 +434,25 @@ impl TrayService {
         self.menus.get_mut(id)
     }
 
+    /// Converts the item's DBusMenu tree into the QML-facing QsMenu data
+    /// bridge model.
+    pub fn qsmenu(&self, id: &str) -> Option<kani_shell::services::qsmenu::QsMenuModel> {
+        let menu = self.menus.get(id)?;
+        Some(kani_shell::services::qsmenu::QsMenuModel::from_menu_item(
+            &menu.root,
+            menu.revision,
+        ))
+    }
+
+    /// Convenience accessor for one QsMenu entry on an item's menu.
+    pub fn qsmenu_entry(
+        &self,
+        id: &str,
+        item_id: i32,
+    ) -> Option<kani_shell::services::qsmenu::QsMenuEntryData> {
+        self.qsmenu(id)?.entry(item_id).cloned()
+    }
+
     /// Last non-fatal error observed while applying pump events/fetching.
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()

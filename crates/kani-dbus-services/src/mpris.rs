@@ -1048,7 +1048,14 @@ pub fn shell_command_to_control(command: &ShellMprisCommand) -> Option<MprisComm
             })
         }
         ShellMprisCommand::SetVolume(volume) => Some(MprisCommand::SetVolume(*volume)),
+        ShellMprisCommand::SetLoopStatus(loop_status) => {
+            Some(MprisCommand::SetLoopStatus(*loop_status))
+        }
+        ShellMprisCommand::SetShuffle(shuffle) => Some(MprisCommand::SetShuffle(*shuffle)),
+        ShellMprisCommand::SetRate(rate) => Some(MprisCommand::SetRate(*rate)),
         ShellMprisCommand::OpenUri(uri) => Some(MprisCommand::OpenUri(uri.clone())),
+        ShellMprisCommand::Raise => Some(MprisCommand::Raise),
+        ShellMprisCommand::Quit => Some(MprisCommand::Quit),
     }
 }
 

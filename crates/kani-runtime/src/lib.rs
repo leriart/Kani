@@ -112,6 +112,7 @@ impl Runtime {
             quickshell::install_quickshell_singleton(&mut engine, shared.clone());
         let service_singletons =
             services::install_service_singletons(&mut engine, shared.clone());
+        services::register_service_runtime_hooks(&mut engine, shared.clone());
 
         let ipc = Arc::new(Mutex::new(IpcRegistry::new()));
         let ipc_pending = Rc::new(RefCell::new(HashSet::new()));
@@ -718,6 +719,23 @@ impl Runtime {
         let _ = self
             .engine
             .set_property(self.quickshell, "clipboardText", QmlValue::String(text));
+    }
+
+    /// Drain live service events from the background worker and apply them to
+    /// the QML model objects immediately.
+    pub fn poll_services(&mut self) {
+        services::poll_service_events(&mut self.engine, &self.shared);
+    }
+
+    /// Inject a service event directly (testing/custom backends).
+    pub fn inject_service_event(&mut self, event: kani_shell::services::ServiceEvent) {
+        self.shared.borrow_mut().services.push_event(event);
+        services::poll_service_events(&mut self.engine, &self.shared);
+    }
+
+    /// Errors observed by live service backends since the last call.
+    pub fn take_service_errors(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.borrow_mut().services.errors)
     }
 
     pub fn manifest(&self) -> RuntimeManifest {

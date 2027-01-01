@@ -42,4 +42,7 @@ pub use clipboard::{ClipboardCommand, ClipboardService, CompositorClipboard};
 pub use error::{DbusExtraError, Result};
 pub use network::{NetworkService, NetworkServiceEvent};
 pub use tray::{TrayService, TrayServiceEvent};
+pub use kani_shell::services::qsmenu::{
+    QsMenuBridge, QsMenuButtonType, QsMenuEntryData, QsMenuModel,
+};
 pub use value::{PropMap, PropValue};

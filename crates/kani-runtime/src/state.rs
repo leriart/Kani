@@ -183,6 +183,16 @@ pub struct RuntimeConfig {
     /// Persistent QML AST disk cache configuration (disabled by default;
     /// use [`RuntimeConfig::with_qml_cache`] or enable from the CLI).
     pub qml_cache: QmlCacheConfig,
+    /// Explicit D-Bus address for live desktop service backends (`session`,
+    /// `system`, or a private `unix:path=...` address). `None` keeps all
+    /// services in their safe in-memory offline mode.
+    pub service_bus_address: Option<String>,
+    /// Polling interval for the live D-Bus worker.
+    pub service_poll_interval_ms: u64,
+    /// Injectable `pw-dump` JSON snapshot used for PipeWire state tests.
+    pub pipewire_dump: Option<String>,
+    /// Optional greetd Unix socket path (offline when absent).
+    pub greetd_socket: Option<PathBuf>,
 }
 
 impl Default for RuntimeConfig {
@@ -203,6 +213,10 @@ impl Default for RuntimeConfig {
             clipboard_text: String::new(),
             strict: false,
             qml_cache: QmlCacheConfig::default(),
+            service_bus_address: None,
+            service_poll_interval_ms: 250,
+            pipewire_dump: None,
+            greetd_socket: None,
         }
     }
 }
@@ -266,6 +280,32 @@ impl RuntimeConfig {
         self.qml_cache = cache;
         self
     }
+
+    /// Enables live D-Bus service backends against an explicit address (use a
+    /// private `dbus-daemon` address in tests; `session`/`system` opt into the
+    /// live desktop buses).
+    pub fn with_service_bus_address(mut self, address: impl Into<String>) -> Self {
+        self.service_bus_address = Some(address.into());
+        self
+    }
+
+    pub fn with_service_poll_interval_ms(mut self, ms: u64) -> Self {
+        self.service_poll_interval_ms = ms.max(20);
+        self
+    }
+
+    /// Injects a `pw-dump` JSON document for the PipeWire model without
+    /// spawning `pw-dump`.
+    pub fn with_pipewire_dump(mut self, dump: impl Into<String>) -> Self {
+        self.pipewire_dump = Some(dump.into());
+        self
+    }
+
+    /// Enables the greetd client against an explicit Unix socket path.
+    pub fn with_greetd_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.greetd_socket = Some(path.into());
+        self
+    }
 }
 
 /// Standard XDG icon theme search directories.
@@ -305,6 +345,7 @@ pub(crate) struct RuntimeState {
     pub config: RuntimeConfig,
     pub screens: Vec<Screen>,
     pub clipboard: String,
+    pub clipboard_history: Vec<String>,
     pub exec_log: Vec<Vec<String>>,
     pub process_log: Vec<Vec<String>>,
     pub files: BTreeMap<String, Vec<u8>>,
@@ -315,6 +356,7 @@ pub(crate) struct RuntimeState {
     pub media: HashMap<ObjectId, MediaEntry>,
     pub media_last_clock_ms: f64,
     pub media_has_clock: bool,
+    pub services: crate::services::ServiceRuntimeState,
 }
 
 #[derive(Debug, Clone)]
@@ -346,6 +388,7 @@ impl RuntimeState {
             config,
             screens,
             clipboard,
+            clipboard_history: Vec::new(),
             exec_log: Vec::new(),
             process_log: Vec::new(),
             files,
@@ -355,6 +398,7 @@ impl RuntimeState {
             media: HashMap::new(),
             media_last_clock_ms: 0.0,
             media_has_clock: false,
+            services: crate::services::ServiceRuntimeState::default(),
         }
     }
 

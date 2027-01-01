@@ -142,6 +142,11 @@ impl NotificationHandler {
         self.server.invoke_action(id, action)
     }
 
+    /// Invokes an inline reply action with the supplied text.
+    pub fn invoke_reply(&mut self, id: u32, reply: &str) -> bool {
+        self.server.invoke_reply(id, reply)
+    }
+
     /// Generates and records the XDG activation token signal for a live
     /// notification.
     pub fn emit_activation_token(&mut self, id: u32) -> Option<String> {
@@ -566,6 +571,24 @@ impl NotificationDaemon {
         Ok(invoked)
     }
 
+    /// Invokes the inline-reply action with a reply payload.
+    pub async fn invoke_reply(&self, id: u32, reply: &str) -> Result<bool> {
+        let (invoked, events) = {
+            let mut handler = self
+                .handler
+                .lock()
+                .expect("notification handler lock poisoned");
+            let invoked = handler.invoke_reply(id, reply);
+            let events = handler.drain_events();
+            (invoked, events)
+        };
+        if !events.is_empty() {
+            let emitter = self.emitter()?;
+            emit_events(&emitter, events).await?;
+        }
+        Ok(invoked)
+    }
+
     /// Emits the `ActivationToken` signal for a live notification.
     pub async fn emit_activation_token(&self, id: u32) -> Result<Option<String>> {
         let (token, events) = {
@@ -800,4 +823,55 @@ mod tests {
         );
         assert_eq!(request.expire_timeout, -1);
     }
+    #[test]
+    fn inline_reply_hints_and_close_reasons_are_preserved() {
+        let mut handler = NotificationHandler::new(false);
+        let mut req = request("replyable");
+        req.actions = vec![("inline-reply".into(), "Reply".into())];
+        req.hints.insert("desktop-entry".into(), VariantValue::String("mail".into()));
+        req.hints.insert("image-path".into(), VariantValue::String("file:///icon.png".into()));
+        req.hints.insert("category".into(), VariantValue::String("email".into()));
+        req.hints.insert(
+            "inline-reply-placeholder".into(),
+            VariantValue::String("Type a reply".into()),
+        );
+        req.expire_timeout = 50;
+        let id = handler.notify(req, 1000);
+        let record = handler.get(id).unwrap();
+        assert_eq!(record.desktop_entry, "mail");
+        assert_eq!(record.image, "file:///icon.png");
+        assert_eq!(record.category, "email");
+        assert_eq!(record.inline_reply_placeholder, "Type a reply");
+        assert!(record.has_inline_reply);
+        assert_eq!(record.inline_reply_action(), Some("inline-reply"));
+        assert_eq!(record.default_action(), None);
+        assert_eq!(record.urgency, kani_shell::services::notifications::Urgency::Normal);
+
+        assert!(handler.invoke_reply(id, "hello back"));
+        assert_eq!(
+            handler.get(id).unwrap().hint_str("inline-reply-text"),
+            Some("hello back")
+        );
+        let events = handler.drain_events();
+        assert_eq!(
+            events,
+            vec![NotificationEvent::ActionInvoked {
+                id,
+                action: "inline-reply".into()
+            }]
+        );
+        assert_eq!(handler.expire(1049), Vec::<u32>::new());
+        assert_eq!(handler.expire(1050), vec![id]);
+        assert_eq!(
+            handler.drain_events(),
+            vec![NotificationEvent::Closed {
+                id,
+                reason: CloseReason::Expired
+            }]
+        );
+        assert_eq!(CloseReason::ClosedByCall.as_u32(), 3);
+        assert_eq!(CloseReason::Undefined.as_u32(), 4);
+        assert!(!handler.invoke_reply(999, "missing"));
+    }
+
 }

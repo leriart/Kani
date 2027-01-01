@@ -397,6 +397,19 @@ impl RawLevelSource {
         true
     }
 
+    /// Applies already-normalized levels from an external parser (for
+    /// example the process adapter's reader thread) and updates peak/frame
+    /// count.
+    pub fn feed_normalized(&mut self, levels: &[f32], frame_count: i64) -> bool {
+        if levels.is_empty() {
+            return false;
+        }
+        self.peak = levels.iter().fold(0.0f32, |m, v| m.max(*v)) as f64;
+        self.frame_count = self.frame_count.max(frame_count);
+        self.levels = levels.to_vec();
+        true
+    }
+
     /// Handles child exit, clearing levels like the Qt wrapper.
     pub fn child_exited(&mut self) {
         self.stop_child();
