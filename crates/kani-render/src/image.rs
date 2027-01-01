@@ -1088,6 +1088,10 @@ fn decode_svg_text(
             color: c.with_alpha(c.a * opacity * stroke_opacity),
             cap: LineCap::Flat,
             join: LineJoin::Miter,
+            miter_limit: 4.0,
+            dash: [0.0; 32],
+            dash_len: 0,
+            dash_offset: 0.0,
         });
         let mut paths: Vec<ShapePath> = Vec::new();
         match name.as_str() {
