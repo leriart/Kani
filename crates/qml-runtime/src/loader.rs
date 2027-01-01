@@ -26,53 +26,29 @@ pub(crate) struct ImportContext {
     /// Shell root used for `root:` imports and sources.
     pub shell_root: Option<PathBuf>,
     /// Directory imports with optional `as` qualifier.
-    pub dirs: Vec<(Option<String>, PathBuf)>,
+    pub dirs: Rc<Vec<(Option<String>, PathBuf)>>,
     /// Imported single QML files keyed by type name.
-    pub files: HashMap<String, PathBuf>,
+    pub files: Rc<HashMap<String, PathBuf>>,
     /// Imported JavaScript libraries keyed by namespace alias.
-    pub scripts: HashMap<String, PathBuf>,
+    pub scripts: Rc<HashMap<String, PathBuf>>,
     /// Module URI imports keyed by qualifier (for qualified type names).
-    pub modules: HashMap<String, String>,
+    pub modules: Rc<HashMap<String, String>>,
 }
 
 impl ImportContext {
-    pub fn resolve_component(&self, type_name: &str) -> Option<PathBuf> {
-        if let Some((qualifier, name)) = type_name.rsplit_once('.') {
-            if let Some(path) = self.files.get(type_name) {
-                return Some(path.clone());
-            }
-            for (qual, dir) in &self.dirs {
-                if qual.as_deref() == Some(qualifier) {
-                    if let Some(path) = find_component_in_dir(dir, name) {
-                        return Some(path);
-                    }
-                }
-            }
-            return None;
-        }
-        if let Some(path) = self.files.get(type_name) {
-            return Some(path.clone());
-        }
-        for (qual, dir) in &self.dirs {
-            if qual.is_none() {
-                if let Some(path) = find_component_in_dir(dir, type_name) {
-                    return Some(path);
-                }
-            }
-        }
-        // QML implicitly imports the directory of the declaring component;
-        // resolve siblings on demand without eagerly loading every singleton.
-        if let Some(base_dir) = &self.base_dir {
-            if let Some(path) = find_component_in_dir(base_dir, type_name) {
-                return Some(std::fs::canonicalize(&path).unwrap_or(path));
-            }
-        }
-        None
-    }
-
     pub fn resolve_source(&self, source: &str) -> PathBuf {
         resolve_import_path(source, self.base_dir.as_deref(), self.shell_root.as_deref())
     }
+}
+
+/// Cached component lookup state for one imported directory. The qmldir file
+/// is parsed once and both positive and negative type lookups are memoized so
+/// instantiating a built-in child does not re-read every directory qmldir.
+#[derive(Debug, Default)]
+pub(crate) struct DirComponentCache {
+    qmldir_loaded: bool,
+    qmldir_paths: HashMap<String, PathBuf>,
+    resolved: HashMap<String, Option<PathBuf>>,
 }
 
 fn script_is_pragma_library(source: &str) -> bool {
@@ -106,6 +82,16 @@ fn script_is_pragma_library(source: &str) -> bool {
         return trimmed == ".pragma library";
     }
     false
+}
+
+/// In-memory parsed-document cache entry keyed by canonical path. The
+/// metadata fingerprint invalidates the entry if the file changes during the
+/// engine's lifetime.
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedDocumentCache {
+    pub document: Rc<Document>,
+    pub modified: Option<std::time::SystemTime>,
+    pub len: u64,
 }
 
 /// Parsed pieces of an imported JavaScript module, cached by source path so
@@ -157,39 +143,150 @@ fn resolve_import_path(uri: &str, base_dir: Option<&Path>, shell_root: Option<&P
     std::fs::canonicalize(&path).unwrap_or(path)
 }
 
-fn find_component_in_dir(dir: &Path, type_name: &str) -> Option<PathBuf> {
+impl Engine {
+    /// Resolve a custom QML component name against an import context using
+    /// per-directory qmldir/lookup caches. Built-in types fall through in O(1)
+    /// after one memoized negative lookup per directory.
+    pub(crate) fn resolve_component_in_imports(
+        &mut self,
+        imports: &ImportContext,
+        type_name: &str,
+    ) -> Option<PathBuf> {
+        if let Some((qualifier, name)) = type_name.rsplit_once('.') {
+            if let Some(path) = imports.files.get(type_name) {
+                return Some(path.clone());
+            }
+            for (qual, dir) in imports.dirs.iter() {
+                if qual.as_deref() == Some(qualifier) {
+                    if let Some(path) = self.find_component_cached(dir, name) {
+                        return Some(path);
+                    }
+                }
+            }
+            return None;
+        }
+        if let Some(path) = imports.files.get(type_name) {
+            return Some(path.clone());
+        }
+        for (qual, dir) in imports.dirs.iter() {
+            if qual.is_none() {
+                if let Some(path) = self.find_component_cached(dir, type_name) {
+                    return Some(path);
+                }
+            }
+        }
+        // QML implicitly imports the directory of the declaring component;
+        // resolve siblings on demand without eagerly loading every singleton.
+        if let Some(base_dir) = &imports.base_dir {
+            if let Some(path) = self.find_component_cached(base_dir, type_name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn find_component_cached(&mut self, dir: &Path, type_name: &str) -> Option<PathBuf> {
+        let entry = self
+            .dir_components
+            .entry(dir.to_path_buf())
+            .or_insert_with(DirComponentCache::default);
+        if !entry.qmldir_loaded {
+            entry.qmldir_loaded = true;
+            let qmldir = dir.join("qmldir");
+            if let Ok(contents) = std::fs::read_to_string(&qmldir) {
+                for line in contents.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                        continue;
+                    }
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    let (declared_name, file) = if tokens.first() == Some(&"singleton") {
+                        if tokens.len() < 3 {
+                            continue;
+                        }
+                        (tokens[1], tokens[tokens.len() - 1])
+                    } else {
+                        if tokens.len() < 2 {
+                            continue;
+                        }
+                        (tokens[0], tokens[tokens.len() - 1])
+                    };
+                    if file.ends_with(".qml") {
+                        entry
+                            .qmldir_paths
+                            .entry(declared_name.to_string())
+                            .or_insert_with(|| dir.join(file));
+                    }
+                }
+            }
+        }
+        if let Some(cached) = entry.resolved.get(type_name) {
+            return cached.clone();
+        }
+        let found = entry
+            .qmldir_paths
+            .get(type_name)
+            .filter(|candidate| candidate.is_file())
+            .cloned()
+            .or_else(|| {
+                let candidate = dir.join(format!("{type_name}.qml"));
+                candidate.is_file().then_some(candidate)
+            })
+            .map(|candidate| std::fs::canonicalize(&candidate).unwrap_or(candidate));
+        entry.resolved.insert(type_name.to_string(), found.clone());
+        found
+    }
+}
+
+/// Discover singleton components declared in an unqualified import directory.
+/// Results are cached per engine so each directory is scanned at most once per
+/// load rather than for every instantiated object scope.
+fn discover_singletons_in_dir(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     let qmldir = dir.join("qmldir");
     if let Ok(contents) = std::fs::read_to_string(&qmldir) {
         for line in contents.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
-                continue;
-            }
             let tokens: Vec<&str> = line.split_whitespace().collect();
-            let (declared_name, file) = if tokens.first() == Some(&"singleton") {
-                if tokens.len() < 3 {
-                    continue;
-                }
-                (tokens[1], tokens[tokens.len() - 1])
-            } else {
-                if tokens.len() < 2 {
-                    continue;
-                }
-                (tokens[0], tokens[tokens.len() - 1])
-            };
-            if declared_name == type_name && file.ends_with(".qml") {
-                let candidate = dir.join(file);
-                if candidate.is_file() {
-                    return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            if tokens.first() == Some(&"singleton") && tokens.len() >= 3 {
+                let file = tokens[tokens.len() - 1];
+                let path = dir.join(file);
+                if path.is_file() {
+                    candidates.push((
+                        tokens[1].to_string(),
+                        std::fs::canonicalize(&path).unwrap_or(path),
+                    ));
                 }
             }
         }
     }
-    let candidate = dir.join(format!("{type_name}.qml"));
-    if candidate.is_file() {
-        return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("qml") {
+                continue;
+            }
+            let Ok(contents) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let is_singleton = contents.lines().any(|line| {
+                line.trim_start().starts_with("pragma Singleton")
+                    || line.trim_start().starts_with("//@ pragma Singleton")
+            });
+            if !is_singleton {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let name = stem.to_string();
+            if candidates.iter().any(|(existing, _)| *existing == name) {
+                continue;
+            }
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            candidates.push((name, path));
+        }
     }
-    None
+    candidates
 }
 
 pub(crate) fn build_import_context(
@@ -211,7 +308,7 @@ pub(crate) fn build_import_context(
                 .is_some_and(|ext| matches!(ext, "js" | "mjs"));
             if is_script {
                 if let Some(qualifier) = &import.qualifier {
-                    context.scripts.insert(qualifier.clone(), path);
+                    Rc::make_mut(&mut context.scripts).insert(qualifier.clone(), path);
                 }
             } else if path
                 .extension()
@@ -219,14 +316,13 @@ pub(crate) fn build_import_context(
                 .is_some_and(|ext| ext == "qml")
             {
                 if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
-                    context.files.insert(stem.to_string(), path);
+                    Rc::make_mut(&mut context.files).insert(stem.to_string(), path);
                 }
             } else {
-                context.dirs.push((import.qualifier.clone(), path));
+                Rc::make_mut(&mut context.dirs).push((import.qualifier.clone(), path));
             }
         } else if let Some(qualifier) = &import.qualifier {
-            context
-                .modules
+            Rc::make_mut(&mut context.modules)
                 .insert(qualifier.clone(), import.uri.clone());
         }
     }
@@ -1070,14 +1166,14 @@ impl Engine {
         &mut self,
         decl: &ObjectDecl,
         imports: &ImportContext,
-    ) -> Result<TypeMetadata, LoadError> {
-        if let Some(metadata) = self.types.get(&decl.type_name).cloned() {
+    ) -> Result<Rc<TypeMetadata>, LoadError> {
+        if let Some(metadata) = self.types.get_rc(&decl.type_name) {
             return Ok(metadata);
         }
         if let Some((qualifier, rest)) = decl.type_name.rsplit_once('.') {
             let module_matches = imports.modules.contains_key(qualifier);
             if module_matches || matches!(qualifier, "QtQuick" | "QtQml" | "Quickshell") {
-                if let Some(metadata) = self.types.get(rest).cloned() {
+                if let Some(metadata) = self.types.get_rc(rest) {
                     return Ok(metadata);
                 }
             }
@@ -1098,7 +1194,7 @@ impl Engine {
             )
             .with_line(decl.line),
         );
-        Ok(TypeMetadata::new(decl.type_name.clone()))
+        Ok(Rc::new(TypeMetadata::new(decl.type_name.clone())))
     }
 
     fn initialize_object(
@@ -1221,7 +1317,7 @@ impl Engine {
             }
         }
         if base.is_none() {
-            if let Some(path) = imports.resolve_component(&decl.type_name) {
+            if let Some(path) = self.resolve_component_in_imports(&imports, &decl.type_name) {
                 let child =
                     self.instantiate_file_component_with_scope(&path, parent, lexical_parent)?;
                 let is_singleton = self.singletons.get(&path).copied() == Some(child)
@@ -1298,7 +1394,7 @@ impl Engine {
                     return Ok(child);
                 }
             }
-            if let Some(path) = imports.resolve_component(&decl.type_name) {
+            if let Some(path) = self.resolve_component_in_imports(&imports, &decl.type_name) {
                 let child =
                     self.instantiate_file_component_with_scope(&path, parent, lexical_parent)?;
                 if let Some(scope) = lexical_parent {
@@ -1389,7 +1485,9 @@ impl Engine {
         let custom_inline = lexical_parent
             .and_then(|scope| self.lookup_inline_component(scope, &decl.type_name))
             .is_some();
-        let custom_file = imports.resolve_component(&decl.type_name).is_some();
+        let custom_file = self
+            .resolve_component_in_imports(&imports, &decl.type_name)
+            .is_some();
         if custom_inline || custom_file {
             let object = match origin {
                 AsyncRootOrigin::File => {
@@ -1513,8 +1611,8 @@ impl Engine {
         scope_object: ObjectId,
         imports: &ImportContext,
     ) -> Result<(), LoadError> {
-        for (alias, path) in &imports.scripts {
-            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        for (alias, path) in imports.scripts.iter() {
+            let canonical = self.canonical_path(path);
             let template = if let Some(template) = self.script_templates.get(&canonical) {
                 Rc::clone(template)
             } else {
@@ -1529,6 +1627,7 @@ impl Engine {
                     constants: parse_script_constants(&source),
                     iifes: parse_script_iifes(&source),
                 });
+                self.load_stats.script_templates_parsed += 1;
                 self.script_templates
                     .insert(canonical.clone(), Rc::clone(&template));
                 template
@@ -1602,56 +1701,41 @@ impl Engine {
         scope: ScopeId,
         imports: &ImportContext,
     ) -> Result<(), LoadError> {
+        if !imports.dirs.iter().any(|(qualifier, _)| qualifier.is_none()) {
+            return Ok(());
+        }
         let mut candidates: Vec<(String, PathBuf)> = Vec::new();
-        for (qualifier, dir) in &imports.dirs {
-            if qualifier.is_some() {
-                continue;
-            }
-            let qmldir = dir.join("qmldir");
-            if let Ok(contents) = std::fs::read_to_string(&qmldir) {
-                for line in contents.lines() {
-                    let tokens: Vec<&str> = line.split_whitespace().collect();
-                    if tokens.first() == Some(&"singleton") && tokens.len() >= 3 {
-                        let file = tokens[tokens.len() - 1];
-                        let path = dir.join(file);
-                        if path.is_file() {
-                            candidates.push((
-                                tokens[1].to_string(),
-                                std::fs::canonicalize(&path).unwrap_or(path),
-                            ));
-                        }
-                    }
-                }
-            }
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|ext| ext.to_str()) != Some("qml") {
-                        continue;
-                    }
-                    let Ok(contents) = std::fs::read_to_string(&path) else {
-                        continue;
-                    };
-                    let is_singleton = contents.lines().any(|line| {
-                        line.trim_start().starts_with("pragma Singleton")
-                            || line.trim_start().starts_with("//@ pragma Singleton")
-                    });
-                    if !is_singleton {
-                        continue;
-                    }
-                    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                        continue;
-                    };
-                    let name = stem.to_string();
-                    if candidates.iter().any(|(existing, _)| *existing == name) {
-                        continue;
-                    }
-                    let path = std::fs::canonicalize(&path).unwrap_or(path);
-                    candidates.push((name, path));
-                }
-            }
+        let dirs: Vec<PathBuf> = imports
+            .dirs
+            .iter()
+            .filter(|(qualifier, _)| qualifier.is_none())
+            .map(|(_, dir)| dir.clone())
+            .collect();
+        for dir in dirs {
+            let found = if let Some(cached) = self.singleton_candidates.get(&dir) {
+                Rc::clone(cached)
+            } else {
+                let discovered = Rc::new(discover_singletons_in_dir(&dir));
+                self.load_stats.singleton_dir_scans += 1;
+                self.load_stats.singleton_candidates += discovered.len() as u64;
+                self.singleton_candidates
+                    .insert(dir.clone(), Rc::clone(&discovered));
+                discovered
+            };
+            candidates.extend(found.iter().cloned());
         }
         for (name, path) in candidates {
+            // Once a singleton has been validated and instantiated, later
+            // scopes only need to bind its identifier; avoid reparsing and
+            // re-canonicalizing the same file for every object.
+            if let Some(existing) = self.singletons.get(&path).copied() {
+                if self.objects.contains_key(&existing) {
+                    if let Some(scope_data) = self.scopes.get_mut(&scope) {
+                        scope_data.ids.insert(name, existing);
+                    }
+                    continue;
+                }
+            }
             if self.loading_singletons.contains(&path) {
                 continue;
             }
@@ -1659,6 +1743,7 @@ impl Engine {
             if !document.is_singleton() {
                 continue;
             }
+            self.load_stats.singleton_instances += 1;
             let object = self.instantiate_file_component(&path, None)?;
             if let Some(scope_data) = self.scopes.get_mut(&scope) {
                 scope_data.ids.insert(name, object);
@@ -1667,9 +1752,9 @@ impl Engine {
         Ok(())
     }
 
-    fn resolve_file_component(&self, scope: ScopeId, type_name: &str) -> Option<PathBuf> {
-        let imports = self.scope_imports.get(&scope)?;
-        imports.resolve_component(type_name)
+    fn resolve_file_component(&mut self, scope: ScopeId, type_name: &str) -> Option<PathBuf> {
+        let imports = self.scope_imports.get(&scope).cloned()?;
+        self.resolve_component_in_imports(&imports, type_name)
     }
 
     pub(crate) fn instantiate_file_component(
@@ -1686,7 +1771,7 @@ impl Engine {
         parent: Option<ObjectId>,
         lexical_parent: Option<ScopeId>,
     ) -> Result<ObjectId, LoadError> {
-        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path = self.canonical_path(path);
         let document = self.parse_qml_file(&path)?;
         let singleton = document.is_singleton();
         if singleton {
@@ -1702,6 +1787,7 @@ impl Engine {
                 });
             }
         }
+        self.load_stats.component_instances += 1;
         let base_dir = path.parent().map(Path::to_path_buf);
         let imports = build_import_context(&document.imports, base_dir, self.shell_root.clone());
         let object = self.instantiate_root_decl(

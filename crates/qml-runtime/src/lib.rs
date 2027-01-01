@@ -47,6 +47,7 @@ pub use cache::{
 };
 pub use engine::{
     Engine, EngineConfig, KeyEvent, NativeDestroyHook, NativeFactory, NativeFlushHook, NativeFunction,
+    QmlLoadStats,
     NativeGlobalDestroyHook, NativeMethod, NativePropertyListener, NativeSignalHook,
     KEY_BACKSPACE, KEY_BACKTAB, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_HOME,
     KEY_LEFT, KEY_RETURN, KEY_RIGHT, KEY_SPACE, KEY_TAB, KEY_UP,

@@ -548,7 +548,7 @@ impl Engine {
                 job.phase = Some(AsyncLoaderPhase::Instantiate {
                     root: None,
                     tasks: vec![AsyncTask::Root {
-                        decl: document.root,
+                        decl: document.root.clone(),
                         parent: loader,
                         lexical_parent: None,
                         imports,

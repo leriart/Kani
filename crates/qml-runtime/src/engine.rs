@@ -344,6 +344,32 @@ struct ModelSpec {
     roles: BTreeMap<String, QmlValue>,
 }
 
+/// Cumulative document/component load counters for startup profiling and
+/// regression tests. Counters are deterministic for a given tree and engine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QmlLoadStats {
+    /// QML documents actually parsed with `qml_syntax`.
+    pub parsed_documents: u64,
+    /// Documents parsed by parallel preloading before being requested.
+    pub preloaded_documents: u64,
+    /// Parsed-document template hits served without parsing or disk reads.
+    pub parse_cache_hits: u64,
+    /// Source files read from disk (cache hits and misses).
+    pub files_read: u64,
+    /// Import directories scanned for singleton declarations.
+    pub singleton_dir_scans: u64,
+    /// Singleton component candidates discovered in scanned directories.
+    pub singleton_candidates: u64,
+    /// Singleton components newly instantiated.
+    pub singleton_instances: u64,
+    /// File-based component instances created (including singletons).
+    pub component_instances: u64,
+    /// JavaScript module templates parsed from source.
+    pub script_templates_parsed: u64,
+    /// Binding evaluations performed during flush.
+    pub binding_evaluations: u64,
+}
+
 /// Headless QML runtime.
 pub struct Engine {
     pub(crate) config: EngineConfig,
@@ -386,6 +412,11 @@ pub struct Engine {
     pub(crate) library_scripts: FastMap<PathBuf, ObjectId>,
     pub(crate) script_templates: FastMap<PathBuf, Rc<crate::loader::ScriptTemplate>>,
     pub(crate) loading_singletons: HashSet<PathBuf>,
+    pub(crate) parsed_documents: FastMap<PathBuf, crate::loader::ParsedDocumentCache>,
+    pub(crate) singleton_candidates: FastMap<PathBuf, Rc<Vec<(String, PathBuf)>>>,
+    pub(crate) dir_components: FastMap<PathBuf, crate::loader::DirComponentCache>,
+    pub(crate) canonical_paths: FastMap<PathBuf, PathBuf>,
+    pub(crate) load_stats: QmlLoadStats,
     pub(crate) model_rows: FastMap<ObjectId, Vec<BTreeMap<String, QmlValue>>>,
     pub(crate) list_model_roles: FastMap<ObjectId, Vec<String>>,
     pub(crate) container_instances: FastMap<ObjectId, Vec<ObjectId>>,
@@ -513,6 +544,11 @@ impl Engine {
             library_scripts: FastMap::default(),
             script_templates: FastMap::default(),
             loading_singletons: HashSet::new(),
+            parsed_documents: FastMap::default(),
+            singleton_candidates: FastMap::default(),
+            dir_components: FastMap::default(),
+            canonical_paths: FastMap::default(),
+            load_stats: QmlLoadStats::default(),
             model_rows: FastMap::default(),
             list_model_roles: FastMap::default(),
             container_instances: FastMap::default(),
@@ -571,6 +607,17 @@ impl Engine {
 
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// Cumulative parse/singleton/component/binding counters since engine
+    /// creation (or the last call to [`Engine::reset_load_stats`]).
+    pub fn load_stats(&self) -> &QmlLoadStats {
+        &self.load_stats
+    }
+
+    /// Reset startup/load counters without changing loaded state.
+    pub fn reset_load_stats(&mut self) {
+        self.load_stats = QmlLoadStats::default();
     }
 
     /// Current per-flush/tick work-unit budget for asynchronous loaders.
@@ -872,6 +919,120 @@ impl Engine {
         result
     }
 
+    /// Parse a set of QML files in parallel into the in-memory document
+    /// template cache using scoped std threads. Pure parsing only runs on
+    /// worker threads and results are committed in sorted path order, so the
+    /// cache contents and subsequent load behavior are deterministic. Returns
+    /// the number of newly preloaded documents.
+    ///
+    /// The persistent disk cache is left untouched; when it is enabled this
+    /// is a no-op so disk-cache hit/miss accounting and writes are unchanged.
+    pub fn preload_qml_files<I, P>(&mut self, paths: I) -> usize
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        if self.qml_cache.is_some() {
+            return 0;
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        for path in paths {
+            let canonical = self.canonical_path(path.as_ref());
+            unique.insert(canonical);
+        }
+        let mut pending: Vec<PathBuf> = Vec::new();
+        for canonical in unique {
+            let metadata = std::fs::metadata(&canonical).ok();
+            let fingerprint = metadata
+                .as_ref()
+                .map(|meta| (meta.modified().ok(), meta.len()));
+            if let Some(cached) = self.parsed_documents.get(&canonical) {
+                if fingerprint.is_some()
+                    && cached.modified == fingerprint.and_then(|value| value.0)
+                    && cached.len == fingerprint.map(|value| value.1).unwrap_or(0)
+                {
+                    continue;
+                }
+            }
+            pending.push(canonical);
+        }
+        if pending.is_empty() {
+            return 0;
+        }
+        let parallelism = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(pending.len());
+        type PreloadResult = (PathBuf, Option<std::time::SystemTime>, u64, Document);
+        let parsed: Vec<PreloadResult> = if parallelism <= 1 {
+            pending
+                .iter()
+                .filter_map(|path| parse_preload_file(path))
+                .collect()
+        } else {
+            let chunk_size = pending.len().div_ceil(parallelism);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in pending.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .filter_map(|path| parse_preload_file(path))
+                            .collect::<Vec<PreloadResult>>()
+                    }));
+                }
+                let mut results = Vec::new();
+                for handle in handles {
+                    if let Ok(chunk_results) = handle.join() {
+                        results.extend(chunk_results);
+                    }
+                }
+                results
+            })
+        };
+        let count = parsed.len();
+        for (path, modified, len, document) in parsed {
+            self.parsed_documents.insert(
+                path,
+                crate::loader::ParsedDocumentCache {
+                    document: Rc::new(document),
+                    modified,
+                    len,
+                },
+            );
+            self.load_stats.parsed_documents += 1;
+            self.load_stats.preloaded_documents += 1;
+        }
+        count
+    }
+
+    fn preload_import_directories(&mut self, document: &Document, base_dir: Option<&Path>) {
+        if self.qml_cache.is_some() {
+            return;
+        }
+        let imports = crate::loader::build_import_context(
+            &document.imports,
+            base_dir.map(Path::to_path_buf),
+            self.shell_root.clone(),
+        );
+        let mut files = Vec::new();
+        for (qualifier, dir) in imports.dirs.iter() {
+            if qualifier.is_some() {
+                continue;
+            }
+            collect_qml_files(dir, 0, &mut files);
+        }
+        for path in imports.files.values() {
+            files.push(path.clone());
+        }
+        files.sort();
+        files.dedup();
+        if !files.is_empty() {
+            self.preload_qml_files(files);
+        }
+    }
+
     /// Load a QML document from disk.
     pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<ObjectId, LoadError> {
         self.suppress_behaviors = true;
@@ -880,6 +1041,7 @@ impl Engine {
             let document = self.parse_qml_file(path)?;
             let parent = path.parent().map(Path::to_path_buf);
             self.shell_root = parent.clone();
+            self.preload_import_directories(&document, parent.as_deref());
             let root = self.load_document_with_dir(&document, parent)?;
             self.flush();
             Ok(root)
@@ -888,24 +1050,72 @@ impl Engine {
         result
     }
 
-    /// Parse a QML file, consulting the persistent cache when enabled.
-    pub(crate) fn parse_qml_file(&mut self, path: &Path) -> Result<Document, LoadError> {
-        let source = std::fs::read_to_string(path).map_err(|error| LoadError::Io {
+    /// Return the canonical form of `path`, memoized for the engine lifetime.
+    pub(crate) fn canonical_path(&mut self, path: &Path) -> PathBuf {
+        if let Some(cached) = self.canonical_paths.get(path) {
+            return cached.clone();
+        }
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.canonical_paths
+            .insert(path.to_path_buf(), canonical.clone());
+        canonical
+    }
+
+    /// Parse a QML file, reusing the engine's in-memory parsed document
+    /// template when the file metadata is unchanged. The persistent disk cache
+    /// is still consulted on a first load (or after a file change).
+    pub(crate) fn parse_qml_file(&mut self, path: &Path) -> Result<Rc<Document>, LoadError> {
+        let canonical = self.canonical_path(path);
+        let metadata = std::fs::metadata(&canonical).ok();
+        let fingerprint = metadata.as_ref().map(|meta| (meta.modified().ok(), meta.len()));
+        if let Some(cached) = self.parsed_documents.get(&canonical) {
+            if fingerprint.is_some()
+                && cached.modified == fingerprint.and_then(|value| value.0)
+                && cached.len == fingerprint.map(|value| value.1).unwrap_or(0)
+            {
+                if let Some(cache) = self.qml_cache.as_mut() {
+                    cache.record_memory_hit();
+                }
+                self.load_stats.parse_cache_hits += 1;
+                return Ok(Rc::clone(&cached.document));
+            }
+        }
+        self.load_stats.files_read += 1;
+        let source = std::fs::read_to_string(&canonical).map_err(|error| LoadError::Io {
             path: path.display().to_string(),
             message: error.to_string(),
         })?;
         if self.qml_cache.is_some() {
             if let Some(cache) = self.qml_cache.as_mut() {
                 if let Some(document) = cache.load(path, source.as_bytes()) {
+                    let document = Rc::new(document);
+                    self.parsed_documents.insert(
+                        canonical,
+                        crate::loader::ParsedDocumentCache {
+                            document: Rc::clone(&document),
+                            modified: fingerprint.and_then(|value| value.0),
+                            len: fingerprint.map(|value| value.1).unwrap_or(source.len() as u64),
+                        },
+                    );
                     return Ok(document);
                 }
             }
         }
         let document = parse_str(&source).map_err(LoadError::from_syntax)?;
+        self.load_stats.parsed_documents += 1;
         if let Some(cache) = self.qml_cache.as_mut() {
             cache.record_parse();
             cache.store(path, source.as_bytes(), &document);
         }
+        let document = Rc::new(document);
+        self.parsed_documents.insert(
+            canonical,
+            crate::loader::ParsedDocumentCache {
+                document: Rc::clone(&document),
+                modified: fingerprint.and_then(|value| value.0),
+                len: fingerprint.map(|value| value.1).unwrap_or(source.len() as u64),
+            },
+        );
         Ok(document)
     }
 
@@ -1296,21 +1506,20 @@ impl Engine {
         if let Some(group) = self.group_objects.get(&(owner, prefix.to_string())) {
             return *group;
         }
-        let metadata = if prefix == "anchors" {
+        let metadata: Rc<TypeMetadata> = if prefix == "anchors" {
             self.types
-                .get("Anchors")
-                .cloned()
-                .unwrap_or_else(|| TypeMetadata::new("Anchors").with_builtin(BuiltinKind::Anchors))
-        } else if let Some(metadata) = self.types.get(prefix).cloned() {
+                .get_rc("Anchors")
+                .unwrap_or_else(|| Rc::new(TypeMetadata::new("Anchors").with_builtin(BuiltinKind::Anchors)))
+        } else if let Some(metadata) = self.types.get_rc(prefix) {
             metadata
         } else if prefix == "easing" {
-            TypeMetadata::new("Easing")
+            Rc::new(TypeMetadata::new("Easing")
                 .with_property("type", PropertyKind::Var, QmlValue::Number(0.0))
                 .with_property("amplitude", PropertyKind::Real, QmlValue::Number(1.0))
                 .with_property("period", PropertyKind::Real, QmlValue::Number(0.4))
-                .with_property("overshoot", PropertyKind::Real, QmlValue::Number(1.70158))
+                .with_property("overshoot", PropertyKind::Real, QmlValue::Number(1.70158)))
         } else if prefix == "font" {
-            TypeMetadata::new("Font")
+            Rc::new(TypeMetadata::new("Font")
                 .with_property("family", PropertyKind::String, QmlValue::String("sans-serif".into()))
                 .with_property("pixelSize", PropertyKind::Real, QmlValue::Number(16.0))
                 .with_property("pointSize", PropertyKind::Real, QmlValue::Number(-1.0))
@@ -1321,13 +1530,13 @@ impl Engine {
                 .with_property("letterSpacing", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("wordSpacing", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("underline", PropertyKind::Bool, QmlValue::Bool(false))
-                .with_property("strikeout", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("strikeout", PropertyKind::Bool, QmlValue::Bool(false)))
         } else if prefix == "border" {
-            TypeMetadata::new("Border")
+            Rc::new(TypeMetadata::new("Border")
                 .with_property("width", PropertyKind::Real, QmlValue::Number(0.0))
-                .with_property("color", PropertyKind::String, QmlValue::String("black".into()))
+                .with_property("color", PropertyKind::String, QmlValue::String("black".into())))
         } else {
-            TypeMetadata::new(prefix)
+            Rc::new(TypeMetadata::new(prefix))
         };
         let scope = self
             .objects
@@ -2929,6 +3138,7 @@ impl Engine {
         let Some(binding) = self.bindings.get(&bid).cloned() else {
             return;
         };
+        self.load_stats.binding_evaluations += 1;
         if binding.disabled {
             return;
         }
@@ -6399,7 +6609,7 @@ impl JsHost for Engine {
             scope_cursor = scope_data.parent;
         }
         if let Some(imports) = self.scope_imports.get(&scope).cloned() {
-            if let Some(path) = imports.resolve_component(name) {
+            if let Some(path) = self.resolve_component_in_imports(&imports, name) {
                 if !self.loading_singletons.contains(&path) {
                     if let Ok(document) = self.parse_qml_file(&path) {
                         if document.is_singleton() {
@@ -9123,6 +9333,45 @@ impl Engine {
                 Some(Ok(QmlValue::Object(result)))
             }
             _ => None,
+        }
+    }
+}
+
+fn parse_preload_file(
+    path: &Path,
+) -> Option<(PathBuf, Option<std::time::SystemTime>, u64, Document)> {
+    let metadata = std::fs::metadata(path).ok();
+    let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
+    let len_hint = metadata.as_ref().map(|meta| meta.len());
+    let source = std::fs::read_to_string(path).ok()?;
+    let document = parse_str(&source).ok()?;
+    Some((
+        path.to_path_buf(),
+        modified,
+        len_hint.unwrap_or(source.len() as u64),
+        document,
+    ))
+}
+
+fn collect_qml_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Ok(file_type) = std::fs::metadata(&path).map(|meta| meta.file_type()) else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_qml_files(&path, depth + 1, out);
+        } else if file_type.is_file()
+            && path.extension().and_then(|ext| ext.to_str()) == Some("qml")
+        {
+            out.push(path);
         }
     }
 }

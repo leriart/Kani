@@ -184,6 +184,12 @@ impl QmlDiskCache {
         self.stats.parses += 1;
     }
 
+    /// Record a hit served by the engine's in-memory parsed-document cache.
+    /// The disk entry was validated when the document was first cached.
+    pub fn record_memory_hit(&mut self) {
+        self.stats.hits += 1;
+    }
+
     fn directory_ready(&mut self) -> bool {
         match fs::create_dir_all(&self.dir) {
             Ok(()) => true,

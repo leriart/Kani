@@ -196,7 +196,7 @@ impl TypeMetadata {
 /// Registry of QML type metadata.
 #[derive(Debug, Clone, Default)]
 pub struct TypeRegistry {
-    types: HashMap<String, TypeMetadata>,
+    types: HashMap<String, Rc<TypeMetadata>>,
 }
 
 impl TypeRegistry {
@@ -212,11 +212,16 @@ impl TypeRegistry {
     }
 
     pub fn register(&mut self, metadata: TypeMetadata) {
-        self.types.insert(metadata.name.clone(), metadata);
+        self.types
+            .insert(metadata.name.clone(), Rc::new(metadata));
     }
 
     pub fn get(&self, name: &str) -> Option<&TypeMetadata> {
-        self.types.get(name)
+        self.types.get(name).map(|metadata| metadata.as_ref())
+    }
+
+    pub(crate) fn get_rc(&self, name: &str) -> Option<Rc<TypeMetadata>> {
+        self.types.get(name).map(Rc::clone)
     }
 
     pub fn contains(&self, name: &str) -> bool {
