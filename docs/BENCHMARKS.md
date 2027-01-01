@@ -157,7 +157,33 @@ stable textures 13 -> max 13, texture bytes 39,007,908 -> same, VRAM
 
 The binary links only system libc/libm/libgcc/vdso and no Qt.
 
-## Live Kabuto Shell comparison — Quickshell 0.3.2 vs Kani 0.1.1
+## Live Kabuto Shell comparison — Quickshell 0.3.2 vs Kani (post Fase 0–3)
+
+Post Fase 0–3 re-measurement on the same host/session (KWin Wayland,
+`WAYLAND_DISPLAY=wayland-0`, installed Kabuto config, `/home/deck/.config/
+quickshell/kabuto/shell.qml`, 193 QML files, 0 diagnostics). Kani now uses
+`KANI_TRACE_STARTUP`/`KANI_TRACE_FRAMES` spans plus `/proc/<pid>/stat`
+sampling; the Quickshell column is unchanged from the 0.1.1 run below.
+
+| Metric | Quickshell 0.3.2 C++ (fresh) | Kani (post Fase 0–3, live) |
+| --- | ---: | ---: |
+| Startup to IPC-ready | 1.214 s | **~1.6 s** (`ipc_ready` span; first frame ~3.0 s with wgpu pipeline compile) |
+| Headless Kabuto load (`KANI_HEADLESS=1`) | — | ~1.1–1.9 s to `headless_loaded` (6,664 objects, 0 diagnostics); `check` ~1.0 s / ~112 MiB |
+| CPU idle (1 core) | 32–34% | **~25–34%** (was 108%; dominated by Kabuto background timers/processes/clock ticks) |
+| RSS (steady) | 899 MiB fresh / 355 MiB long-run | ~373–382 MiB |
+| Threads | 127–130 | **20** |
+| Scene builds (steady) | — | ~12–24 ms/s (`build_ms`); the pre-fix icon-theme rescan cost ~1,400 ms/s |
+
+Key fixes behind this column: dirty-revision frame pacing (no continuous
+render), per-window scene caching, `KANI_TRACE_STARTUP` span attribution,
+linear/time-sliced stream parsing, SIMD kernels, and a process-wide shared
+icon-theme index (each `IconImage` lookup previously rescanned every XDG
+icon directory, ~1 s per scene rebuild).
+
+Remaining budget to the Fase 5 targets: idle CPU <10% (currently ~25% from
+legitimate background service/timer work), RSS <250–300 MiB, threads <20.
+
+## Live Kabuto Shell comparison — Quickshell 0.3.2 vs Kani 0.1.1 (original)
 
 Measured on the live SteamOS 3.9.10 KDE Wayland session (KWin 6.7.3, one
 Wayland display, AMD Ryzen Z1 Extreme / RADV PHOENIX, Mesa 26.2.0-devel,
