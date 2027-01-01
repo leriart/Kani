@@ -179,6 +179,23 @@ pub(crate) struct TouchTrack {
     modifiers: InputModifiers,
 }
 
+#[derive(Clone, Debug)]
+struct FlickDrag {
+    root: Option<ObjectId>,
+    view: ObjectId,
+    press_world: (f64, f64),
+    start_content: (f64, f64),
+    last_time: f64,
+    velocity: (f64, f64),
+}
+
+#[derive(Clone, Debug)]
+struct FlickInertia {
+    root: Option<ObjectId>,
+    view: ObjectId,
+    velocity: (f64, f64),
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct InputState {
     pointer: (f64, f64),
@@ -190,6 +207,8 @@ pub(crate) struct InputState {
     active: Option<ActivePointer>,
     touches: BTreeMap<u64, TouchTrack>,
     last_clicks: BTreeMap<ObjectId, (f64, f64, PointerButton, f64)>,
+    flick_drag: Option<FlickDrag>,
+    flick_inertia: Option<FlickInertia>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -241,6 +260,10 @@ fn is_control_type(name: &str) -> bool {
         || is_slider_control(name)
         || is_text_input_control(name)
         || matches!(name, "ComboBox" | "ScrollBar" | "SpinBox")
+}
+
+fn is_view_type(name: &str) -> bool {
+    matches!(name, "Flickable" | "ListView" | "GridView")
 }
 
 fn is_hidden_child_type(name: &str) -> bool {
@@ -610,8 +633,23 @@ impl Engine {
             return;
         }
         let kids = self.input_children_sorted(object);
+        let view_offset = if is_view_type(&obj.type_name) {
+            (
+                self.input_number(object, "contentX", 0.0),
+                self.input_number(object, "contentY", 0.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
         for child in kids.into_iter().rev() {
-            self.input_hit_recurse(root, child, world_x, world_y, out, depth + 1);
+            self.input_hit_recurse(
+                root,
+                child,
+                world_x + view_offset.0,
+                world_y + view_offset.1,
+                out,
+                depth + 1,
+            );
         }
         if inside {
             out.push(HitItem {
@@ -679,7 +717,9 @@ impl Engine {
                 return true;
             }
         }
-        if is_control_type(type_name) && button == PointerButton::Left {
+        if (is_control_type(type_name) || is_view_type(type_name))
+            && button == PointerButton::Left
+        {
             return true;
         }
         false
@@ -710,6 +750,9 @@ impl Engine {
             if is_control_type(type_name)
                 && matches!(type_name, "Slider" | "ScrollBar" | "ComboBox" | "SpinBox")
             {
+                return Some(*hit);
+            }
+            if is_view_type(type_name) {
                 return Some(*hit);
             }
         }
@@ -1043,6 +1086,8 @@ impl Engine {
                     modifiers,
                 );
             }
+        } else if is_view_type(&type_name) {
+            self.begin_flick_drag(root, target.item, x, y);
         } else if is_control_type(&type_name) {
             self.control_press(target.item, &type_name, target.local_x, target.local_y);
         }
@@ -1445,7 +1490,10 @@ impl Engine {
         if let Some(active) = active {
             let active_root = active.root.or(root);
             let type_name = self.input_type(active.target).to_string();
-            if type_name == "MouseArea" {
+            if is_view_type(&type_name) {
+                self.flick_drag_move(active.target, x, y);
+                handled = true;
+            } else if type_name == "MouseArea" {
                 self.mouse_area_move(active.target, active_root, x, y, modifiers);
                 handled = true;
             } else {
@@ -1536,7 +1584,9 @@ impl Engine {
             .unwrap_or((active.press_local.0, active.press_local.1));
         let (width, height) = self.input_item_size(active.target);
         let inside = lx >= 0.0 && ly >= 0.0 && lx < width && ly < height;
-        if type_name == "MouseArea" {
+        if is_view_type(&type_name) {
+            self.flick_release(active.target);
+        } else if type_name == "MouseArea" {
             self.mouse_area_release(active.target, active_root, x, y, button, modifiers);
         } else if !active.handlers.is_empty() {
             for handler in &active.handlers {
@@ -1630,6 +1680,8 @@ impl Engine {
             } else if delta_y > 0.0 {
                 let _ = self.invoke(target.item, "decrementCurrentIndex", vec![]);
             }
+        } else if is_view_type(&type_name) {
+            self.flick_wheel(target.item, delta_x, delta_y);
         } else {
             for handler in self.attached_handlers(target.item) {
                 if self.input_type(handler) == "WheelHandler" {
@@ -2046,6 +2098,162 @@ impl Engine {
             _ => {
                 let _ = (parent, root);
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Flickable / ListView / GridView dragging, wheel and inertia
+    // ------------------------------------------------------------------
+
+    fn view_content_metrics(&self, view: ObjectId) -> (f64, f64, f64, f64) {
+        let (vw, vh) = self.input_item_size(view);
+        let mut cw = self.input_number(view, "contentWidth", 0.0).max(0.0);
+        let mut ch = self.input_number(view, "contentHeight", 0.0).max(0.0);
+        if cw <= 0.0 || ch <= 0.0 {
+            let mut max_x = 0.0f64;
+            let mut max_y = 0.0f64;
+            for child in self.children(view).iter().copied() {
+                let x = self.input_number(child, "x", 0.0);
+                let y = self.input_number(child, "y", 0.0);
+                let (w, h) = self.input_item_size(child);
+                max_x = max_x.max(x + w);
+                max_y = max_y.max(y + h);
+            }
+            if cw <= 0.0 {
+                cw = max_x.max(vw);
+            }
+            if ch <= 0.0 {
+                ch = max_y.max(vh);
+            }
+        }
+        (cw, ch, vw, vh)
+    }
+
+    fn set_flick_content(&mut self, view: ObjectId, x: f64, y: f64) -> (f64, f64) {
+        let (cw, ch, vw, vh) = self.view_content_metrics(view);
+        let max_x = (cw - vw).max(0.0);
+        let max_y = (ch - vh).max(0.0);
+        let x = if x.is_finite() { x.clamp(0.0, max_x) } else { 0.0 };
+        let y = if y.is_finite() { y.clamp(0.0, max_y) } else { 0.0 };
+        self.set_input_prop_f64(view, "contentX", x);
+        self.set_input_prop_f64(view, "contentY", y);
+        (x, y)
+    }
+
+    fn begin_flick_drag(&mut self, root: Option<ObjectId>, view: ObjectId, x: f64, y: f64) {
+        if !self.input_bool(view, "interactive", true) {
+            return;
+        }
+        let cx = self.input_number(view, "contentX", 0.0);
+        let cy = self.input_number(view, "contentY", 0.0);
+        self.input_state.flick_inertia = None;
+        self.input_state.flick_drag = Some(FlickDrag {
+            root,
+            view,
+            press_world: (x, y),
+            start_content: (cx, cy),
+            last_time: self.clock_ms,
+            velocity: (0.0, 0.0),
+        });
+    }
+
+    fn flick_drag_move(&mut self, view: ObjectId, x: f64, y: f64) {
+        let Some(mut drag) = self.input_state.flick_drag.take() else {
+            return;
+        };
+        if drag.view != view {
+            self.input_state.flick_drag = Some(drag);
+            return;
+        }
+        let dx = x - drag.press_world.0;
+        let dy = y - drag.press_world.1;
+        let target_x = drag.start_content.0 - dx;
+        let target_y = drag.start_content.1 - dy;
+        let (old_x, old_y) = (
+            self.input_number(view, "contentX", 0.0),
+            self.input_number(view, "contentY", 0.0),
+        );
+        let (new_x, new_y) = self.set_flick_content(view, target_x, target_y);
+        let dt = (self.clock_ms - drag.last_time).max(1.0);
+        let instant_vx = (new_x - old_x) / dt;
+        let instant_vy = (new_y - old_y) / dt;
+        drag.velocity = (
+            drag.velocity.0 * 0.5 + instant_vx * 0.5,
+            drag.velocity.1 * 0.5 + instant_vy * 0.5,
+        );
+        drag.last_time = self.clock_ms;
+        self.set_input_prop_bool(view, "moving", true);
+        self.set_input_prop_bool(view, "flicking", false);
+        self.input_state.flick_drag = Some(drag);
+    }
+
+    fn flick_release(&mut self, view: ObjectId) {
+        self.set_input_prop_bool(view, "moving", false);
+        let Some(drag) = self.input_state.flick_drag.take() else {
+            self.set_input_prop_bool(view, "flicking", false);
+            return;
+        };
+        let speed = (drag.velocity.0 * drag.velocity.0
+            + drag.velocity.1 * drag.velocity.1)
+            .sqrt();
+        if speed > 0.05 {
+            self.input_state.flick_inertia = Some(FlickInertia {
+                root: drag.root,
+                view,
+                velocity: drag.velocity,
+            });
+            self.set_input_prop_bool(view, "flicking", true);
+        } else {
+            self.input_state.flick_inertia = None;
+            self.set_input_prop_bool(view, "flicking", false);
+        }
+    }
+
+    fn flick_wheel(&mut self, view: ObjectId, delta_x: f64, delta_y: f64) {
+        let cx = self.input_number(view, "contentX", 0.0);
+        let cy = self.input_number(view, "contentY", 0.0);
+        self.set_flick_content(view, cx - delta_x, cy - delta_y);
+    }
+
+    pub(crate) fn tick_flick(&mut self, dt_ms: f64) {
+        let Some(inertia) = self.input_state.flick_inertia.clone() else {
+            return;
+        };
+        if dt_ms <= 0.0 || !self.input_alive(inertia.view) {
+            self.input_state.flick_inertia = None;
+            return;
+        }
+        let cx = self.input_number(inertia.view, "contentX", 0.0);
+        let cy = self.input_number(inertia.view, "contentY", 0.0);
+        let (cw, ch, vw, vh) = self.view_content_metrics(inertia.view);
+        let max_x = (cw - vw).max(0.0);
+        let max_y = (ch - vh).max(0.0);
+        let mut nx = cx + inertia.velocity.0 * dt_ms;
+        let mut ny = cy + inertia.velocity.1 * dt_ms;
+        let mut vx = inertia.velocity.0;
+        let mut vy = inertia.velocity.1;
+        if nx <= 0.0 || nx >= max_x {
+            nx = nx.clamp(0.0, max_x);
+            vx = 0.0;
+        }
+        if ny <= 0.0 || ny >= max_y {
+            ny = ny.clamp(0.0, max_y);
+            vy = 0.0;
+        }
+        let decay = 0.92f64.powf(dt_ms / 16.0);
+        vx *= decay;
+        vy *= decay;
+        self.set_input_prop_f64(inertia.view, "contentX", nx);
+        self.set_input_prop_f64(inertia.view, "contentY", ny);
+        if (vx * vx + vy * vy).sqrt() < 0.02 || (vx == 0.0 && vy == 0.0) {
+            self.input_state.flick_inertia = None;
+            self.set_input_prop_bool(inertia.view, "flicking", false);
+        } else {
+            self.input_state.flick_inertia = Some(FlickInertia {
+                root: inertia.root,
+                view: inertia.view,
+                velocity: (vx, vy),
+            });
         }
     }
 

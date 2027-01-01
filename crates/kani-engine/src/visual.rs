@@ -19,6 +19,8 @@ fn visual_base(metadata: TypeMetadata) -> TypeMetadata {
         .with_property("y", PropertyKind::Real, QmlValue::Number(0.0))
         .with_property("width", PropertyKind::Real, QmlValue::Number(0.0))
         .with_property("height", PropertyKind::Real, QmlValue::Number(0.0))
+        .with_property("implicitWidth", PropertyKind::Real, QmlValue::Number(0.0))
+        .with_property("implicitHeight", PropertyKind::Real, QmlValue::Number(0.0))
         .with_property("z", PropertyKind::Real, QmlValue::Number(0.0))
         .with_property("opacity", PropertyKind::Real, QmlValue::Number(1.0))
         .with_property("visible", PropertyKind::Bool, QmlValue::Bool(true))
@@ -370,6 +372,36 @@ pub fn register_visual_types(engine: &mut Engine) {
     let mouse_area = visual_base(TypeMetadata::new("MouseArea"))
         .with_property("acceptedButtons", PropertyKind::Int, QmlValue::Number(1.0));
     engine.register_type(mouse_area);
+
+    // ---- Views and flickable ---------------------------------------------
+    let flickable = visual_base(TypeMetadata::new("Flickable"))
+        .with_property("contentWidth", PropertyKind::Real, QmlValue::Number(0.0))
+        .with_property("contentHeight", PropertyKind::Real, QmlValue::Number(0.0))
+        .with_property("contentX", PropertyKind::Real, QmlValue::Number(0.0))
+        .with_property("contentY", PropertyKind::Real, QmlValue::Number(0.0))
+        .with_property("boundsBehavior", PropertyKind::Int, QmlValue::Number(0.0))
+        .with_property("flickableDirection", PropertyKind::Int, QmlValue::Number(0.0))
+        .with_property("interactive", PropertyKind::Bool, QmlValue::Bool(true))
+        .with_property("flicking", PropertyKind::Bool, QmlValue::Bool(false))
+        .with_property("moving", PropertyKind::Bool, QmlValue::Bool(false))
+        .with_property("clip", PropertyKind::Bool, QmlValue::Bool(true));
+    engine.register_type(flickable);
+    for view_type in ["ListView", "GridView"] {
+        if let Some(existing) = engine.types().get(view_type).cloned() {
+            let mut meta = existing;
+            if let Some(prop) = meta.properties.iter_mut().find(|p| p.name == "clip") {
+                prop.default = QmlValue::Bool(true);
+            } else {
+                meta.properties.push(qml_runtime::PropertyMeta {
+                    name: "clip".into(),
+                    kind: PropertyKind::Bool,
+                    default: QmlValue::Bool(true),
+                    readonly: false,
+                });
+            }
+            engine.register_type(meta);
+        }
+    }
 }
 
 /// Return a fresh lenient engine pre-populated with the visual types.
@@ -378,6 +410,8 @@ pub fn new_visual_engine() -> Engine {
     register_visual_types(&mut engine);
     kani_runtime::types::install_canvas_hooks(&mut engine);
     kani_runtime::qt_controls::install_controls(&mut engine);
+    kani_runtime::widgets::install_widget_types(&mut engine);
+    kani_runtime::widgets::install_widget_hooks_headless(&mut engine);
     kani_runtime::qt_effects::install_effect_types(&mut engine);
     kani_runtime::qt_multimedia::install_multimedia(&mut engine);
     kani_runtime::qt_kirigami::install_kirigami(&mut engine);

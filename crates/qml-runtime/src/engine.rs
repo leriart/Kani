@@ -3780,6 +3780,7 @@ impl Engine {
             0.0
         };
         self.clock_ms += dt;
+        self.tick_flick(dt);
 
         let timer_ids: Vec<ObjectId> = self
             .objects

@@ -46,12 +46,13 @@ const ITEM_PROPS: &[(&str, PropertyKind, QmlValue)] = &[
     ("children", PropertyKind::List, QmlValue::Array(Vec::new())),
 ];
 
-pub(crate) fn install_widget_types(engine: &mut Engine) {
+pub fn install_widget_types(engine: &mut Engine) {
     for type_name in [
         "WrapperItem",
         "WrapperRectangle",
         "WrapperMouseArea",
         "ClippingWrapperRectangle",
+        "ClippingWrapperRectangleInternal",
         "MarginWrapperManager",
     ] {
         mutate_type(engine, type_name, |meta| {
@@ -85,7 +86,8 @@ pub(crate) fn install_widget_types(engine: &mut Engine) {
             add_prop(meta, name, kind, default, false);
         }
     });
-    mutate_type(engine, "ClippingWrapperRectangle", |meta| {
+    for clip_type in ["ClippingWrapperRectangle", "ClippingWrapperRectangleInternal"] {
+    mutate_type(engine, clip_type, |meta| {
         for (name, kind, default) in [
             ("color", PropertyKind::Color, QmlValue::String("transparent".into())),
             ("radius", PropertyKind::Real, QmlValue::Number(0.0)),
@@ -97,6 +99,7 @@ pub(crate) fn install_widget_types(engine: &mut Engine) {
         }
         add_prop(meta, "contentItem", PropertyKind::Var, QmlValue::Null, true);
     });
+    }
     mutate_type(engine, "MarginWrapperManager", |meta| {
         add_prop(meta, "wrapper", PropertyKind::Var, QmlValue::Null, false);
         add_prop(meta, "initializedChild", PropertyKind::Var, QmlValue::Null, true);
@@ -128,6 +131,9 @@ pub(crate) fn install_widget_types(engine: &mut Engine) {
 
     // ClippingRectangle ---------------------------------------------------
     mutate_type(engine, "ClippingRectangle", |meta| {
+        for (name, kind, default) in ITEM_PROPS {
+            add_prop(meta, name, *kind, default.clone(), false);
+        }
         for (name, kind, default) in [
             ("color", PropertyKind::Color, QmlValue::String("transparent".into())),
             ("radius", PropertyKind::Real, QmlValue::Number(0.0)),
@@ -158,6 +164,9 @@ pub(crate) fn install_widget_types(engine: &mut Engine) {
 
     // IconImage / IconLabel ----------------------------------------------
     mutate_type(engine, "IconImage", |meta| {
+        for (name, kind, default) in ITEM_PROPS {
+            add_prop(meta, name, *kind, default.clone(), false);
+        }
         for (name, kind, default) in [
             ("source", PropertyKind::String, QmlValue::String(String::new())),
             ("asynchronous", PropertyKind::Bool, QmlValue::Bool(false)),
@@ -238,6 +247,15 @@ struct ClippingState {
 
 type WidgetReg = Rc<RefCell<WidgetState>>;
 
+/// Install the Quickshell.Widgets layout/clip/icon hooks with an isolated
+/// default state, for standalone engines such as the engine bridge.
+pub fn install_widget_hooks_headless(engine: &mut Engine) {
+    let shared = Rc::new(RefCell::new(crate::state::RuntimeState::new(
+        crate::state::RuntimeConfig::isolated(),
+    )));
+    register_widget_hooks(engine, shared);
+}
+
 pub(crate) fn register_widget_hooks(engine: &mut Engine, shared: SharedState) {
     let reg: WidgetReg = Rc::new(RefCell::new(WidgetState::default()));
     register_wrapper_factories(engine, reg.clone());
@@ -280,6 +298,7 @@ fn register_wrapper_factories(engine: &mut Engine, reg: WidgetReg) {
         "WrapperRectangle",
         "WrapperMouseArea",
         "ClippingWrapperRectangle",
+        "ClippingWrapperRectangleInternal",
         "MarginWrapperManager",
         "WrapperManager",
     ] {
@@ -430,7 +449,7 @@ fn register_wrapper_factories(engine: &mut Engine, reg: WidgetReg) {
 }
 
 fn register_clipping_factories(engine: &mut Engine, reg: WidgetReg) {
-    for clip_type in ["ClippingRectangle", "ClippingWrapperRectangle"] {
+    for clip_type in ["ClippingRectangle", "ClippingWrapperRectangle", "ClippingWrapperRectangleInternal"] {
     let reg = reg.clone();
     engine.register_native_factory(clip_type, move |engine, object| {
         let border = engine.create_object("border", Some(object));
@@ -676,7 +695,7 @@ fn run_widget_flush(engine: &mut Engine, reg: &WidgetReg) {
         }
         match engine.type_name(*id) {
             Some(name) if is_wrapper_type(name) => wrapper_ids.push(*id),
-            Some("ClippingRectangle") | Some("ClippingWrapperRectangle") => clip_ids.push(*id),
+            Some("ClippingRectangle") | Some("ClippingWrapperRectangle") | Some("ClippingWrapperRectangleInternal") => clip_ids.push(*id),
             Some("IconImage") => icon_images.push(*id),
             Some("IconLabel") => icon_labels.push(*id),
             _ => {}
@@ -731,6 +750,7 @@ fn is_wrapper_type(name: &str) -> bool {
             | "WrapperRectangle"
             | "WrapperMouseArea"
             | "ClippingWrapperRectangle"
+            | "ClippingWrapperRectangleInternal"
             | "MarginWrapperManager"
             | "WrapperManager"
     )
@@ -961,7 +981,7 @@ fn available_wrapper(wrapper_size: f64, implicit: f64) -> bool {
 
 fn border_extra(engine: &Engine, wrapper: ObjectId, type_name: &str, reg: &WidgetReg) -> f64 {
     match type_name {
-        "WrapperRectangle" | "ClippingWrapperRectangle" => {
+        "WrapperRectangle" | "ClippingWrapperRectangle" | "ClippingWrapperRectangleInternal" => {
             if !get_bool(engine, wrapper, "contentInsideBorder").unwrap_or(true) {
                 return 0.0;
             }

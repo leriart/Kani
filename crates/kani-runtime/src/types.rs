@@ -563,6 +563,16 @@ pub fn register_qtquick_types(engine: &mut Engine) {
             ("reuseItems", PropertyKind::Bool, QmlValue::Bool(false)),
         ],
     );
+    // Qt Quick views clip their viewport by default (Flickable::clip).
+    for view_type in ["Flickable", "ListView", "GridView"] {
+        mutate_type(engine, view_type, |meta| {
+            if let Some(prop) = meta.properties.iter_mut().find(|p| p.name == "clip") {
+                prop.default = QmlValue::Bool(true);
+            } else {
+                add_prop(meta, "clip", PropertyKind::Bool, QmlValue::Bool(true), false);
+            }
+        });
+    }
     with_props(
         engine,
         "Column",

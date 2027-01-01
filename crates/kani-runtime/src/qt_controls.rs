@@ -634,6 +634,10 @@ fn register_controls_types(engine: &mut Engine) {
 
     // MenuItem / MenuSeparator are lightweight objects.
     mutate_type(engine, "MenuItem", |meta| {
+        item_common(meta);
+        if meta.default_property.is_none() {
+            meta.default_property = Some("data".into());
+        }
         for (prop, kind, value) in [
             ("text", PropertyKind::String, QmlValue::String(String::new())),
             ("icon", PropertyKind::Var, icon_map()),
@@ -656,6 +660,10 @@ fn register_controls_types(engine: &mut Engine) {
         }
     });
     mutate_type(engine, "MenuSeparator", |meta| {
+        item_common(meta);
+        if meta.default_property.is_none() {
+            meta.default_property = Some("data".into());
+        }
         ensure_prop(meta, "visible", PropertyKind::Bool, QmlValue::Bool(true));
         ensure_prop(meta, "enabled", PropertyKind::Bool, QmlValue::Bool(false));
     });

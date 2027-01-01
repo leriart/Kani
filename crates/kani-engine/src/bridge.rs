@@ -450,6 +450,29 @@ impl<'a> SceneBuilder<'a> {
         if type_name == "ShaderEffectSource" {
             return Some(self.push_shader_effect_source(parent, object, depth));
         }
+        if matches!(type_name.as_str(), "Flickable" | "ListView" | "GridView") {
+            return Some(self.push_view(parent, object, &type_name, depth));
+        }
+        if matches!(
+            type_name.as_str(),
+            "ClippingRectangle"
+                | "ClippingWrapperRectangle"
+                | "ClippingWrapperRectangleInternal"
+        ) {
+            return Some(self.push_clipping_widget(parent, object, &type_name, depth));
+        }
+        if type_name == "WrapperRectangle" {
+            return Some(self.push_wrapper_rectangle(parent, object, depth));
+        }
+        if type_name == "IconImage" {
+            return Some(self.push_icon_image(parent, object));
+        }
+        if type_name == "IconLabel" {
+            return Some(self.push_icon_label(parent, object));
+        }
+        if is_control_visual_type(&type_name) {
+            return Some(self.push_control(parent, object, &type_name, depth));
+        }
 
         let kind = self.node_kind(object, &type_name);
         let node = self.scene.push_node(parent, kind);
@@ -1048,6 +1071,1835 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
+    fn push_rect_node(
+        &mut self,
+        parent: NodeId,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: Color,
+        radius: f32,
+        border: Option<Border>,
+        gradient: Option<Gradient>,
+    ) -> NodeId {
+        let node = self.scene.push_node(
+            Some(parent),
+            NodeKind::Rect {
+                color,
+                radius: radius.max(0.0),
+                border,
+                gradient,
+            },
+        );
+        self.scene.set_size(node, width.max(0.0), height.max(0.0));
+        self.scene.set_translation(node, x, y);
+        node
+    }
+
+    fn push_text_node(
+        &mut self,
+        parent: NodeId,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        text: &str,
+        style: TextStyle,
+        color: Color,
+    ) -> Option<NodeId> {
+        if text.is_empty() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let node = self.scene.push_node(
+            Some(parent),
+            NodeKind::Text {
+                text: text.to_string(),
+                style,
+                color,
+            },
+        );
+        self.scene.set_size(node, width, height);
+        self.scene.set_translation(node, x, y);
+        Some(node)
+    }
+
+    fn push_shape_node(
+        &mut self,
+        parent: NodeId,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        paths: Vec<ShapePath>,
+    ) -> NodeId {
+        let node = self.scene.push_node(Some(parent), NodeKind::Shape { paths });
+        self.scene.set_size(node, width.max(0.0), height.max(0.0));
+        self.scene.set_translation(node, x, y);
+        node
+    }
+
+    fn read_optional_color(&self, object: ObjectId, name: &str) -> Option<Color> {
+        match self.engine.get_property(object, name) {
+            Ok(QmlValue::String(text)) if !text.trim().is_empty() => Color::parse(&text).ok(),
+            _ => None,
+        }
+    }
+
+    fn read_palette_color(&self, object: ObjectId, role: &str, fallback: Color) -> Color {
+        match self.engine.get_property(object, "palette") {
+            Ok(QmlValue::Map(map)) => map
+                .get(role)
+                .and_then(|v| match v {
+                    QmlValue::String(s) => Color::parse(s).ok(),
+                    _ => None,
+                })
+                .unwrap_or(fallback),
+            Ok(QmlValue::Object(id)) => self
+                .read_optional_color(id, role)
+                .unwrap_or(fallback),
+            _ => fallback,
+        }
+    }
+
+    fn read_accent(&self, object: ObjectId) -> Color {
+        for name in ["accent", "accentColor", "highlightColor", "systemAccent"] {
+            if let Some(color) = self.read_optional_color(object, name) {
+                return color;
+            }
+        }
+        self.read_palette_color(object, "highlight", css_color("#308cc6"))
+    }
+
+    fn read_padding(&self, object: ObjectId, default: f32) -> (f32, f32, f32, f32) {
+        let padding = self.read_number(object, "padding", 0.0).max(0.0) as f32;
+        let base = if padding > 0.0 { padding } else { default };
+        let mut left = self.read_number(object, "leftPadding", 0.0).max(0.0) as f32;
+        let mut right = self.read_number(object, "rightPadding", 0.0).max(0.0) as f32;
+        let mut top = self.read_number(object, "topPadding", 0.0).max(0.0) as f32;
+        let mut bottom = self.read_number(object, "bottomPadding", 0.0).max(0.0) as f32;
+        if left <= 0.0 {
+            left = base;
+        }
+        if right <= 0.0 {
+            right = base;
+        }
+        if top <= 0.0 {
+            top = base;
+        }
+        if bottom <= 0.0 {
+            bottom = base;
+        }
+        (left, right, top, bottom)
+    }
+
+    fn read_icon_source(&self, object: ObjectId, names: &[&str], size: f32) -> Option<ImageSource> {
+        let mut raw = String::new();
+        for name in names {
+            let value = self.read_string(object, name, "");
+            if !value.trim().is_empty() {
+                raw = value;
+                break;
+            }
+        }
+        if raw.trim().is_empty() {
+            // QtQuick.Controls icon grouped value may be a map/object.
+            if let Ok(QmlValue::Map(map)) = self.engine.get_property(object, "icon") {
+                if let Some(QmlValue::String(s)) = map.get("source") {
+                    if !s.trim().is_empty() {
+                        raw = s.clone();
+                    }
+                }
+                if raw.trim().is_empty() {
+                    if let Some(QmlValue::String(s)) = map.get("name") {
+                        raw = s.clone();
+                    }
+                }
+            }
+        }
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let stripped = raw.strip_prefix("file://").unwrap_or(raw);
+        let path = PathBuf::from(stripped);
+        let resolved = if path.is_absolute() {
+            Some(path)
+        } else if raw.contains('/') || raw.contains('.') {
+            let candidate = match self.base_dir {
+                Some(dir) => dir.join(&path),
+                None => path.clone(),
+            };
+            if candidate.is_file() {
+                Some(candidate)
+            } else {
+                Some(candidate)
+            }
+        } else {
+            let size = size.max(1.0).round() as u32;
+            kani_render::find_theme_icon(raw, size).or_else(|| {
+                self.base_dir.as_ref().and_then(|dir| {
+                    let candidate = dir.join(raw);
+                    candidate.is_file().then_some(candidate)
+                })
+            })
+        };
+        resolved.map(ImageSource::Path)
+    }
+
+    fn child_effective_size(&self, object: ObjectId) -> (f32, f32) {
+        let mut w = self.read_number(object, "width", 0.0).max(0.0) as f32;
+        if w <= 0.0 {
+            w = self.read_number(object, "implicitWidth", 0.0).max(0.0) as f32;
+        }
+        let mut h = self.read_number(object, "height", 0.0).max(0.0) as f32;
+        if h <= 0.0 {
+            h = self.read_number(object, "implicitHeight", 0.0).max(0.0) as f32;
+        }
+        (w, h)
+    }
+
+    fn push_icon_image(&mut self, parent: Option<NodeId>, object: ObjectId) -> NodeId {
+        let mut source = self.read_string(object, "source", "");
+        if source.trim().is_empty() {
+            let icon_name = self.read_string(object, "icon", "");
+            if !icon_name.trim().is_empty() {
+                source = icon_name;
+            }
+        }
+        let implicit_size = self.read_number(object, "implicitSize", 0.0).max(0.0) as f32;
+        let mut width = self.read_number(object, "width", 0.0).max(0.0) as f32;
+        let mut height = self.read_number(object, "height", 0.0).max(0.0) as f32;
+        if width <= 0.0 {
+            width = self.read_number(object, "implicitWidth", 0.0).max(0.0) as f32;
+        }
+        if height <= 0.0 {
+            height = self.read_number(object, "implicitHeight", 0.0).max(0.0) as f32;
+        }
+        if width <= 0.0 && implicit_size > 0.0 {
+            width = implicit_size;
+        }
+        if height <= 0.0 && implicit_size > 0.0 {
+            height = implicit_size;
+        }
+        let resolved = self
+            .read_icon_source(object, &["source"], width.max(height).max(implicit_size))
+            .unwrap_or_else(|| {
+                ImageSource::from_path(resolve_image_path(
+                    &source,
+                    self.base_dir.as_deref(),
+                ))
+            });
+        let fit = self.read_fill_mode(object);
+        let node = self.scene.push_node(
+            parent,
+            NodeKind::Image {
+                source: resolved,
+                fit,
+            },
+        );
+        self.apply_common(node, object);
+        if width > 0.0 || height > 0.0 {
+            self.scene.set_size(node, width, height);
+        }
+        node
+    }
+
+    fn push_icon_label(&mut self, parent: Option<NodeId>, object: ObjectId) -> NodeId {
+        let node = self.scene.push_node(parent, NodeKind::Group);
+        self.apply_common(node, object);
+        let icon_size = self.read_number(object, "iconSize", 16.0).max(0.0) as f32;
+        let spacing = self.read_number(object, "spacing", 4.0).max(0.0) as f32;
+        let text = self.read_string(object, "text", "");
+        let color = self.read_color(object, "color", css_color("#202020"));
+        let source = self.read_icon_source(
+            object,
+            &["source", "icon"],
+            icon_size.max(1.0),
+        );
+        let mut style = self.read_text_style(object);
+        if style.font_size <= 0.0 {
+            style.font_size = (icon_size * 0.75).max(9.0);
+        }
+        let has_icon = source.is_some();
+        let text_width = if text.is_empty() {
+            0.0
+        } else {
+            text.chars().count() as f32 * (icon_size * 0.55).max(4.0)
+        };
+        let icon_part = if has_icon { icon_size } else { 0.0 };
+        let gap = if has_icon && !text.is_empty() { spacing } else { 0.0 };
+        let mut width = self.read_number(object, "width", 0.0).max(0.0) as f32;
+        let mut height = self.read_number(object, "height", 0.0).max(0.0) as f32;
+        if width <= 0.0 {
+            width = self.read_number(object, "implicitWidth", 0.0).max(0.0) as f32;
+        }
+        if height <= 0.0 {
+            height = self.read_number(object, "implicitHeight", 0.0).max(0.0) as f32;
+        }
+        if width <= 0.0 && (icon_part + gap + text_width) > 0.0 {
+            width = icon_part + gap + text_width;
+        }
+        if height <= 0.0 && icon_size > 0.0 {
+            height = icon_size;
+        }
+        self.scene.set_size(node, width, height);
+        let mut cursor = 0.0f32;
+        if let Some(source) = source {
+            let icon = self.scene.push_node(
+                Some(node),
+                NodeKind::Image {
+                    source,
+                    fit: ImageFit::Contain,
+                },
+            );
+            self.scene.set_size(icon, icon_size, icon_size);
+            self.scene.set_translation(icon, 0.0, ((height - icon_size) * 0.5).max(0.0));
+            cursor += icon_size + spacing;
+        }
+        if !text.is_empty() {
+            style.horizontal_alignment = HorizontalAlignment::Left;
+            style.vertical_alignment = VerticalAlignment::Center;
+            let text_w = (width - cursor).max(text_width).max(0.0);
+            self.push_text_node(
+                node,
+                cursor,
+                0.0,
+                text_w,
+                height,
+                &text,
+                style,
+                color,
+            );
+        }
+        node
+    }
+
+    fn push_wrapper_rectangle(
+        &mut self,
+        parent: Option<NodeId>,
+        object: ObjectId,
+        depth: usize,
+    ) -> NodeId {
+        let node = self.scene.push_node(parent, NodeKind::Group);
+        self.apply_common(node, object);
+        let (w, h) = self
+            .scene
+            .node(node)
+            .map(|n| (n.size[0], n.size[1]))
+            .unwrap_or((0.0, 0.0));
+        let color = self.read_color(object, "color", Color::TRANSPARENT);
+        let radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
+        let border = self.read_border(object);
+        let inside = self.read_bool(object, "contentInsideBorder", true);
+        let under = self.read_bool(object, "contentUnderBorder", false);
+        let has_bg = color.a > 0.0 || (border.is_some() && under);
+        if has_bg {
+            let bg = self.push_rect_node(
+                node,
+                0.0,
+                0.0,
+                w,
+                h,
+                color,
+                radius,
+                if under { border } else { None },
+                None,
+            );
+            self.scene.set_translation(bg, 0.0, 0.0);
+        }
+        if inside && border.is_some() && !under {
+            if let Some(clip) = self.rounded_clip_for(w, h, border, inside) {
+                self.scene.set_rounded_clip(node, Some(clip), radius);
+            }
+        } else if self.read_bool(object, "clip", false) {
+            self.scene
+                .set_rounded_clip(node, Some(ClipRect::full(w, h)), radius);
+        }
+        let children: Vec<ObjectId> = self.engine.children(object).to_vec();
+        for child in children {
+            if self.is_internal_clip_child(child) {
+                continue;
+            }
+            self.push_object(Some(node), child, depth + 1);
+        }
+        if !under {
+            if let Some(border) = border {
+                let overlay = self.push_rect_node(
+                    node,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    Color::TRANSPARENT,
+                    radius,
+                    Some(border),
+                    None,
+                );
+                self.scene.set_translation(overlay, 0.0, 0.0);
+            }
+        }
+        node
+    }
+
+    fn is_internal_clip_child(&self, child: ObjectId) -> bool {
+        matches!(self.engine.type_name(child), Some("border") | Some("clippingRectangleBorder"))
+            || self
+                .engine
+                .object(child)
+                .and_then(|o| o.property("objectName"))
+                .map(|p| p.value.to_js_string() == "__clipping_content")
+                .unwrap_or(false)
+    }
+
+    fn rounded_clip_for(
+        &self,
+        width: f32,
+        height: f32,
+        border: Option<Border>,
+        inside: bool,
+    ) -> Option<ClipRect> {
+        if inside {
+            if let Some(border) = border {
+                let bw = border.width.max(0.0);
+                if bw > 0.0 && width > bw * 2.0 && height > bw * 2.0 {
+                    return Some(ClipRect::new(bw, bw, width - bw * 2.0, height - bw * 2.0));
+                }
+            }
+        }
+        Some(ClipRect::full(width, height))
+    }
+
+    fn clipping_radius(&self, object: ObjectId) -> f32 {
+        let radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
+        if radius > 0.0 {
+            return radius;
+        }
+        [
+            "topLeftRadius",
+            "topRightRadius",
+            "bottomLeftRadius",
+            "bottomRightRadius",
+        ]
+        .iter()
+        .map(|name| self.read_number(object, name, 0.0).max(0.0) as f32)
+        .fold(0.0f32, f32::max)
+    }
+
+    fn push_clipping_widget(
+        &mut self,
+        parent: Option<NodeId>,
+        object: ObjectId,
+        _type_name: &str,
+        depth: usize,
+    ) -> NodeId {
+        let (mut width, mut height) = self.child_effective_size(object);
+        if width <= 0.0 {
+            width = self.read_number(object, "implicitWidth", 0.0).max(0.0) as f32;
+        }
+        if height <= 0.0 {
+            height = self.read_number(object, "implicitHeight", 0.0).max(0.0) as f32;
+        }
+        let color = self.read_color(object, "color", Color::TRANSPARENT);
+        let radius = self.clipping_radius(object);
+        let border = self.read_border(object);
+        let under = self.read_bool(object, "contentUnderBorder", false);
+        let inside = self.read_bool(object, "contentInsideBorder", true);
+        let kind = if color.a > 0.0 || (border.is_some() && under) {
+            NodeKind::Rect {
+                color,
+                radius,
+                border: if under { border } else { None },
+                gradient: None,
+            }
+        } else {
+            NodeKind::Group
+        };
+        let node = self.scene.push_node(parent, kind);
+        self.apply_common(node, object);
+        self.scene.set_size(node, width, height);
+        let clip = self.rounded_clip_for(width, height, border, inside);
+        self.scene.set_rounded_clip(node, clip, radius);
+        let children: Vec<ObjectId> = self.engine.children(object).to_vec();
+        for child in children {
+            if self.is_internal_clip_child(child) {
+                continue;
+            }
+            self.push_object(Some(node), child, depth + 1);
+        }
+        if !under {
+            if let Some(border) = border {
+                let overlay = self.push_rect_node(
+                    node,
+                    0.0,
+                    0.0,
+                    width,
+                    height,
+                    Color::TRANSPARENT,
+                    radius,
+                    Some(border),
+                    None,
+                );
+                self.scene.set_translation(overlay, 0.0, 0.0);
+            }
+        }
+        node
+    }
+
+    fn push_view_child_at(
+        &mut self,
+        parent: NodeId,
+        child: ObjectId,
+        x: f32,
+        y: f32,
+        depth: usize,
+    ) -> Option<NodeId> {
+        let node = self.push_object(Some(parent), child, depth + 1)?;
+        self.scene.set_translation(node, x, y);
+        Some(node)
+    }
+
+    fn push_view(
+        &mut self,
+        parent: Option<NodeId>,
+        object: ObjectId,
+        type_name: &str,
+        depth: usize,
+    ) -> NodeId {
+        let node = self.scene.push_node(parent, NodeKind::Group);
+        self.apply_common(node, object);
+        let (view_w, view_h) = self
+            .scene
+            .node(node)
+            .map(|n| (n.size[0], n.size[1]))
+            .unwrap_or((0.0, 0.0));
+        let clip_enabled = self.read_bool(object, "clip", true);
+        if clip_enabled {
+            self.scene.set_clip(node, Some(ClipRect::full(view_w, view_h)));
+        }
+        if type_name == "Flickable" {
+            let children: Vec<ObjectId> = self.engine.children(object).to_vec();
+            let mut content_w = self.read_number(object, "contentWidth", 0.0).max(0.0) as f32;
+            let mut content_h = self.read_number(object, "contentHeight", 0.0).max(0.0) as f32;
+            if content_w <= 0.0 || content_h <= 0.0 {
+                let mut max_x = 0.0f32;
+                let mut max_y = 0.0f32;
+                for child in &children {
+                    let x = self.read_number(*child, "x", 0.0) as f32;
+                    let y = self.read_number(*child, "y", 0.0) as f32;
+                    let (cw, ch) = self.child_effective_size(*child);
+                    max_x = max_x.max(x + cw);
+                    max_y = max_y.max(y + ch);
+                }
+                if content_w <= 0.0 {
+                    content_w = max_x.max(view_w);
+                }
+                if content_h <= 0.0 {
+                    content_h = max_y.max(view_h);
+                }
+            }
+            let cx = (self.read_number(object, "contentX", 0.0) as f32)
+                .clamp(0.0, (content_w - view_w).max(0.0));
+            let cy = (self.read_number(object, "contentY", 0.0) as f32)
+                .clamp(0.0, (content_h - view_h).max(0.0));
+            let content = self.scene.push_node(Some(node), NodeKind::Group);
+            self.scene.set_translation(content, -cx, -cy);
+            self.scene.set_size(content, content_w, content_h);
+            for child in children {
+                if self.engine.type_name(child).is_some_and(is_non_visual_type) {
+                    continue;
+                }
+                self.push_object(Some(content), child, depth + 1);
+            }
+            return node;
+        }
+
+        let is_grid = type_name == "GridView";
+        let horizontal = !is_grid
+            && self.read_number(object, "orientation", 0.0).round() as i64 == 1;
+        let spacing = self.read_number(object, "spacing", 0.0).max(0.0) as f32;
+        let header_id = self
+            .read_object_property(object, "headerItem")
+            .or_else(|| self.read_object_property(object, "header"));
+        let footer_id = self
+            .read_object_property(object, "footerItem")
+            .or_else(|| self.read_object_property(object, "footer"));
+        let highlight_id = self.read_object_property(object, "highlight");
+        let highlight_is_component = highlight_id
+            .and_then(|id| self.engine.type_name(id).map(|n| n == "Component"))
+            .unwrap_or(false);
+        let highlight_item = if highlight_is_component {
+            None
+        } else {
+            highlight_id
+        };
+
+        let mut delegates: Vec<(usize, ObjectId, f32, f32)> = Vec::new();
+        let mut sections: Vec<(usize, ObjectId, f32, f32)> = Vec::new();
+        let mut extras: Vec<ObjectId> = Vec::new();
+        let mut header_size = (0.0f32, 0.0f32);
+        let mut footer_size = (0.0f32, 0.0f32);
+        let children: Vec<ObjectId> = self.engine.children(object).to_vec();
+        for child in &children {
+            if Some(*child) == header_id {
+                header_size = self.child_effective_size(*child);
+                continue;
+            }
+            if Some(*child) == footer_id {
+                footer_size = self.child_effective_size(*child);
+                continue;
+            }
+            if Some(*child) == highlight_item {
+                continue;
+            }
+            let index = match self.engine.get_property(*child, "index") {
+                Ok(QmlValue::Number(n)) if n.is_finite() && n >= 0.0 => Some(n.round() as usize),
+                _ => None,
+            };
+            let has_model = self.engine.get_property(*child, "model").is_ok()
+                && self
+                    .engine
+                    .get_property(*child, "model")
+                    .ok()
+                    .is_some_and(|v| {
+                        matches!(
+                            v,
+                            QmlValue::Map(_)
+                                | QmlValue::Array(_)
+                                | QmlValue::Object(_)
+                                | QmlValue::String(_)
+                                | QmlValue::Number(_)
+                                | QmlValue::Null
+                        )
+                    });
+            if let Some(index) = index {
+                let (w, h) = self.child_effective_size(*child);
+                if has_model {
+                    delegates.push((index, *child, w, h));
+                    continue;
+                }
+                if self.engine.get_property(*child, "section").is_ok() {
+                    sections.push((index, *child, w, h));
+                    continue;
+                }
+            }
+            extras.push(*child);
+        }
+        delegates.sort_by_key(|entry| entry.0);
+        sections.sort_by_key(|entry| entry.0);
+
+        let mut placed: Vec<(usize, ObjectId, f32, f32, f32, f32)> = Vec::new();
+        let base_content_w: f32;
+        let base_content_h: f32;
+        if is_grid {
+            let cell_w = self.read_number(object, "cellWidth", 100.0).max(0.0) as f32;
+            let cell_h = self.read_number(object, "cellHeight", 100.0).max(0.0) as f32;
+            let count = delegates.len();
+            let flow = self.read_number(object, "flow", 0.0).round() as i64;
+            let columns = if flow == 1 && view_h > 0.0 && cell_h + spacing > 0.0 {
+                (((view_h + spacing) / (cell_h + spacing)).floor() as usize).max(1)
+            } else if view_w > 0.0 && cell_w + spacing > 0.0 {
+                (((view_w + spacing) / (cell_w + spacing)).floor() as usize).max(1)
+            } else {
+                1
+            };
+            let rows = if flow == 1 && view_h > 0.0 && cell_h + spacing > 0.0 {
+                (((view_h + spacing) / (cell_h + spacing)).floor() as usize).max(1)
+            } else if count > 0 {
+                count.div_ceil(columns)
+            } else {
+                0
+            };
+            let total_cols = if flow == 1 && rows > 0 {
+                count.div_ceil(rows).max(1)
+            } else {
+                columns.min(count.max(1))
+            };
+            let total_rows = if flow == 1 && rows > 0 {
+                count.div_ceil(total_cols).max(1)
+            } else {
+                count.div_ceil(columns).max(1)
+            };
+            for (order, (index, child, w, h)) in delegates.iter().copied().enumerate() {
+                let (row, col) = if flow == 1 && rows > 0 {
+                    (order % rows.max(1), order / rows.max(1))
+                } else {
+                    (order / columns.max(1), order % columns.max(1))
+                };
+                let x = col as f32 * (cell_w + spacing);
+                let y = row as f32 * (cell_h + spacing);
+                placed.push((
+                    index,
+                    child,
+                    x,
+                    y,
+                    if w > 0.0 { w } else { cell_w },
+                    if h > 0.0 { h } else { cell_h },
+                ));
+            }
+            base_content_w = if count == 0 {
+                0.0
+            } else {
+                total_cols.max(1) as f32 * cell_w + total_cols.saturating_sub(1) as f32 * spacing
+            };
+            base_content_h = if count == 0 {
+                0.0
+            } else {
+                total_rows.max(1) as f32 * cell_h + total_rows.saturating_sub(1) as f32 * spacing
+            };
+        } else if horizontal {
+            let mut cursor = 0.0f32;
+            let mut max_cross = 0.0f32;
+            for (index, child, w, h) in delegates.iter().copied() {
+                let extent = if w > 0.0 { w } else { 1.0 };
+                placed.push((index, child, cursor, 0.0, extent, h));
+                cursor += extent + spacing;
+                max_cross = max_cross.max(h);
+            }
+            base_content_w = if placed.is_empty() {
+                0.0
+            } else {
+                (cursor - spacing).max(0.0)
+            };
+            base_content_h = max_cross.max(view_h);
+        } else {
+            let mut cursor = 0.0f32;
+            let mut max_cross = 0.0f32;
+            for (index, child, w, h) in delegates.iter().copied() {
+                let extent = if h > 0.0 { h } else { 1.0 };
+                placed.push((index, child, 0.0, cursor, w, extent));
+                cursor += extent + spacing;
+                max_cross = max_cross.max(w);
+            }
+            base_content_h = if placed.is_empty() {
+                0.0
+            } else {
+                (cursor - spacing).max(0.0)
+            };
+            base_content_w = max_cross.max(view_w);
+        }
+
+        let main_is_horizontal = horizontal;
+        let header_extent = if main_is_horizontal {
+            header_size.0
+        } else {
+            header_size.1
+        };
+        let footer_extent = if main_is_horizontal {
+            footer_size.0
+        } else {
+            footer_size.1
+        };
+        // Position section delegates at the first delegate of each section and
+        // insert their extent ahead of that delegate and following ones.
+        let mut section_layout: Vec<(usize, ObjectId, f32, f32, f32, f32, f32)> = Vec::new();
+        let mut accumulated = 0.0f32;
+        for (section_index, section_id, sw, sh) in sections.iter().copied() {
+            let extent = if main_is_horizontal {
+                if sw > 0.0 { sw } else { 32.0 }
+            } else if sh > 0.0 {
+                sh
+            } else {
+                24.0
+            };
+            let base_start = placed
+                .iter()
+                .find(|entry| entry.0 == section_index)
+                .map(|entry| if main_is_horizontal { entry.2 } else { entry.3 })
+                .unwrap_or(0.0);
+            let pos = base_start + header_extent + accumulated;
+            let (final_x, final_y, final_w, final_h) = if main_is_horizontal {
+                (pos, 0.0, extent, if sh > 0.0 { sh } else { view_h })
+            } else {
+                (0.0, pos, if sw > 0.0 { sw } else { view_w }, extent)
+            };
+            section_layout.push((section_index, section_id, final_x, final_y, final_w, final_h, extent));
+            accumulated += extent;
+        }
+        let total_section_extent = accumulated;
+
+        let mut final_delegates: Vec<(usize, ObjectId, f32, f32, f32, f32)> = Vec::new();
+        for (index, child, bx, by, w, h) in placed {
+            let mut shift = 0.0f32;
+            for (sec_index, _, _, _, _, _, extent) in &section_layout {
+                if *sec_index <= index {
+                    shift += *extent;
+                }
+            }
+            let (fx, fy) = if is_grid {
+                (bx, by + header_extent + shift)
+            } else if main_is_horizontal {
+                (bx + header_extent + shift, by)
+            } else {
+                (bx, by + header_extent + shift)
+            };
+            final_delegates.push((index, child, fx, fy, w, h));
+        }
+
+        let content_w;
+        let content_h;
+        if is_grid {
+            content_w = base_content_w.max(view_w);
+            content_h = (header_extent + base_content_h + total_section_extent + footer_extent)
+                .max(view_h);
+        } else if main_is_horizontal {
+            content_w = (header_extent + base_content_w + total_section_extent + footer_extent)
+                .max(view_w);
+            content_h = base_content_h.max(view_h);
+        } else {
+            content_w = base_content_w.max(view_w);
+            content_h = (header_extent + base_content_h + total_section_extent + footer_extent)
+                .max(view_h);
+        }
+        let cx = (self.read_number(object, "contentX", 0.0) as f32)
+            .clamp(0.0, (content_w - view_w).max(0.0));
+        let cy = (self.read_number(object, "contentY", 0.0) as f32)
+            .clamp(0.0, (content_h - view_h).max(0.0));
+        let content = self.scene.push_node(Some(node), NodeKind::Group);
+        self.scene.set_translation(content, -cx, -cy);
+        self.scene.set_size(content, content_w, content_h);
+
+        let cache = self.read_number(object, "cacheBuffer", 0.0).max(0.0) as f32;
+        let visible = RectF {
+            x: cx - cache,
+            y: cy - cache,
+            width: view_w + cache * 2.0,
+            height: view_h + cache * 2.0,
+        };
+        let intersects = |x: f32, y: f32, w: f32, h: f32| -> bool {
+            let r = RectF { x, y, width: w.max(0.0), height: h.max(0.0) };
+            !r.intersect(&visible).is_empty()
+        };
+
+        // Current item highlight.
+        let current_index = self.read_number(object, "currentIndex", -1.0).round() as i64;
+        if current_index >= 0 {
+            if let Some(&(_, _, dx, dy, dw, dh)) = final_delegates
+                .iter()
+                .find(|entry| entry.0 as i64 == current_index)
+            {
+                if let Some(highlight_item) = highlight_item {
+                    self.push_view_child_at(content, highlight_item, dx, dy, depth);
+                } else if highlight_is_component {
+                    let accent = self.read_accent(object);
+                    self.push_rect_node(
+                        content,
+                        dx,
+                        dy,
+                        dw.max(view_w),
+                        dh,
+                        Color { a: 0.45, ..accent },
+                        0.0,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+
+        // Header and footer.
+        if let Some(header_id) = header_id {
+            if !self.engine.type_name(header_id).is_some_and(is_non_visual_type) {
+                let (hx, hy, hw, hh) = if main_is_horizontal {
+                    (0.0, 0.0, header_extent, header_size.1.max(view_h))
+                } else {
+                    (0.0, 0.0, header_size.0.max(view_w), header_extent)
+                };
+                if intersects(hx, hy, hw, hh) {
+                    self.push_view_child_at(content, header_id, hx, hy, depth);
+                }
+            }
+        }
+        if let Some(footer_id) = footer_id {
+            if !self.engine.type_name(footer_id).is_some_and(is_non_visual_type) {
+                let (fx, fy, fw, fh) = if is_grid {
+                    (
+                        0.0,
+                        header_extent + base_content_h + total_section_extent,
+                        footer_size.0.max(view_w),
+                        footer_extent,
+                    )
+                } else if main_is_horizontal {
+                    (
+                        header_extent + base_content_w + total_section_extent,
+                        0.0,
+                        footer_extent,
+                        footer_size.1.max(view_h),
+                    )
+                } else {
+                    (
+                        0.0,
+                        header_extent + base_content_h + total_section_extent,
+                        footer_size.0.max(view_w),
+                        footer_extent,
+                    )
+                };
+                if intersects(fx, fy, fw, fh) {
+                    self.push_view_child_at(content, footer_id, fx, fy, depth);
+                }
+            }
+        }
+        for (_, section_id, fx, fy, fw, fh, _) in section_layout {
+            if intersects(fx, fy, fw, fh) {
+                self.push_view_child_at(content, section_id, fx, fy, depth);
+            }
+        }
+        for (_, child, fx, fy, w, h) in final_delegates {
+            let w = if w > 0.0 { w } else { view_w };
+            let h = if h > 0.0 { h } else { view_h };
+            if intersects(fx, fy, w, h) {
+                self.push_view_child_at(content, child, fx, fy, depth);
+            }
+        }
+        for extra in extras {
+            if self.engine.type_name(extra).is_some_and(is_non_visual_type) {
+                continue;
+            }
+            self.push_object(Some(content), extra, depth + 1);
+        }
+        node
+    }
+
+    fn push_control(
+        &mut self,
+        parent: Option<NodeId>,
+        object: ObjectId,
+        type_name: &str,
+        depth: usize,
+    ) -> NodeId {
+        let group = self.scene.push_node(parent, NodeKind::Group);
+        self.apply_common(group, object);
+        let (w, h) = self
+            .scene
+            .node(group)
+            .map(|n| (n.size[0], n.size[1]))
+            .unwrap_or((0.0, 0.0));
+        let enabled = self.read_bool(object, "enabled", true);
+        let pressed = self.read_bool(object, "pressed", false)
+            || self.read_bool(object, "down", false);
+        let hovered = self.read_bool(object, "hovered", false);
+        let check_state = self.read_number(object, "checkState", 0.0).round() as i64;
+        let checked = self.read_bool(object, "checked", false) || check_state == 2;
+        let highlighted = self.read_bool(object, "highlighted", false);
+        let active_focus = self.read_bool(object, "activeFocus", false)
+            || self.read_bool(object, "focus", false);
+        let flat = self.read_bool(object, "flat", false)
+            || (type_name == "ToolButton" && self.read_bool(object, "autoRaise", false));
+        let selected_tab = if type_name == "TabButton" {
+            if self.read_bool(object, "checked", false) {
+                true
+            } else if let Some(parent_id) = self.engine.parent(object) {
+                if self.engine.type_name(parent_id) == Some("TabBar") {
+                    let current = self.read_number(parent_id, "currentIndex", 0.0).round() as i64;
+                    self.engine
+                        .children(parent_id)
+                        .iter()
+                        .filter(|id| self.engine.type_name(**id) == Some("TabButton"))
+                        .position(|id| *id == object)
+                        .map(|idx| idx as i64 == current)
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let accent = self.read_accent(object);
+        let palette_window = self.read_palette_color(object, "window", css_color("#f0f0f0"));
+        let palette_window_text = self.read_palette_color(object, "windowText", css_color("#202020"));
+        let palette_base = self.read_palette_color(object, "base", css_color("#ffffff"));
+        let palette_text = self.read_palette_color(object, "text", css_color("#202020"));
+        let palette_button = self.read_palette_color(object, "button", css_color("#e8e8e8"));
+        let palette_button_text = self.read_palette_color(object, "buttonText", css_color("#202020"));
+        let palette_highlighted_text =
+            self.read_palette_color(object, "highlightedText", css_color("#ffffff"));
+        let palette_mid = self.read_palette_color(object, "mid", css_color("#a0a0a0"));
+        let palette_dark = self.read_palette_color(object, "dark", css_color("#808080"));
+        let mut text_style = self.read_text_style(object);
+        if text_style.font_size <= 0.0 {
+            text_style.font_size = 13.0;
+        }
+        let custom_bg = self.read_object_property(object, "background");
+        let custom_content = self.read_object_property(object, "contentItem");
+        let synth_text = custom_content.is_none();
+        let custom_border = self.read_border(object);
+        let explicit_color = self.read_optional_color(object, "color");
+        let default_radius = match type_name {
+            "RoundButton" => (w.min(h) * 0.5).max(0.0),
+            "Button" | "ToolButton" | "TextField" | "TextArea" | "ComboBox" | "DialogButton" => 4.0,
+            "ItemDelegate" | "TabButton" | "MenuItem" => 2.0,
+            "Popup" | "Dialog" | "Menu" | "Drawer" | "ToolTip" => 5.0,
+            "Frame" | "GroupBox" | "Pane" | "Page" => 4.0,
+            _ => 0.0,
+        };
+        let radius = self.read_number(object, "radius", default_radius as f64).max(0.0) as f32;
+
+        // Background primitive.
+        if let Some(bg_id) = custom_bg {
+            if let Some(bg_node) = self.push_object(Some(group), bg_id, depth + 1) {
+                let zero = self
+                    .scene
+                    .node(bg_node)
+                    .map(|n| n.size[0] <= 0.0 || n.size[1] <= 0.0)
+                    .unwrap_or(false);
+                if zero {
+                    self.scene.set_size(bg_node, w, h);
+                }
+            }
+        } else {
+            let mut bg_spec: Option<(Color, f32, Option<Border>)> = None;
+            match type_name {
+                "Button" | "ToolButton" | "RoundButton" | "DelayButton" | "AbstractButton"
+                | "DialogButton" | "ItemDelegate" | "TabButton" | "CheckDelegate"
+                | "RadioDelegate" | "SwitchDelegate" | "SwipeDelegate" | "BasicListItem"
+                | "SwipeListItem" => {
+                    let mut fill = match type_name {
+                        "ItemDelegate" | "BasicListItem" | "SwipeListItem" => palette_base,
+                        "TabButton" => palette_window,
+                        _ => palette_button,
+                    };
+                    if checked || highlighted || selected_tab {
+                        fill = accent;
+                    }
+                    if pressed {
+                        fill = mix_color(fill, Color::BLACK, 0.18);
+                    } else if hovered {
+                        fill = mix_color(fill, Color::WHITE, 0.10);
+                    }
+                    if flat && !pressed && !hovered && !checked && !selected_tab {
+                        fill.a = 0.0;
+                    }
+                    if !enabled {
+                        fill.a *= 0.5;
+                    }
+                    let border = custom_border.or_else(|| {
+                        if active_focus && fill.a > 0.0 {
+                            Some(Border::new(1.0, accent))
+                        } else {
+                            None
+                        }
+                    });
+                    bg_spec = Some((fill, radius, border));
+                }
+                "CheckBox" | "RadioButton" | "Switch" => {
+                    if let Some(color) = explicit_color {
+                        bg_spec = Some((color, radius, custom_border));
+                    } else if checked || pressed || hovered {
+                        let mut fill = accent;
+                        fill.a = if pressed { 0.16 } else if checked { 0.10 } else { 0.06 };
+                        if !enabled {
+                            fill.a *= 0.5;
+                        }
+                        bg_spec = Some((fill, radius, None));
+                    }
+                }
+                "TextField" | "TextArea" => {
+                    let fill = explicit_color.unwrap_or(palette_base);
+                    let border = custom_border.or_else(|| {
+                        if active_focus {
+                            Some(Border::new(2.0, accent))
+                        } else {
+                            Some(Border::new(1.0, palette_mid))
+                        }
+                    });
+                    bg_spec = Some((if enabled { fill } else { fade(fill, 0.55) }, radius, border));
+                }
+                "ComboBox" => {
+                    let fill = explicit_color.unwrap_or(palette_button);
+                    let border = custom_border.or_else(|| {
+                        if active_focus {
+                            Some(Border::new(1.0, accent))
+                        } else {
+                            Some(Border::new(1.0, palette_mid))
+                        }
+                    });
+                    bg_spec = Some((fill, radius, border));
+                }
+                "Slider" | "ProgressBar" | "BusyIndicator" | "PageIndicator" | "ScrollBar"
+                | "TabBar" | "FormLayout" | "ScrollView" | "Container" | "DialogButtonBox"
+                | "Control" => {
+                    if let Some(color) = explicit_color {
+                        if color.a > 0.0 {
+                            bg_spec = Some((color, radius, custom_border));
+                        }
+                    }
+                }
+                "Pane" | "Page" | "ScrollablePage" | "ToolBar" | "Header" | "Footer"
+                | "ApplicationHeader" | "HeaderView" => {
+                    let fill = explicit_color.unwrap_or(palette_window);
+                    let border = custom_border;
+                    if fill.a > 0.0 || border.is_some() {
+                        bg_spec = Some((fill, radius, border));
+                    }
+                }
+                "Frame" | "GroupBox" => {
+                    let fill = explicit_color.unwrap_or(palette_window);
+                    let border = custom_border.or(Some(Border::new(1.0, palette_mid)));
+                    bg_spec = Some((fill, radius, border));
+                }
+                "Popup" | "Drawer" => {
+                    let fill = explicit_color.unwrap_or(palette_window);
+                    let border = custom_border.or(Some(Border::new(1.0, palette_mid)));
+                    bg_spec = Some((fill, radius, border));
+                }
+                "Dialog" => {
+                    let fill = explicit_color.unwrap_or(palette_window);
+                    let border = custom_border.or(Some(Border::new(1.0, palette_dark)));
+                    bg_spec = Some((fill, radius, border));
+                }
+                "Menu" => {
+                    let fill = explicit_color.unwrap_or(palette_base);
+                    let border = custom_border.or(Some(Border::new(1.0, palette_mid)));
+                    bg_spec = Some((fill, radius, border));
+                }
+                "ToolTip" => {
+                    let fill = explicit_color.unwrap_or(palette_window);
+                    let border = custom_border.or(Some(Border::new(1.0, palette_mid)));
+                    bg_spec = Some((fill, radius, border));
+                }
+                "MenuItem" => {
+                    if highlighted {
+                        bg_spec = Some((accent, radius, None));
+                    } else if let Some(color) = explicit_color {
+                        bg_spec = Some((color, radius, None));
+                    }
+                }
+                _ => {}
+            }
+            if let Some((color, radius, border)) = bg_spec {
+                if color.a > 0.0 || border.is_some() {
+                    self.push_rect_node(group, 0.0, 0.0, w, h, color, radius, border, None);
+                }
+            }
+        }
+
+        let (pad_l, pad_r, pad_t, pad_b) = match type_name {
+            "ItemDelegate" | "MenuItem" => self.read_padding(object, 6.0),
+            "TabButton" => self.read_padding(object, 6.0),
+            "TextField" | "TextArea" => self.read_padding(object, 8.0),
+            "Button" | "ToolButton" | "RoundButton" | "DialogButton" => {
+                self.read_padding(object, 6.0)
+            }
+            _ => self.read_padding(object, 4.0),
+        };
+        let icon_size = self.read_number(object, "iconSize", 0.0).max(0.0) as f32;
+
+        match type_name {
+            "Button" | "ToolButton" | "RoundButton" | "DelayButton" | "AbstractButton"
+            | "DialogButton" | "ItemDelegate" | "CheckDelegate" | "RadioDelegate"
+            | "SwitchDelegate" | "SwipeDelegate" | "BasicListItem" | "SwipeListItem" => {
+                let mut text_color = if checked || highlighted {
+                    palette_highlighted_text
+                } else {
+                    palette_button_text
+                };
+                if type_name == "ItemDelegate" || type_name == "BasicListItem" || type_name == "SwipeListItem" {
+                    text_color = if highlighted { palette_highlighted_text } else { palette_text };
+                }
+                if !enabled {
+                    text_color.a *= 0.6;
+                }
+                let text = self.read_string(object, "text", "");
+                let mut cursor = pad_l;
+                if icon_size > 0.0 || type_name == "ItemDelegate" || type_name == "BasicListItem" {
+                    if let Some(source) = self.read_icon_source(object, &["icon"], 16.0) {
+                        let size = if icon_size > 0.0 { icon_size } else { 16.0 };
+                        let icon = self.scene.push_node(
+                            Some(group),
+                            NodeKind::Image {
+                                source,
+                                fit: ImageFit::Contain,
+                            },
+                        );
+                        self.scene.set_size(icon, size, size);
+                        self.scene.set_translation(icon, cursor, ((h - size) * 0.5).max(pad_t));
+                        cursor += size + 6.0;
+                    }
+                }
+                if synth_text && !text.is_empty() {
+                    text_style.horizontal_alignment = if type_name == "ItemDelegate"
+                        || type_name == "BasicListItem"
+                        || type_name == "SwipeListItem"
+                    {
+                        HorizontalAlignment::Left
+                    } else {
+                        HorizontalAlignment::Center
+                    };
+                    text_style.vertical_alignment = VerticalAlignment::Center;
+                    let tx = if type_name == "ItemDelegate"
+                        || type_name == "BasicListItem"
+                        || type_name == "SwipeListItem"
+                    {
+                        cursor
+                    } else {
+                        pad_l
+                    };
+                    self.push_text_node(
+                        group,
+                        tx,
+                        pad_t,
+                        (w - tx - pad_r).max(0.0),
+                        (h - pad_t - pad_b).max(0.0),
+                        &text,
+                        text_style,
+                        text_color,
+                    );
+                }
+                if type_name == "DelayButton" {
+                    let frac = self.read_number(object, "progress", 0.0).clamp(0.0, 1.0) as f32;
+                    self.push_rect_node(
+                        group,
+                        0.0,
+                        h - 2.0,
+                        w * frac,
+                        2.0,
+                        accent,
+                        0.0,
+                        None,
+                        None,
+                    );
+                }
+            }
+            "TabButton" => {
+                let mut text_color = if selected_tab || checked {
+                    palette_text
+                } else {
+                    palette_button_text
+                };
+                if !enabled {
+                    text_color.a *= 0.6;
+                }
+                if selected_tab || checked {
+                    self.push_rect_node(
+                        group,
+                        pad_l,
+                        (h - 2.0).max(0.0),
+                        (w - pad_l - pad_r).max(0.0),
+                        2.0,
+                        accent,
+                        1.0,
+                        None,
+                        None,
+                    );
+                }
+                let text = self.read_string(object, "text", "");
+                if synth_text && !text.is_empty() {
+                    text_style.horizontal_alignment = HorizontalAlignment::Center;
+                    text_style.vertical_alignment = VerticalAlignment::Center;
+                    self.push_text_node(
+                        group,
+                        pad_l,
+                        pad_t,
+                        (w - pad_l - pad_r).max(0.0),
+                        (h - pad_t - pad_b).max(0.0),
+                        &text,
+                        text_style,
+                        text_color,
+                    );
+                }
+            }
+            "CheckBox" | "RadioButton" | "Switch" => {
+                let text = self.read_string(object, "text", "");
+                let mut text_color = palette_text;
+                if !enabled {
+                    text_color.a *= 0.6;
+                }
+                let indicator_color = if !enabled { fade(accent, 0.5) } else { accent };
+                let track_size = (h * 0.55).clamp(14.0, 24.0);
+                let (_indicator_x, indicator_size, text_x) = if type_name == "Switch" {
+                    let track_w = (h * 1.65).clamp(30.0, (w * 0.5).max(30.0));
+                    let track_x = pad_l;
+                    let track_y = ((h - track_size) * 0.5).max(0.0);
+                    let pos = self
+                        .read_number(object, "visualPosition", if checked { 1.0 } else { 0.0 })
+                        .clamp(0.0, 1.0) as f32;
+                    let pos = if checked && pos <= 0.0 { 1.0 } else { pos };
+                    let track_fill = if checked || pos > 0.5 {
+                        indicator_color
+                    } else {
+                        mix_color(palette_mid, palette_window, 0.35)
+                    };
+                    self.push_rect_node(
+                        group,
+                        track_x,
+                        track_y,
+                        track_w,
+                        track_size,
+                        track_fill,
+                        track_size * 0.5,
+                        None,
+                        None,
+                    );
+                    let thumb = (track_size - 4.0).max(6.0);
+                    let thumb_x = track_x + 2.0 + (track_w - thumb - 4.0) * pos;
+                    self.push_rect_node(
+                        group,
+                        thumb_x,
+                        track_y + 2.0,
+                        thumb,
+                        thumb,
+                        palette_base,
+                        thumb * 0.5,
+                        None,
+                        None,
+                    );
+                    (track_x, track_w, track_x + track_w + 6.0)
+                } else if type_name == "RadioButton" {
+                    let size = 18.0f32.min(h.max(8.0)).max(8.0);
+                    let x = pad_l;
+                    let y = ((h - size) * 0.5).max(0.0);
+                    let border = Border::new(1.5, if checked { indicator_color } else { palette_mid });
+                    self.push_rect_node(
+                        group,
+                        x,
+                        y,
+                        size,
+                        size,
+                        palette_base,
+                        size * 0.5,
+                        Some(border),
+                        None,
+                    );
+                    if checked {
+                        let dot = size * 0.5;
+                        self.push_rect_node(
+                            group,
+                            x + (size - dot) * 0.5,
+                            y + (size - dot) * 0.5,
+                            dot,
+                            dot,
+                            indicator_color,
+                            dot * 0.5,
+                            None,
+                            None,
+                        );
+                    }
+                    (x, size, x + size + 6.0)
+                } else {
+                    let size = 18.0f32.min(h.max(8.0)).max(8.0);
+                    let x = pad_l;
+                    let y = ((h - size) * 0.5).max(0.0);
+                    let fill = if checked { indicator_color } else { palette_base };
+                    let border = Border::new(1.0, if checked { indicator_color } else { palette_mid });
+                    self.push_rect_node(
+                        group,
+                        x,
+                        y,
+                        size,
+                        size,
+                        fill,
+                        2.0,
+                        Some(border),
+                        None,
+                    );
+                    if checked {
+                        let stroke = Stroke::new(2.0, palette_highlighted_text)
+                            .cap(LineCap::Round)
+                            .join(LineJoin::Round);
+                        let path = ShapePath::new([x + size * 0.22, y + size * 0.52])
+                            .line_to([x + size * 0.42, y + size * 0.72])
+                            .line_to([x + size * 0.78, y + size * 0.28])
+                            .stroke(stroke);
+                        self.push_shape_node(group, 0.0, 0.0, w, h, vec![path]);
+                    }
+                    (x, size, x + size + 6.0)
+                };
+                let _ = indicator_size;
+                if synth_text && !text.is_empty() {
+                    text_style.horizontal_alignment = HorizontalAlignment::Left;
+                    text_style.vertical_alignment = VerticalAlignment::Center;
+                    self.push_text_node(
+                        group,
+                        text_x,
+                        0.0,
+                        (w - text_x - pad_r).max(0.0),
+                        h,
+                        &text,
+                        text_style,
+                        text_color,
+                    );
+                }
+            }
+            "Slider" => {
+                let from = self.read_number(object, "from", 0.0);
+                let to = self.read_number(object, "to", 1.0);
+                let value = self.read_number(object, "value", from);
+                let denominator = to - from;
+                let mut frac = if denominator.abs() < 1e-9 {
+                    0.0
+                } else {
+                    ((value - from) / denominator).clamp(0.0, 1.0) as f32
+                };
+                if self.read_bool(object, "invertable", false) {
+                    frac = 1.0 - frac;
+                }
+                let vertical = self.read_number(object, "orientation", 1.0).round() as i64 == 2;
+                let groove = 4.0f32;
+                let color = if enabled { accent } else { fade(accent, 0.5) };
+                if vertical {
+                    let x = (w - groove) * 0.5;
+                    self.push_rect_node(
+                        group,
+                        x,
+                        0.0,
+                        groove,
+                        h,
+                        mix_color(palette_mid, palette_window, 0.4),
+                        groove * 0.5,
+                        None,
+                        None,
+                    );
+                    let filled = h * frac.max(0.0);
+                    self.push_rect_node(
+                        group,
+                        x,
+                        h - filled,
+                        groove,
+                        filled,
+                        color,
+                        groove * 0.5,
+                        None,
+                        None,
+                    );
+                    let handle = (w.min(h) * 0.35).clamp(5.0, 10.0);
+                    let hy = (h - handle) * (1.0 - frac).clamp(0.0, 1.0);
+                    self.push_rect_node(
+                        group,
+                        (w - handle) * 0.5,
+                        hy,
+                        handle,
+                        handle,
+                        palette_base,
+                        handle * 0.5,
+                        Some(Border::new(1.0, color)),
+                        None,
+                    );
+                } else {
+                    let y = (h - groove) * 0.5;
+                    self.push_rect_node(
+                        group,
+                        0.0,
+                        y,
+                        w,
+                        groove,
+                        mix_color(palette_mid, palette_window, 0.4),
+                        groove * 0.5,
+                        None,
+                        None,
+                    );
+                    let filled = w * frac.max(0.0);
+                    self.push_rect_node(
+                        group,
+                        0.0,
+                        y,
+                        filled,
+                        groove,
+                        color,
+                        groove * 0.5,
+                        None,
+                        None,
+                    );
+                    let handle = (w.min(h) * 0.55).clamp(8.0, 16.0);
+                    let hx = (w - handle) * frac.clamp(0.0, 1.0);
+                    self.push_rect_node(
+                        group,
+                        hx,
+                        (h - handle) * 0.5,
+                        handle,
+                        handle,
+                        palette_base,
+                        handle * 0.5,
+                        Some(Border::new(1.0, color)),
+                        None,
+                    );
+                }
+            }
+            "RangeSlider" => {
+                let first = self.read_number(object, "first", 0.0);
+                let second = self.read_number(object, "second", 0.0);
+                let from = self.read_number(object, "from", 0.0);
+                let to = self.read_number(object, "to", 1.0);
+                let denominator = (to - from).max(1e-6);
+                let a = ((first - from) / denominator).clamp(0.0, 1.0) as f32;
+                let b = ((second - from) / denominator).clamp(0.0, 1.0) as f32;
+                let (lo, hi) = (a.min(b), a.max(b));
+                let y = (h - 4.0) * 0.5;
+                self.push_rect_node(
+                    group,
+                    0.0,
+                    y,
+                    w,
+                    4.0,
+                    mix_color(palette_mid, palette_window, 0.4),
+                    2.0,
+                    None,
+                    None,
+                );
+                self.push_rect_node(group, w * lo, y, w * (hi - lo), 4.0, accent, 2.0, None, None);
+                let handle = (w.min(h) * 0.55).clamp(8.0, 16.0);
+                for pos in [lo, hi] {
+                    self.push_rect_node(
+                        group,
+                        (w - handle) * pos,
+                        (h - handle) * 0.5,
+                        handle,
+                        handle,
+                        palette_base,
+                        handle * 0.5,
+                        Some(Border::new(1.0, accent)),
+                        None,
+                    );
+                }
+            }
+            "ProgressBar" => {
+                let from = self.read_number(object, "from", 0.0);
+                let to = self.read_number(object, "to", 1.0);
+                let value = self.read_number(object, "value", from);
+                let denominator = to - from;
+                let mut frac = if denominator.abs() < 1e-9 {
+                    0.0
+                } else {
+                    ((value - from) / denominator).clamp(0.0, 1.0) as f32
+                };
+                if self.read_bool(object, "reverse", false) {
+                    frac = 1.0 - frac;
+                }
+                let vertical = self.read_number(object, "orientation", 1.0).round() as i64 == 2;
+                let indeterminate = self.read_bool(object, "indeterminate", false);
+                let track = mix_color(palette_mid, palette_window, 0.45);
+                if vertical {
+                    let bx = (w - 6.0).max(0.0) * 0.5;
+                    self.push_rect_node(group, bx, 0.0, (w).min(6.0), h, track, 3.0, None, None);
+                    if indeterminate {
+                        self.push_rect_node(
+                            group,
+                            bx,
+                            h * 0.35,
+                            w.min(6.0),
+                            h * 0.3,
+                            accent,
+                            3.0,
+                            None,
+                            None,
+                        );
+                    } else {
+                        self.push_rect_node(
+                            group,
+                            bx,
+                            h * (1.0 - frac),
+                            w.min(6.0),
+                            h * frac,
+                            accent,
+                            3.0,
+                            None,
+                            None,
+                        );
+                    }
+                } else {
+                    let th = h.min(6.0).max(2.0);
+                    let by = (h - th) * 0.5;
+                    self.push_rect_node(group, 0.0, by, w, th, track, th * 0.5, None, None);
+                    if indeterminate {
+                        self.push_rect_node(
+                            group,
+                            w * 0.35,
+                            by,
+                            w * 0.3,
+                            th,
+                            accent,
+                            th * 0.5,
+                            None,
+                            None,
+                        );
+                    } else {
+                        self.push_rect_node(
+                            group,
+                            if self.read_bool(object, "reverse", false) {
+                                w * (1.0 - frac)
+                            } else {
+                                0.0
+                            },
+                            by,
+                            w * frac,
+                            th,
+                            accent,
+                            th * 0.5,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+            "BusyIndicator" => {
+                let size = w.min(h).max(4.0);
+                let r = (size * 0.5 - 3.0).max(1.0);
+                let cx = w * 0.5;
+                let cy = h * 0.5;
+                let mut path = ShapePath::new([cx + r, cy]);
+                path.commands.push(PathCommand::AngleArc {
+                    center: [cx, cy],
+                    rx: r,
+                    ry: r,
+                    start_deg: -90.0,
+                    sweep_deg: 270.0,
+                });
+                path.stroke = Some(Stroke::new(3.0, accent).cap(LineCap::Round));
+                self.push_shape_node(group, 0.0, 0.0, w, h, vec![path]);
+            }
+            "ScrollBar" => {
+                let position = self.read_number(object, "position", 0.0).clamp(0.0, 1.0) as f32;
+                let size = self.read_number(object, "size", 0.0).clamp(0.0, 1.0) as f32;
+                let size = if size <= 0.0 { 0.2 } else { size.min(1.0) };
+                let vertical = self.read_number(object, "orientation", 1.0).round() as i64 == 2;
+                let track = mix_color(palette_mid, palette_window, 0.55);
+                self.push_rect_node(group, 0.0, 0.0, w, h, track, 3.0, None, None);
+                let pos = (position * (1.0 - size).max(0.0)).clamp(0.0, 1.0);
+                if vertical {
+                    let hh = (h * size).max(4.0).min(h);
+                    let hy = (h - hh) * pos;
+                    self.push_rect_node(group, 0.0, hy, w, hh, accent, 3.0, None, None);
+                } else {
+                    let hw = (w * size).max(4.0).min(w);
+                    let hx = (w - hw) * pos;
+                    self.push_rect_node(group, hx, 0.0, hw, h, accent, 3.0, None, None);
+                }
+            }
+            "TextField" | "TextArea" => {
+                let text = self.read_string(object, "displayText", "");
+                let text = if text.is_empty() {
+                    self.read_string(object, "text", "")
+                } else {
+                    text
+                };
+                let placeholder = self.read_string(object, "placeholderText", "");
+                let (content, color) = if text.is_empty() && !placeholder.is_empty() {
+                    (
+                        placeholder,
+                        self.read_optional_color(object, "placeholderTextColor")
+                            .unwrap_or(palette_mid),
+                    )
+                } else {
+                    (text, self.read_color(object, "color", palette_text))
+                };
+                text_style.horizontal_alignment = match self
+                    .read_number(object, "horizontalAlignment", 0.0)
+                    .round()
+                    as i64
+                {
+                    v if v & 4 != 0 => HorizontalAlignment::Center,
+                    v if v & 2 != 0 => HorizontalAlignment::Right,
+                    _ => HorizontalAlignment::Left,
+                };
+                text_style.vertical_alignment = if type_name == "TextArea" {
+                    VerticalAlignment::Top
+                } else {
+                    VerticalAlignment::Center
+                };
+                if !synth_text {
+                    // Custom contentItem renders the text.
+                } else if !content.is_empty() {
+                    self.push_text_node(
+                        group,
+                        pad_l,
+                        pad_t,
+                        (w - pad_l - pad_r).max(0.0),
+                        (h - pad_t - pad_b).max(0.0),
+                        &content,
+                        text_style,
+                        if enabled { color } else { fade(color, 0.6) },
+                    );
+                }
+                if type_name == "TextArea" {
+                    self.scene
+                        .set_clip(group, Some(ClipRect::full(w, h)));
+                }
+            }
+            "ComboBox" => {
+                let text = self.read_string(object, "displayText", "");
+                let text = if text.is_empty() {
+                    self.read_string(object, "currentText", "")
+                } else {
+                    text
+                };
+                let color = if enabled { palette_button_text } else { fade(palette_button_text, 0.6) };
+                if synth_text && !text.is_empty() {
+                    text_style.horizontal_alignment = HorizontalAlignment::Left;
+                    text_style.vertical_alignment = VerticalAlignment::Center;
+                    self.push_text_node(
+                        group,
+                        pad_l,
+                        pad_t,
+                        (w - pad_l - pad_r - 18.0).max(0.0),
+                        (h - pad_t - pad_b).max(0.0),
+                        &text,
+                        text_style,
+                        color,
+                    );
+                }
+                let arrow_w = 8.0f32;
+                let arrow_h = 5.0f32;
+                let ax = (w - pad_r - arrow_w - 2.0).max(0.0);
+                let ay = (h - arrow_h) * 0.5;
+                let path = ShapePath::new([ax, ay])
+                    .line_to([ax + arrow_w, ay])
+                    .line_to([ax + arrow_w * 0.5, ay + arrow_h])
+                    .close()
+                    .fill(palette_button_text);
+                self.push_shape_node(group, 0.0, 0.0, w, h, vec![path]);
+            }
+            "PageIndicator" => {
+                let count = self.read_number(object, "count", 0.0).round().max(0.0) as usize;
+                let current = self.read_number(object, "currentIndex", 0.0).round() as i64;
+                let dot = 7.0f32.min(h.max(4.0)).max(4.0);
+                let gap = 4.0f32;
+                let total = count as f32 * dot + count.saturating_sub(1) as f32 * gap;
+                let start = ((w - total) * 0.5).max(0.0);
+                for idx in 0..count {
+                    let color = if idx as i64 == current { accent } else { palette_mid };
+                    self.push_rect_node(
+                        group,
+                        start + idx as f32 * (dot + gap),
+                        (h - dot) * 0.5,
+                        dot,
+                        dot,
+                        color,
+                        dot * 0.5,
+                        None,
+                        None,
+                    );
+                }
+            }
+            "MenuItem" => {
+                let text = self.read_string(object, "text", "");
+                let highlighted = self.read_bool(object, "highlighted", false);
+                let checked = self.read_bool(object, "checked", false);
+                let color = if highlighted {
+                    palette_highlighted_text
+                } else if enabled {
+                    palette_text
+                } else {
+                    fade(palette_text, 0.5)
+                };
+                if checked {
+                    let stroke = Stroke::new(1.6, accent);
+                    let path = ShapePath::new([pad_l + 2.0, h * 0.5])
+                        .line_to([pad_l + 6.0, h * 0.5 + 4.0])
+                        .line_to([pad_l + 12.0, h * 0.5 - 4.0])
+                        .stroke(stroke);
+                    self.push_shape_node(group, 0.0, 0.0, w, h, vec![path]);
+                }
+                if !text.is_empty() {
+                    text_style.horizontal_alignment = HorizontalAlignment::Left;
+                    text_style.vertical_alignment = VerticalAlignment::Center;
+                    self.push_text_node(
+                        group,
+                        pad_l + if checked { 16.0 } else { 0.0 },
+                        pad_t,
+                        (w - pad_l - pad_r).max(0.0),
+                        (h - pad_t - pad_b).max(0.0),
+                        &text,
+                        text_style,
+                        color,
+                    );
+                }
+            }
+            "MenuSeparator" => {
+                let mid = palette_mid;
+                self.push_rect_node(
+                    group,
+                    0.0,
+                    (h * 0.5).max(0.0),
+                    w,
+                    1.0,
+                    mid,
+                    0.0,
+                    None,
+                    None,
+                );
+            }
+            "Dialog" | "Popup" => {
+                let title = self.read_string(object, "title", "");
+                if synth_text && !title.is_empty() && w > 0.0 && h > 0.0 {
+                    text_style.horizontal_alignment = HorizontalAlignment::Left;
+                    text_style.vertical_alignment = VerticalAlignment::Top;
+                    text_style.weight = 600;
+                    let title_h = (h * 0.22).clamp(24.0, 44.0);
+                    self.push_text_node(
+                        group,
+                        12.0,
+                        8.0,
+                        (w - 24.0).max(0.0),
+                        (title_h - 8.0).max(0.0),
+                        &title,
+                        text_style,
+                        palette_window_text,
+                    );
+                }
+            }
+            "ToolTip" => {
+                let text = self.read_string(object, "text", "");
+                if synth_text && !text.is_empty() {
+                    text_style.horizontal_alignment = HorizontalAlignment::Center;
+                    text_style.vertical_alignment = VerticalAlignment::Center;
+                    self.push_text_node(
+                        group,
+                        6.0,
+                        4.0,
+                        (w - 12.0).max(0.0),
+                        (h - 8.0).max(0.0),
+                        &text,
+                        text_style,
+                        palette_window_text,
+                    );
+                }
+            }
+            "Header" | "Footer" | "ApplicationHeader" | "ToolBar" => {
+                let title = self.read_string(object, "title", "");
+                if synth_text && !title.is_empty() {
+                    text_style.horizontal_alignment = HorizontalAlignment::Left;
+                    text_style.vertical_alignment = VerticalAlignment::Center;
+                    text_style.weight = 600;
+                    self.push_text_node(
+                        group,
+                        pad_l,
+                        pad_t,
+                        (w - pad_l - pad_r).max(0.0),
+                        (h - pad_t - pad_b).max(0.0),
+                        &title,
+                        text_style,
+                        palette_window_text,
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        let children: Vec<ObjectId> = self.engine.children(object).to_vec();
+        for child in children {
+            if Some(child) == custom_bg {
+                continue;
+            }
+            let is_content = Some(child) == custom_content;
+            if let Some(node) = self.push_object(Some(group), child, depth + 1) {
+                if is_content {
+                    let zero = self
+                        .scene
+                        .node(node)
+                        .map(|n| n.size[0] <= 0.0 || n.size[1] <= 0.0)
+                        .unwrap_or(false);
+                    if zero {
+                        self.scene.set_size(node, w, h);
+                    }
+                }
+            }
+        }
+        group
+    }
+
     fn node_kind(&mut self, object: ObjectId, type_name: &str) -> NodeKind {
         match type_name {
             "Rectangle" => {
@@ -1345,6 +3197,8 @@ impl<'a> SceneBuilder<'a> {
             "y",
             "width",
             "height",
+            "implicitWidth",
+            "implicitHeight",
             "z",
             "opacity",
             "visible",
@@ -2204,13 +4058,30 @@ impl<'a> SceneBuilder<'a> {
     }
 
     fn read_border(&mut self, object: ObjectId) -> Option<Border> {
-        let group = self.read_object_property(object, "border")?;
-        let width = self.read_number(group, "width", 0.0).max(0.0) as f32;
-        if width <= 0.0 {
-            return None;
+        if let Some(group) = self.read_object_property(object, "border") {
+            let width = self.read_number(group, "width", 0.0).max(0.0) as f32;
+            if width <= 0.0 {
+                return None;
+            }
+            let color = self.read_color(group, "color", Color::BLACK);
+            return Some(Border::new(width, color));
         }
-        let color = self.read_color(group, "color", Color::BLACK);
-        Some(Border::new(width, color))
+        if let Ok(QmlValue::Map(map)) = self.engine.get_property(object, "border") {
+            let width = match map.get("width") {
+                Some(QmlValue::Number(n)) => *n,
+                _ => 0.0,
+            }
+            .max(0.0) as f32;
+            if width <= 0.0 {
+                return None;
+            }
+            let color = match map.get("color") {
+                Some(QmlValue::String(s)) => Color::parse(s).unwrap_or(Color::BLACK),
+                _ => Color::BLACK,
+            };
+            return Some(Border::new(width, color));
+        }
+        None
     }
 
     fn read_text_style(&mut self, object: ObjectId) -> TextStyle {
@@ -2252,34 +4123,68 @@ impl<'a> SceneBuilder<'a> {
         // Text.RichText (3) and Text.AutoText (2) accept basic rich markup.
         let text_format = self.read_number(object, "textFormat", 0.0).round() as i64;
         style.rich_text = matches!(text_format, 2 | 3);
-        let Some(font) = self.read_object_property(object, "font") else {
-            return style;
-        };
-        let family = self.read_string(font, "family", "");
-        if !family.is_empty() {
-            style.font_family = family;
-        }
-        let pixel_size = self.read_number(font, "pixelSize", 0.0);
-        if pixel_size > 0.0 {
-            style.font_size = pixel_size as f32;
-        } else {
-            let point_size = self.read_number(font, "pointSize", 0.0);
-            if point_size > 0.0 {
-                style.font_size = (point_size * 4.0 / 3.0) as f32;
+        if let Some(font) = self.read_object_property(object, "font") {
+            let family = self.read_string(font, "family", "");
+            if !family.is_empty() {
+                style.font_family = family;
             }
-        }
-        if self.read_bool(font, "bold", false) {
-            style.weight = 700;
-        } else {
-            let weight = self.read_number(font, "weight", 400.0) as i64;
-            if (100..=900).contains(&weight) {
-                style.weight = weight as u16;
+            let pixel_size = self.read_number(font, "pixelSize", 0.0);
+            if pixel_size > 0.0 {
+                style.font_size = pixel_size as f32;
+            } else {
+                let point_size = self.read_number(font, "pointSize", 0.0);
+                if point_size > 0.0 {
+                    style.font_size = (point_size * 4.0 / 3.0) as f32;
+                }
             }
-        }
-        style.italic = self.read_bool(font, "italic", false);
-        let spacing = self.read_number(font, "letterSpacing", 0.0);
-        if spacing != 0.0 {
-            style.letter_spacing = spacing as f32;
+            if self.read_bool(font, "bold", false) {
+                style.weight = 700;
+            } else {
+                let weight = self.read_number(font, "weight", 400.0) as i64;
+                if (100..=900).contains(&weight) {
+                    style.weight = weight as u16;
+                }
+            }
+            style.italic = self.read_bool(font, "italic", false);
+            let spacing = self.read_number(font, "letterSpacing", 0.0);
+            if spacing != 0.0 {
+                style.letter_spacing = spacing as f32;
+            }
+        } else if let Ok(QmlValue::Map(map)) = self.engine.get_property(object, "font") {
+            if let Some(QmlValue::String(family)) = map.get("family") {
+                if !family.is_empty() {
+                    style.font_family = family.clone();
+                }
+            }
+            let pixel_size = match map.get("pixelSize") {
+                Some(QmlValue::Number(n)) => *n,
+                _ => 0.0,
+            };
+            if pixel_size > 0.0 {
+                style.font_size = pixel_size as f32;
+            } else {
+                let point_size = match map.get("pointSize") {
+                    Some(QmlValue::Number(n)) => *n,
+                    _ => 0.0,
+                };
+                if point_size > 0.0 {
+                    style.font_size = (point_size * 4.0 / 3.0) as f32;
+                }
+            }
+            let bold = matches!(map.get("bold"), Some(QmlValue::Bool(true)));
+            if bold {
+                style.weight = 700;
+            } else if let Some(QmlValue::Number(weight)) = map.get("weight") {
+                if (100.0..=900.0).contains(weight) {
+                    style.weight = *weight as u16;
+                }
+            }
+            style.italic = matches!(map.get("italic"), Some(QmlValue::Bool(true)));
+            if let Some(QmlValue::Number(spacing)) = map.get("letterSpacing") {
+                if *spacing != 0.0 {
+                    style.letter_spacing = *spacing as f32;
+                }
+            }
         }
         style
     }
@@ -2427,8 +4332,8 @@ fn is_non_visual_type(type_name: &str) -> bool {
             | "AudioInput"
             | "SoundEffect"
             | "MediaMetaData"
-            | "MenuItem"
-            | "MenuSeparator"
+            | "border"
+            | "clippingRectangleBorder"
             | "Action"
             | "Settings"
             | "Config"
@@ -3111,6 +5016,82 @@ fn flatten_numeric_value(value: &QmlValue, out: &mut Vec<f32>) {
         }
         _ => {}
     }
+}
+
+fn css_color(hex: &str) -> Color {
+    Color::parse(hex).unwrap_or(Color::BLACK)
+}
+
+fn mix_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+fn fade(color: Color, alpha: f32) -> Color {
+    Color {
+        a: (color.a * alpha).clamp(0.0, 1.0),
+        ..color
+    }
+}
+
+fn is_control_visual_type(type_name: &str) -> bool {
+    matches!(
+        type_name,
+        "Control"
+            | "Pane"
+            | "Frame"
+            | "Page"
+            | "ScrollablePage"
+            | "ToolBar"
+            | "Header"
+            | "Footer"
+            | "ApplicationHeader"
+            | "HeaderView"
+            | "GroupBox"
+            | "Container"
+            | "FormLayout"
+            | "ScrollView"
+            | "DialogButtonBox"
+            | "Button"
+            | "ToolButton"
+            | "RoundButton"
+            | "DelayButton"
+            | "AbstractButton"
+            | "DialogButton"
+            | "CheckBox"
+            | "RadioButton"
+            | "Switch"
+            | "CheckDelegate"
+            | "RadioDelegate"
+            | "SwitchDelegate"
+            | "SwipeDelegate"
+            | "ItemDelegate"
+            | "BasicListItem"
+            | "SwipeListItem"
+            | "Slider"
+            | "RangeSlider"
+            | "ProgressBar"
+            | "BusyIndicator"
+            | "ScrollBar"
+            | "TextField"
+            | "TextArea"
+            | "ComboBox"
+            | "TabBar"
+            | "TabButton"
+            | "Popup"
+            | "Dialog"
+            | "Menu"
+            | "MenuItem"
+            | "MenuSeparator"
+            | "Drawer"
+            | "ToolTip"
+            | "PageIndicator"
+    )
 }
 
 fn resolve_image_path(source: &str, base_dir: Option<&Path>) -> PathBuf {
