@@ -3876,11 +3876,7 @@ impl<'a> SceneBuilder<'a> {
                 } else {
                     width.max(height).max(1.0) * 0.5
                 };
-                Some(Gradient::Radial {
-                    center,
-                    radius,
-                    stops,
-                })
+                Some(Gradient::radial(center, radius, stops))
             }
             _ => None,
         }
@@ -4053,11 +4049,7 @@ impl<'a> SceneBuilder<'a> {
                 let r = self.read_number(object, "centerRadius", 0.0) as f32;
                 if r > 0.0 { r } else { width.max(height).max(1.0) * 0.5 }
             };
-            Gradient::Radial {
-                center,
-                radius,
-                stops,
-            }
+            Gradient::radial(center, radius, stops)
         };
         let node = self.scene.push_node(
             parent,
@@ -5014,11 +5006,11 @@ fn cv_gradient_from_map(g: &std::collections::BTreeMap<String, QmlValue>) -> Opt
             end: [coords[2], coords[3]],
             stops,
         }),
-        "radial" if coords.len() >= 6 => Some(Gradient::Radial {
-            center: [coords[3], coords[4]],
-            radius: coords[5].max(coords[2]).max(1.0),
+        "radial" if coords.len() >= 6 => Some(Gradient::radial(
+            [coords[3], coords[4]],
+            coords[5].max(coords[2]).max(1.0),
             stops,
-        }),
+        )),
         _ => None,
     }
 }

@@ -167,16 +167,291 @@ fn svg_css_selectors_style_attribute_clip_text_and_use() {
 }
 
 #[test]
-fn svg_unsupported_filter_reports_explicit_error_and_diagnostic() {
+fn svg_filter_blur_offset_flood_chain() {
+    // Gaussian blur spreads a white bar; offset then moves it.
+    let svg = r##"<svg width="20" height="20" viewBox="0 0 20 20">
+        <defs><filter id="f" x="-50%" y="-50%" width="200%" height="200%">
+            <feGaussianBlur stdDeviation="2"/>
+        </filter></defs>
+        <rect x="9" y="0" width="2" height="20" fill="#ffffff" filter="url(#f)"/>
+    </svg>"##;
+    let (_img, diags) = decode_svg_bytes_with_diagnostics(svg.as_bytes(), Some(20), Some(20)).unwrap();
+    assert!(!diags.iter().any(|d| d.contains("filter")), "{diags:?}");
+    let img = decode_svg(svg, 20, 20);
+    let center = svg_pixel(&img, 10, 10);
+    assert!(center[3] > 20, "blurred center should have alpha, {center:?}");
+    assert!(center[0] > 100, "blurred center should be bright, {center:?}");
+    let far = svg_pixel(&img, 0, 10);
+    assert!(far[3] < center[3], "far pixel dimmer than center {far:?} vs {center:?}");
+
+    let off = r##"<svg width="20" height="20" viewBox="0 0 20 20">
+        <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+            <feOffset dx="5" dy="3"/>
+        </filter></defs>
+        <rect x="2" y="2" width="4" height="4" fill="#ff0000" filter="url(#f)"/>
+    </svg>"##;
+    let img = decode_svg(off, 20, 20);
+    assert_eq!(svg_pixel(&img, 8, 6), [255, 0, 0, 255]);
+    assert_eq!(svg_pixel(&img, 3, 3)[3], 0, "origin vacated by offset");
+
+    let flood = r##"<svg width="10" height="10" viewBox="0 0 10 10">
+        <defs><filter id="f"><feFlood flood-color="#00ff00" flood-opacity="0.5"/></filter></defs>
+        <rect x="2" y="2" width="4" height="4" fill="#ff0000" filter="url(#f)"/>
+    </svg>"##;
+    let img = decode_svg(flood, 10, 10);
+    // Flood paints the whole filter region (default -10%..120% of bbox),
+    // so pixels near the rect are green at 50% alpha.
+    let p = svg_pixel(&img, 3, 3);
+    assert!(p[1] > 200 && p[3] > 100, "flood green half alpha {p:?}");
+}
+
+#[test]
+fn svg_filter_composite_blend_colormatrix_transfer() {
+    // feComposite in: red source clipped by blue in2 alpha.
+    let comp = r##"<svg width="20" height="20" viewBox="0 0 20 20">
+        <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+            <feFlood flood-color="#0000ff" result="bg"/>
+            <feComposite in="SourceGraphic" in2="bg" operator="in"/>
+        </filter></defs>
+        <rect x="2" y="2" width="16" height="16" fill="#ff0000" filter="url(#f)"/>
+    </svg>"##;
+    let img = decode_svg(comp, 20, 20);
+    assert_eq!(svg_pixel(&img, 10, 10), [255, 0, 0, 255], "in keeps source inside in2");
+
+    // feComposite out: source outside in2 => everything (in2 opaque everywhere) removed.
+    let comp_out = r##"<svg width="20" height="20" viewBox="0 0 20 20">
+        <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+            <feFlood flood-color="#0000ff" result="bg"/>
+            <feComposite in="SourceGraphic" in2="bg" operator="out"/>
+        </filter></defs>
+        <rect x="2" y="2" width="16" height="16" fill="#ff0000" filter="url(#f)"/>
+    </svg>"##;
+    let img = decode_svg(comp_out, 20, 20);
+    assert_eq!(svg_pixel(&img, 10, 10)[3], 0, "out removes source where in2 opaque");
+
+    // feBlend multiply: bluing 50% grey over white => grey.
+    let blend = r##"<svg width="10" height="10" viewBox="0 0 10 10">
+        <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10">
+            <feFlood flood-color="#808080" result="bg"/>
+            <feBlend in="SourceGraphic" in2="bg" mode="multiply"/>
+        </filter></defs>
+        <rect width="10" height="10" fill="#ffffff" filter="url(#f)"/>
+    </svg>"##;
+    let img = decode_svg(blend, 10, 10);
+    let p = svg_pixel(&img, 5, 5);
+    assert!(p[0] > 100 && p[0] < 170 && p[3] == 255, "multiply white*grey={p:?}");
+
+    // feColorMatrix saturate=0 => grey (luminance weights).
+    let gray = r##"<svg width="10" height="10" viewBox="0 0 10 10">
+        <defs><filter id="f"><feColorMatrix type="saturate" values="0"/></filter></defs>
+        <rect width="10" height="10" fill="#ff0000" filter="url(#f)"/>
+    </svg>"##;
+    let img = decode_svg(gray, 10, 10);
+    let p = svg_pixel(&img, 5, 5);
+    // linearRGB: 0.213 (sRGB red=1 -> linear 1) -> linear_to_srgb =
+    // ~0.498*255 = 127. In sRGB interpolation it would be 0.213*255 ~ 54.
+    assert!((p[0] as i32 - p[1] as i32).abs() <= 3 && p[0] > 110 && p[0] < 145, "desaturated red {p:?}");
+
+    // feColorMatrix luminanceToAlpha: red => alpha ~ 0.2125*255.
+    let lta = r##"<svg width="10" height="10" viewBox="0 0 10 10">
+        <defs><filter id="f"><feColorMatrix type="luminanceToAlpha"/></filter></defs>
+        <rect width="10" height="10" fill="#ff0000" filter="url(#f)"/>
+    </svg>"##;
+    let img = decode_svg(lta, 10, 10);
+    let p = svg_pixel(&img, 5, 5);
+    assert!(p[3] > 40 && p[3] < 70, "luminanceToAlpha alpha {p:?}");
+
+    // feComponentTransfer linear slope 0.5 intercept 0 on red channel.
+    let ct = r##"<svg width="10" height="10" viewBox="0 0 10 10">
+        <defs><filter id="f"><feComponentTransfer>
+            <feFuncR type="linear" slope="0.5"/>
+        </feComponentTransfer></filter></defs>
+        <rect width="10" height="10" fill="#ff0000" filter="url(#f)"/>
+    </svg>"##;
+    let img = decode_svg(ct, 10, 10);
+    let p = svg_pixel(&img, 5, 5);
+    // linearRGB: slope 0.5 on linear 1.0 -> 0.5 -> sRGB ~0.735*255 = 188.
+    // (sRGB interpolation would give 128.)
+    assert!(p[0] > 170 && p[0] < 205, "halved red {p:?}");
+}
+
+#[test]
+fn svg_filter_merge_morphology_tile_and_region() {
+    // feMerge: blue offset copy under source.
+    let merge = r##"<svg width="20" height="20" viewBox="0 0 20 20">
+        <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+            <feOffset in="SourceGraphic" dx="4" dy="0" result="off"/>
+            <feMerge><feMergeNode in="off"/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter></defs>
+        <rect x="2" y="8" width="4" height="4" fill="#ff0000" filter="url(#f)"/>
+    </svg>"##;
+    let img = decode_svg(merge, 20, 20);
+    assert_eq!(svg_pixel(&img, 3, 9), [255, 0, 0, 255], "source in merge");
+    assert_eq!(svg_pixel(&img, 7, 9), [255, 0, 0, 255], "offset copy in merge");
+
+    // feMorphology dilate grows the rect.
+    let morph = r##"<svg width="20" height="20" viewBox="0 0 20 20">
+        <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+            <feMorphology operator="dilate" radius="2"/>
+        </filter></defs>
+        <rect x="8" y="8" width="4" height="4" fill="#ff0000" filter="url(#f)"/>
+    </svg>"##;
+    let img = decode_svg(morph, 20, 20);
+    assert_eq!(svg_pixel(&img, 6, 10), [255, 0, 0, 255], "dilated left");
+    assert_eq!(svg_pixel(&img, 13, 10), [255, 0, 0, 255], "dilated right");
+    assert_eq!(svg_pixel(&img, 5, 10)[3], 0, "beyond dilation radius");
+
+    // Filter region clips output: offset result outside region is cut.
+    let clipped = r##"<svg width="20" height="20" viewBox="0 0 20 20">
+        <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="20">
+            <feOffset dx="8" dy="0"/>
+        </filter></defs>
+        <rect x="2" y="8" width="4" height="4" fill="#ff0000" filter="url(#f)"/>
+    </svg>"##;
+    let img = decode_svg(clipped, 20, 20);
+    // Offset rect lands at x=10..13 but region is width=10 (x<10), so
+    // the whole shifted rect is clipped away.
+    assert_eq!(svg_pixel(&img, 11, 9)[3], 0, "offset result outside region clipped");
+    assert_eq!(svg_pixel(&img, 9, 9)[3], 0, "unshifted origin vacated");
+}
+
+#[test]
+fn svg_filter_unsupported_primitives_diagnostic() {
+    for prim in ["<feTurbulence/>", "<feDisplacementMap scale=\"5\"/>", "<feDiffuseLighting/>"] {
+        let svg = format!(
+            r##"<svg width="10" height="10"><defs><filter id="f">{prim}</filter></defs><rect width="10" height="10" fill="red" filter="url(#f)"/></svg>"##
+        );
+        let (_img, diags) = decode_svg_bytes_with_diagnostics(svg.as_bytes(), Some(10), Some(10)).unwrap();
+        assert!(diags.iter().any(|d| d.contains("not supported")), "{prim} {diags:?}");
+    }
+    // Supported Gaussian blur now decodes cleanly (replaces old error expectation).
     let svg = br##"<svg width="10" height="10"><defs><filter id="f"><feGaussianBlur stdDeviation="2"/></filter></defs><rect width="10" height="10" fill="red" filter="url(#f)"/></svg>"##;
-    let err = decode_svg_bytes_with_size(svg, 10, 10).unwrap_err();
-    assert!(err.to_string().contains("filter"), "error was {err}");
-    let (_img, diagnostics) = decode_svg_bytes_with_diagnostics(svg, Some(10), Some(10)).unwrap();
-    assert!(diagnostics.iter().any(|d| d.contains("filter")), "{diagnostics:?}");
-    // Limits still apply to SVGs.
+    let img = decode_svg_bytes_with_size(svg, 10, 10).unwrap();
+    assert_eq!(img.width, 10);
+    assert!(img.rgba.chunks_exact(4).any(|p| p[3] > 0), "blurred red has alpha");
     let mut limits = ImageDecodeLimits::default();
     limits.max_dimension = 4;
     assert!(decode_svg_bytes_with_limits(svg, &limits).is_err());
+}
+
+#[test]
+fn svg_mask_luminance_vs_alpha_and_units() {
+    // Blue mask shape: luminance ~0.072 => almost hidden; alpha => visible.
+    let lum = r##"<svg width="20" height="20" viewBox="0 0 20 20">
+        <defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+            <rect x="4" y="4" width="12" height="12" fill="#0000ff" fill-opacity="0.9"/>
+        </mask></defs>
+        <rect width="20" height="20" fill="#ff8800" mask="url(#m)"/>
+    </svg>"##;
+    let img = decode_svg(lum, 20, 20);
+    let p = svg_pixel(&img, 10, 10);
+    // luminance*alpha = 0.0721*0.9 ≈ 0.065 => alpha ≈ 17
+    assert!(p[3] < 40, "luminance mask dims blue shape {p:?}");
+
+    let alpha_m = r##"<svg width="20" height="20" viewBox="0 0 20 20">
+        <defs><mask id="m" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+            <rect x="4" y="4" width="12" height="12" fill="#0000ff" fill-opacity="0.9"/>
+        </mask></defs>
+        <rect width="20" height="20" fill="#ff8800" mask="url(#m)"/>
+    </svg>"##;
+    let img = decode_svg(alpha_m, 20, 20);
+    let p = svg_pixel(&img, 10, 10);
+    assert!(p[3] > 200, "alpha mask keeps blue shape {p:?}");
+    assert_eq!(svg_pixel(&img, 1, 1)[3], 0, "outside mask tile");
+
+    // Gradient mask content with transform: gradient red (lum .2125) vs white.
+    let grad = r##"<svg width="20" height="20" viewBox="0 0 20 20">
+        <defs>
+            <linearGradient id="mg" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+            </linearGradient>
+            <mask id="m" maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+                <rect x="0" y="0" width="20" height="20" fill="url(#mg)" transform="translate(0,0)"/>
+            </mask>
+        </defs>
+        <rect width="20" height="20" fill="#ff0000" mask="url(#m)"/>
+    </svg>"##;
+    let img = decode_svg(grad, 20, 20);
+    let left = svg_pixel(&img, 1, 10);
+    let right = svg_pixel(&img, 18, 10);
+    assert!(left[3] > 200, "white gradient start visible {left:?}");
+    assert!(right[3] < 60, "transparent gradient end hidden {right:?}");
+}
+
+#[test]
+fn svg_radial_focal_and_elliptical_gradient() {
+    // Focal shifted toward top-left: image brighter toward focal side.
+    let focal = r##"<svg width="40" height="40" viewBox="0 0 40 40">
+        <defs><radialGradient id="r" cx="50%" cy="50%" r="50%" fx="25%" fy="25%">
+            <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#000000"/>
+        </radialGradient></defs>
+        <rect width="40" height="40" fill="url(#r)"/>
+    </svg>"##;
+    let (_img, diags) = decode_svg_bytes_with_diagnostics(focal.as_bytes(), Some(40), Some(40)).unwrap();
+    assert!(!diags.iter().any(|d| d.contains("focal")), "{diags:?}");
+    let img = decode_svg(focal, 40, 40);
+    let near = svg_pixel(&img, 10, 10);
+    let far = svg_pixel(&img, 30, 30);
+    assert!(near[0] > far[0] + 30, "focal side brighter near={near:?} far={far:?}");
+
+    // Elliptical via gradientTransform scale(2,0.5) on a circle gradient.
+    let ell = r##"<svg width="40" height="40" viewBox="0 0 40 40">
+        <defs><radialGradient id="r" cx="50%" cy="50%" r="25%" gradientTransform="translate(20 20) scale(2 0.5) translate(-20 -20)">
+            <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#000000"/>
+        </radialGradient></defs>
+        <rect width="40" height="40" fill="url(#r)"/>
+    </svg>"##;
+    let img = decode_svg(ell, 40, 40);
+    // Along major axis (x) at distance 15 from center: still bright-ish.
+    let along_major = svg_pixel(&img, 35, 20);
+    // Along minor axis (y) at distance 15: much darker (past edge).
+    let along_minor = svg_pixel(&img, 20, 35);
+    assert!(along_major[0] > along_minor[0] + 40, "ellipse major={along_major:?} minor={along_minor:?}");
+}
+
+#[test]
+fn svg_rotated_text_has_no_diagnostic_and_paints() {
+    if FontStore::new().is_empty() {
+        return;
+    }
+    let rotated = r##"<svg width="60" height="60" viewBox="0 0 60 60">
+        <text x="30" y="30" font-size="16" fill="#ff0000" text-anchor="middle" transform="rotate(90 30 30)">Hi</text>
+    </svg>"##;
+    let (_img, diags) = decode_svg_bytes_with_diagnostics(rotated.as_bytes(), Some(60), Some(60)).unwrap();
+    assert!(!diags.iter().any(|d| d.contains("rotated")), "{diags:?}");
+    let img = decode_svg(rotated, 60, 60);
+    let red_pixels = img
+        .rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] > 150 && px[1] < 100 && px[3] > 32)
+        .count();
+    assert!(red_pixels > 10, "rotated text painted {red_pixels} px");
+    // Rotated text should be concentrated vertically: bounding box taller
+    // than wide (text runs top-to-bottom).
+    let mut minx = i32::MAX; let mut maxx = i32::MIN;
+    let mut miny = i32::MAX; let mut maxy = i32::MIN;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            let p = svg_pixel(&img, x, y);
+            if p[0] > 150 && p[3] > 32 {
+                minx = minx.min(x as i32); maxx = maxx.max(x as i32);
+                miny = miny.min(y as i32); maxy = maxy.max(y as i32);
+            }
+        }
+    }
+    assert!(maxx >= minx && maxy >= miny, "bbox sane");
+    let (bw, bh) = (maxx - minx + 1, maxy - miny + 1);
+    assert!(bh >= bw, "rotated-90 text bbox {bw}x{bh} should be vertical");
+
+    // Skewed text also paints without diagnostic.
+    let skewed = r##"<svg width="60" height="40" viewBox="0 0 60 40">
+        <text x="5" y="25" font-size="16" fill="#0000ff" transform="skewX(20)">Hi</text>
+    </svg>"##;
+    let (_img, diags) = decode_svg_bytes_with_diagnostics(skewed.as_bytes(), Some(60), Some(40)).unwrap();
+    assert!(!diags.iter().any(|d| d.contains("rotated")), "{diags:?}");
+    let img = decode_svg(skewed, 60, 40);
+    let blue = img.rgba.chunks_exact(4).filter(|px| px[2] > 150 && px[3] > 32).count();
+    assert!(blue > 5, "skewed text painted {blue} px");
 }
 
 #[test]

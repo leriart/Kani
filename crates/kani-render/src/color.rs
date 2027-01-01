@@ -550,7 +550,30 @@ pub enum Gradient {
         center: [f32; 2],
         radius: f32,
         stops: Vec<GradientStop>,
+        /// Focal point of a padded radial cone. Defaults to `center` when
+        /// callers build the legacy shape; SVG focal gradients set it.
+        focal: [f32; 2],
+        /// Elliptical radial axis transform. The lesser radius is `radius`,
+        /// the greater radius is `radius * major_ratio` (ratio in 1..=…).
+        /// `angle_deg` rotates the major axis. `None` means circular.
+        ellipse: Option<(f32, f32)>,
+        /// Radius of the focal (padding) circle (`fr`); `0` = point focal.
+        focal_radius: f32,
     },
+}
+
+impl Gradient {
+    /// Circular radial gradient (legacy constructor).
+    pub fn radial(center: [f32; 2], radius: f32, stops: Vec<GradientStop>) -> Self {
+        Gradient::Radial {
+            center,
+            radius,
+            stops,
+            focal: center,
+            ellipse: None,
+            focal_radius: 0.0,
+        }
+    }
 }
 
 impl Gradient {
@@ -571,6 +594,78 @@ impl Gradient {
         match self {
             Gradient::Linear { stops, .. } | Gradient::Radial { stops, .. } => stops.len(),
         }
+    }
+
+    /// Solves the SVG radial-cone parameter `t` for point `p`.
+    ///
+    /// The gradient is the family of circles `C(t) = F + t*(C-F)`,
+    /// `R(t) = t*r` (SVG 1.1 §11.3, focal `fr`); `t` is the root of the
+    /// quadratic `|P-C(t)|² = R(t)²`. For elliptical gradients the point is
+    /// first mapped into the unit circle, the same cone is solved there, and
+    /// the result is returned (the transform is affine, so t is preserved).
+    pub fn radial_t(&self, p: [f32; 2]) -> f32 {
+        let Gradient::Radial {
+            center,
+            radius,
+            focal,
+            focal_radius,
+            ellipse,
+            ..
+        } = self
+        else {
+            return 0.0;
+        };
+        let mut pt = p;
+        let mut c = *center;
+        let mut f = *focal;
+        let r = radius.abs().max(1e-5);
+        let fr = (*focal_radius).max(0.0);
+        if let Some((ratio, angle_deg)) = ellipse {
+            let ratio = ratio.max(1.0);
+            let (sin, cos) = angle_deg.to_radians().sin_cos();
+            // World -> gradient space: rotate by -angle around center, then
+            // scale the major (x) axis by 1/ratio so the ellipse becomes a
+            // circle of radius r in gradient space.
+            let unrot = |q: [f32; 2]| -> [f32; 2] {
+                let dx = q[0] - center[0];
+                let dy = q[1] - center[1];
+                [dx * cos + dy * sin, -dx * sin + dy * cos]
+            };
+            let to_unit = |q: [f32; 2]| -> [f32; 2] {
+                let u = unrot(q);
+                [u[0] / ratio, u[1]]
+            };
+            pt = to_unit(p);
+            c = [0.0, 0.0];
+            f = to_unit(*focal);
+            // `r` is the minor radius; in unit space the circle radius is
+            // still `r` because the major axis was scaled by axis ratio.
+        }
+        let dx = pt[0] - f[0];
+        let dy = pt[1] - f[1];
+        let dcx = c[0] - f[0];
+        let dcy = c[1] - f[1];
+        let dr = r - fr;
+        let a = dcx * dcx + dcy * dcy - dr * dr;
+        let b = -2.0 * (dx * dcx + dy * dcy) - 2.0 * fr * dr;
+        let cc = dx * dx + dy * dy - fr * fr;
+        if a.abs() < 1e-9 {
+            if b.abs() < 1e-9 {
+                return if cc <= 1e-9 { 0.0 } else { 1.0 };
+            }
+            return (-cc / b).max(0.0);
+        }
+        let disc = (b * b - 4.0 * a * cc).max(0.0);
+        let sq = disc.sqrt();
+        let t1 = (-b + sq) / (2.0 * a);
+        let t2 = (-b - sq) / (2.0 * a);
+        let t = match (t1 >= 0.0, t2 >= 0.0) {
+            (true, true) => t1.min(t2),
+            (true, false) => t1,
+            (false, true) => t2,
+            (false, false) => t1.max(t2).max(0.0),
+        };
+        t.max(0.0)
     }
 
     /// Resamples the gradient into exactly `n` evenly spaced stops. Used by
@@ -778,14 +873,14 @@ mod tests {
         assert!((linear.sample(0.5).a - 1.0).abs() < 1e-3);
         approx(linear.sample(2.0), Color::WHITE);
 
-        let radial = Gradient::Radial {
-            center: [5.0, 5.0],
-            radius: 5.0,
-            stops: vec![
+        let radial = Gradient::radial(
+            [5.0, 5.0],
+            5.0,
+            vec![
                 GradientStop::new(0.0, Color::WHITE),
                 GradientStop::new(1.0, Color::BLACK),
             ],
-        };
+        );
         assert!((radial.sample(0.25).r - 0.75).abs() < 1e-3);
         assert_eq!(radial.stop_count(), 2);
         let resampled = radial.resample(4);

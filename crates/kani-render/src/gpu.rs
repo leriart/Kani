@@ -4926,6 +4926,9 @@ fn build_rect_instance(
                 aux[2] = 2.0;
                 grad1 = [center[0], center[1], radius.max(0.0), 0.0];
             }
+            // Focal/elliptical radials take the ellipse branch below only in
+            // the CPU SVG rasterizer; the GPU shader stays circular (legacy
+            // fields above still apply via the same arm).
         }
         let resampled = g.resample(4);
         for (i, stop) in resampled.iter().enumerate().take(4) {
@@ -5348,14 +5351,14 @@ mod tests {
                 color: Color::WHITE,
                 radius: 0.0,
                 border: None,
-                gradient: Some(Gradient::Radial {
-                    center: [32.0, 32.0],
-                    radius: 32.0,
-                    stops: vec![
+                gradient: Some(Gradient::radial(
+                    [32.0, 32.0],
+                    32.0,
+                    vec![
                         crate::color::GradientStop::new(0.0, Color::WHITE),
                         crate::color::GradientStop::new(1.0, Color::BLACK),
                     ],
-                }),
+                )),
             },
         );
         scene.set_size(radial, 64.0, 64.0);

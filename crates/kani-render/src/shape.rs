@@ -813,25 +813,7 @@ fn sample_gradient(g: &Gradient, p: [f32; 2]) -> Color {
             };
             g.sample(t)
         }
-        Gradient::Radial {
-            center,
-            radius,
-            ..
-        } => {
-            let r = radius.abs().max(1e-5);
-            // Visual falloff only: hardware rsqrt with Newton refine
-            // (documented ε≲1e-5 rel; stops clamp t to [0,1] anyway).
-            // Geometry `dist()` elsewhere stays exact sqrt.
-            let dx = p[0] - center[0];
-            let dy = p[1] - center[1];
-            let d2 = dx.mul_add(dx, dy * dy);
-            let t = if d2 > 0.0 {
-                crate::color::rsqrt_approx_visual(d2) * d2 / r
-            } else {
-                0.0
-            };
-            g.sample(t)
-        }
+        Gradient::Radial { .. } => g.sample(g.radial_t(p)),
     }
 }
 
