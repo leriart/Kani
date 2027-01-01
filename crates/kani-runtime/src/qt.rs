@@ -234,6 +234,18 @@ fn qt_constants() -> Vec<(String, QmlValue)> {
     add("AlignAbsolute", 16.0);
     add("LeftToRight", 0.0);
     add("RightToLeft", 1.0);
+    add("Horizontal", 1.0);
+    add("Vertical", 2.0);
+    add("Up", 1.0);
+    add("Down", 2.0);
+    add("NoFocus", 0.0);
+    add("TabFocus", 1.0);
+    add("ClickFocus", 2.0);
+    add("StrongFocus", 11.0);
+    add("WheelFocus", 15.0);
+    add("Unchecked", 0.0);
+    add("PartiallyChecked", 1.0);
+    add("Checked", 2.0);
     add("ImhNone", 0.0);
     add("ImhNoPredictiveText", 1.0);
     add("ImhSensitiveData", 2.0);

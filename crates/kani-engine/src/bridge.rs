@@ -435,6 +435,9 @@ impl<'a> SceneBuilder<'a> {
         if self.hidden_sources.contains(&object) && !self.allow_hidden {
             return None;
         }
+        if is_gfx_effect_type(&type_name) {
+            return Some(self.push_gfx_effect(parent, object, &type_name, depth));
+        }
         if is_non_visual_type(&type_name) {
             return None;
         }
@@ -1061,7 +1064,7 @@ impl<'a> SceneBuilder<'a> {
                     gradient,
                 }
             }
-            "Text" => {
+            "Text" | "Label" | "TextField" | "TextArea" | "Heading" | "Title" | "Subtitle" => {
                 let text = self.read_string(object, "text", "");
                 let color = self.read_color(object, "color", Color::BLACK);
                 NodeKind::Text {
@@ -1743,6 +1746,412 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
+    fn push_gfx_effect(
+        &mut self,
+        parent: Option<NodeId>,
+        object: ObjectId,
+        type_name: &str,
+        depth: usize,
+    ) -> NodeId {
+        if matches!(type_name, "LinearGradient" | "RadialGradient" | "ConicalGradient") {
+            return self.push_gfx_gradient(parent, object, type_name);
+        }
+        let node = self.scene.push_node(parent, NodeKind::Group);
+        self.apply_common(node, object);
+        let effect = self.read_gfx_effect(object, type_name);
+        self.scene.set_effect(node, Some(effect));
+        if type_name == "OpacityMask" {
+            if let Some(mask) = self.read_gfx_mask_def(object, "maskSource") {
+                self.scene.set_mask(node, Some(mask));
+            }
+        }
+        if let Some(source) = self.read_object_property(object, "source") {
+            if source != object && !self.effect_stack.contains(&source) {
+                let effect_x = self.read_number(object, "x", 0.0) as f32;
+                let effect_y = self.read_number(object, "y", 0.0) as f32;
+                self.effect_stack.push(source);
+                if let Some(clone) = self.push_object(Some(node), source, depth + 1) {
+                    let source_x = self.read_number(source, "x", 0.0) as f32;
+                    let source_y = self.read_number(source, "y", 0.0) as f32;
+                    self.scene
+                        .set_translation(clone, source_x - effect_x, source_y - effect_y);
+                    self.scene.set_visible(clone, true);
+                }
+                self.effect_stack.pop();
+            }
+        }
+        let children: Vec<ObjectId> = self.engine.children(object).to_vec();
+        for child in children {
+            if Some(child) == self.read_object_property(object, "source")
+                || Some(child) == self.read_object_property(object, "maskSource")
+            {
+                continue;
+            }
+            self.push_object(Some(node), child, depth + 1);
+        }
+        node
+    }
+
+    fn push_gfx_gradient(
+        &mut self,
+        parent: Option<NodeId>,
+        object: ObjectId,
+        type_name: &str,
+    ) -> NodeId {
+        let width = {
+            let w = self.read_number(object, "width", 0.0).max(0.0) as f32;
+            if w > 0.0 { w } else { self.read_number(object, "implicitWidth", 0.0).max(0.0) as f32 }
+        };
+        let height = {
+            let h = self.read_number(object, "height", 0.0).max(0.0) as f32;
+            if h > 0.0 { h } else { self.read_number(object, "implicitHeight", 0.0).max(0.0) as f32 }
+        };
+        let stops = self.read_gfx_gradient_stops(object);
+        let gradient = if type_name == "LinearGradient" {
+            let (sx, sy, ex, ey) = if let (Some(start), Some(end)) = (
+                self.read_point_property(object, "start"),
+                self.read_point_property(object, "end"),
+            ) {
+                (start[0], start[1], end[0], end[1])
+            } else {
+                (
+                    self.read_number(object, "x1", 0.0) as f32,
+                    self.read_number(object, "y1", 0.0) as f32,
+                    self.read_number(object, "x2", width as f64) as f32,
+                    self.read_number(object, "y2", height as f64) as f32,
+                )
+            };
+            Gradient::Linear {
+                start: [sx, sy],
+                end: [ex, ey],
+                stops,
+            }
+        } else {
+            if type_name == "ConicalGradient" {
+                self.diagnostics.push(format!(
+                    "ConicalGradient {object}: conical sampling is not supported; rendered as radial fallback"
+                ));
+            }
+            let center = [
+                self.read_number(object, "centerX", width as f64 * 0.5) as f32,
+                self.read_number(object, "centerY", height as f64 * 0.5) as f32,
+            ];
+            let radius = {
+                let r = self.read_number(object, "centerRadius", 0.0) as f32;
+                if r > 0.0 { r } else { width.max(height).max(1.0) * 0.5 }
+            };
+            Gradient::Radial {
+                center,
+                radius,
+                stops,
+            }
+        };
+        let node = self.scene.push_node(
+            parent,
+            NodeKind::Rect {
+                color: Color::TRANSPARENT,
+                radius: 0.0,
+                border: None,
+                gradient: Some(gradient),
+            },
+        );
+        self.apply_common(node, object);
+        self.scene.set_size(node, width, height);
+        node
+    }
+
+    fn read_point_property(&mut self, object: ObjectId, name: &str) -> Option<[f32; 2]> {
+        match self.engine.get_property(object, name).ok()? {
+            QmlValue::Map(map) => {
+                let x = map.get("x").and_then(QmlValue::as_f64)? as f32;
+                let y = map.get("y").and_then(QmlValue::as_f64)? as f32;
+                Some([x, y])
+            }
+            QmlValue::Array(items) if items.len() >= 2 => {
+                Some([items[0].as_f64()? as f32, items[1].as_f64()? as f32])
+            }
+            _ => None,
+        }
+    }
+
+    fn read_gfx_gradient_stops(&mut self, object: ObjectId) -> Vec<GradientStop> {
+        let mut gradient_obj = self.read_object_property(object, "gradient");
+        if gradient_obj.is_none() {
+            gradient_obj = Some(object);
+        }
+        let gradient = gradient_obj.unwrap();
+        let children: Vec<ObjectId> = self.engine.children(gradient).to_vec();
+        let mut stops = Vec::new();
+        for child in children {
+            if self.engine.type_name(child) != Some("GradientStop") {
+                continue;
+            }
+            let offset = self.read_number(child, "position", 0.0) as f32;
+            let color = self.read_color(child, "color", Color::BLACK);
+            stops.push(GradientStop::new(offset, color));
+        }
+        if stops.is_empty() {
+            stops.push(GradientStop::new(0.0, Color::TRANSPARENT));
+            stops.push(GradientStop::new(1.0, Color::WHITE));
+        }
+        stops
+    }
+
+    fn read_gfx_mask_def(&mut self, object: ObjectId, property: &str) -> Option<MaskDef> {
+        let mask_source = self.read_object_property(object, property)?;
+        if mask_source == object || self.effect_stack.contains(&mask_source) {
+            self.diagnostics.push(format!(
+                "{property} {object}: recursive or invalid maskSource ignored"
+            ));
+            return None;
+        }
+        let effect_x = self.read_number(object, "x", 0.0) as f32;
+        let effect_y = self.read_number(object, "y", 0.0) as f32;
+        let mut stack = self.effect_stack.clone();
+        stack.push(mask_source);
+        let mut builder = SceneBuilder {
+            engine: self.engine,
+            base_dir: self.base_dir,
+            video_frames: self.video_frames,
+            scene: Scene::new(),
+            diagnostics: Vec::new(),
+            layer_groups: self.layer_groups.clone(),
+            effect_stack: stack,
+            exclude_windows: true,
+            hidden_sources: self.hidden_sources.clone(),
+            allow_hidden: true,
+        };
+        if let Some(root) = builder.push_object(None, mask_source, 0) {
+            let mask_local = builder
+                .scene
+                .node(root)
+                .map(|n| n.transform.translation)
+                .unwrap_or([0.0, 0.0]);
+            builder
+                .scene
+                .set_translation(root, effect_x + mask_local[0], effect_y + mask_local[1]);
+            builder.scene.set_visible(root, true);
+            self.diagnostics.extend(builder.diagnostics);
+            Some(MaskDef {
+                scene: builder.scene,
+                invert: self.read_bool(object, "invert", false),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn read_gfx_effect(&mut self, object: ObjectId, type_name: &str) -> Effect {
+        let mut effect = Effect {
+            blur_enabled: false,
+            saturation: 1.0,
+            ..Default::default()
+        };
+        match type_name {
+            "ColorOverlay" => {
+                effect.colorization = 1.0;
+                effect.colorization_color = self.read_color(object, "color", Color::WHITE);
+            }
+            "Colorize" => {
+                let hue = self.read_number(object, "hue", 0.0);
+                let sat = self.read_number(object, "saturation", 0.0);
+                let light = self.read_number(object, "lightness", 0.0);
+                let color = if let Ok(QmlValue::String(text)) = self.engine.get_property(object, "color") {
+                    if !text.is_empty() && text != "#ff000000" && text != "black" {
+                        self.read_color(object, "color", Color::WHITE)
+                    } else {
+                        Color::parse(&hsl_to_css(hue, sat, light)).unwrap_or(Color::WHITE)
+                    }
+                } else {
+                    Color::parse(&hsl_to_css(hue, sat, light)).unwrap_or(Color::WHITE)
+                };
+                effect.colorization = 1.0;
+                effect.colorization_color = color;
+            }
+            "Desaturate" => {
+                let amount = self.read_number(object, "desaturation", 0.0).clamp(0.0, 1.0) as f32;
+                effect.saturation = 1.0 - amount;
+            }
+            "Saturation" => {
+                let mut amount = self.read_number(object, "saturation", 1.0) as f32;
+                let alternative = self.read_number(object, "amount", 1.0) as f32;
+                if (alternative - 1.0).abs() > 1e-4 {
+                    amount = alternative;
+                }
+                effect.saturation = amount.max(0.0);
+            }
+            "BrightnessContrast" => {
+                effect.brightness = self.read_number(object, "brightness", 0.0) as f32;
+                effect.contrast = self.read_number(object, "contrast", 0.0) as f32;
+            }
+            "HueSaturation" => {
+                let hue = self.read_number(object, "hue", 0.0);
+                let sat = self.read_number(object, "saturation", 0.0);
+                let light = self.read_number(object, "lightness", 0.0);
+                effect.saturation = (1.0 + sat).max(0.0) as f32;
+                if hue.abs() > 1e-4 || light.abs() > 1e-4 {
+                    self.diagnostics.push(format!(
+                        "HueSaturation {object}: hue/lightness are not supported by the offscreen effect renderer; saturation applied, hue={hue}, lightness={light}"
+                    ));
+                }
+            }
+            "GammaAdjust" => {
+                let gamma = self.read_number(object, "gamma", 1.0);
+                if (gamma - 1.0).abs() > 1e-4 {
+                    self.diagnostics.push(format!(
+                        "GammaAdjust {object}: gamma={gamma} is not supported by the offscreen effect renderer"
+                    ));
+                }
+            }
+            "Levels" => {
+                let min_in = self.read_number(object, "minimumInput", 0.0);
+                let max_in = self.read_number(object, "maximumInput", 1.0);
+                let min_out = self.read_number(object, "minimumOutput", 0.0);
+                let max_out = self.read_number(object, "maximumOutput", 1.0);
+                if min_in.abs() > 1e-4 || (max_in - 1.0).abs() > 1e-4 || min_out.abs() > 1e-4 || (max_out - 1.0).abs() > 1e-4 {
+                    self.diagnostics.push(format!(
+                        "Levels {object}: input/output levels are not supported by the offscreen effect renderer"
+                    ));
+                }
+            }
+            "Threshold" => {
+                self.diagnostics.push(format!(
+                    "Threshold {object}: threshold/maskSource processing is not supported by the offscreen effect renderer"
+                ));
+            }
+            "Blend" => {
+                let mode = self.read_number(object, "mode", 0.0).round() as i64;
+                self.diagnostics.push(format!(
+                    "Blend {object}: blend mode {mode} is not supported by the offscreen effect renderer"
+                ));
+            }
+            "DisplacementMap" => {
+                self.diagnostics.push(format!(
+                    "DisplacementMap {object}: displacement mapping is not supported by the offscreen effect renderer"
+                ));
+            }
+            "Magnifier" => {
+                self.diagnostics.push(format!(
+                    "Magnifier {object}: magnification is not supported by the offscreen effect renderer"
+                ));
+            }
+            "Perspective" => {
+                self.diagnostics.push(format!(
+                    "Perspective {object}: perspective transforms are not supported by the offscreen effect renderer"
+                ));
+            }
+            "DropShadow" => {
+                let color = self.read_color(object, "color", Color::BLACK);
+                let radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
+                effect.shadow_enabled = true;
+                effect.shadow_color = color;
+                effect.shadow_opacity = 1.0;
+                effect.shadow_blur = if radius > 0.0 { 1.0 } else { 0.0 };
+                effect.blur_max = radius.max(0.0);
+                effect.shadow_offset = [
+                    self.read_number(object, "horizontalOffset", 0.0) as f32,
+                    self.read_number(object, "verticalOffset", 0.0) as f32,
+                ];
+                let spread = self.read_number(object, "spread", 0.0);
+                if spread.abs() > 1e-4 {
+                    self.diagnostics.push(format!(
+                        "DropShadow {object}: spread={spread} is approximated by the shadow opacity"
+                    ));
+                    effect.shadow_opacity = (1.0 + spread as f32).clamp(0.0, 1.0);
+                }
+            }
+            "InnerShadow" => {
+                let color = self.read_color(object, "color", Color::BLACK);
+                let radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
+                effect.shadow_enabled = true;
+                effect.shadow_color = color;
+                effect.shadow_opacity = 1.0;
+                effect.shadow_blur = if radius > 0.0 { 1.0 } else { 0.0 };
+                effect.blur_max = radius;
+                effect.shadow_offset = [
+                    self.read_number(object, "horizontalOffset", 0.0) as f32,
+                    self.read_number(object, "verticalOffset", 0.0) as f32,
+                ];
+                self.diagnostics.push(format!(
+                    "InnerShadow {object}: inner shadow is approximated as an outer shadow"
+                ));
+            }
+            "Glow" => {
+                let radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
+                effect.shadow_enabled = true;
+                effect.shadow_color = self.read_color(object, "color", Color::WHITE);
+                effect.shadow_opacity = 1.0;
+                effect.shadow_blur = if radius > 0.0 { 1.0 } else { 0.0 };
+                effect.blur_max = radius;
+                effect.shadow_offset = [0.0, 0.0];
+            }
+            "RectangularGlow" => {
+                let radius = self.read_number(object, "glowRadius", 0.0).max(0.0) as f32;
+                effect.shadow_enabled = true;
+                effect.shadow_color = self.read_color(object, "color", Color::WHITE);
+                let spread = self.read_number(object, "spread", 0.0) as f32;
+                effect.shadow_opacity = if spread > 0.0 { (spread / 2.0).clamp(0.0, 1.0) } else { 1.0 };
+                effect.shadow_blur = if radius > 0.0 { 1.0 } else { 0.0 };
+                effect.blur_max = radius;
+                effect.shadow_offset = [0.0, 0.0];
+            }
+            "GaussianBlur" | "FastBlur" => {
+                let mut radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
+                if radius <= 0.0 && type_name == "GaussianBlur" {
+                    radius = self.read_number(object, "deviation", 0.0).abs().max(0.0) as f32;
+                }
+                effect.blur_enabled = radius > 0.0;
+                effect.blur = if radius > 0.0 { 1.0 } else { 0.0 };
+                effect.blur_max = radius;
+            }
+            "DirectionalBlur" => {
+                let radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
+                let angle = self.read_number(object, "angle", 0.0);
+                effect.blur_enabled = radius > 0.0;
+                effect.blur = if radius > 0.0 { 1.0 } else { 0.0 };
+                effect.blur_max = radius;
+                if radius > 0.0 {
+                    self.diagnostics.push(format!(
+                        "DirectionalBlur {object}: angular blur (angle={angle}) is approximated as an isotropic blur"
+                    ));
+                }
+            }
+            "MaskedBlur" => {
+                let radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
+                effect.blur_enabled = radius > 0.0;
+                effect.blur = if radius > 0.0 { 1.0 } else { 0.0 };
+                effect.blur_max = radius;
+                self.diagnostics.push(format!(
+                    "MaskedBlur {object}: blur mask is ignored; uniform blur applied"
+                ));
+            }
+            "ZoomBlur" => {
+                let length = self.read_number(object, "length", 0.0).max(0.0) as f32;
+                let radius = self.read_number(object, "samples", 0.0).max(0.0) as f32 * 0.25;
+                let max_radius = if length > 0.0 { length } else { radius };
+                effect.blur_enabled = max_radius > 0.0;
+                effect.blur = if max_radius > 0.0 { 1.0 } else { 0.0 };
+                effect.blur_max = max_radius;
+                self.diagnostics.push(format!(
+                    "ZoomBlur {object}: radial zoom blur is approximated as an isotropic blur"
+                ));
+            }
+            "RadialBlur" => {
+                let angle = self.read_number(object, "angle", 0.0).abs();
+                let radius = (angle / 10.0).max(0.0) as f32;
+                effect.blur_enabled = radius > 0.0;
+                effect.blur = if radius > 0.0 { 1.0 } else { 0.0 };
+                effect.blur_max = radius;
+                self.diagnostics.push(format!(
+                    "RadialBlur {object}: radial blur (angle={angle}) is approximated as an isotropic blur"
+                ));
+            }
+            "OpacityMask" => {}
+            _ => {}
+        }
+        effect
+    }
+
     fn read_layer_effect(&mut self, object: ObjectId) -> Option<Effect> {
         let group = *self.layer_groups.get(&object)?;
         if let Ok(QmlValue::Bool(false)) = self.engine.get_property(group, "enabled") {
@@ -1942,6 +2351,60 @@ impl Default for QmlDocument {
     }
 }
 
+fn is_gfx_effect_type(type_name: &str) -> bool {
+    matches!(
+        type_name,
+        "ColorOverlay"
+            | "Colorize"
+            | "Desaturate"
+            | "Saturation"
+            | "BrightnessContrast"
+            | "HueSaturation"
+            | "GammaAdjust"
+            | "Levels"
+            | "Threshold"
+            | "Blend"
+            | "OpacityMask"
+            | "DisplacementMap"
+            | "DropShadow"
+            | "InnerShadow"
+            | "Glow"
+            | "RectangularGlow"
+            | "GaussianBlur"
+            | "FastBlur"
+            | "DirectionalBlur"
+            | "ZoomBlur"
+            | "MaskedBlur"
+            | "RadialBlur"
+            | "LinearGradient"
+            | "RadialGradient"
+            | "ConicalGradient"
+            | "Magnifier"
+            | "Perspective"
+    )
+}
+
+fn hsl_to_css(hue: f64, saturation: f64, lightness: f64) -> String {
+    let h = (hue.rem_euclid(1.0)) * 6.0;
+    let s = saturation.clamp(0.0, 1.0);
+    let l = lightness.clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let (r1, g1, b1) = match h.floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c * 0.5;
+    let r = ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let g = ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let b = ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
 fn is_non_visual_type(type_name: &str) -> bool {
     matches!(
         type_name,
@@ -1961,6 +2424,19 @@ fn is_non_visual_type(type_name: &str) -> bool {
             | "layer"
             | "MediaPlayer"
             | "VideoOutput"
+            | "VideoFrameRelay"
+            | "AudioOutput"
+            | "AudioInput"
+            | "SoundEffect"
+            | "MediaMetaData"
+            | "MenuItem"
+            | "MenuSeparator"
+            | "Action"
+            | "Settings"
+            | "Config"
+            | "Plasmoid"
+            | "ConfigModel"
+            | "ConfigPropertyMap"
             | "CanvasContext2D"
             | "CanvasGradient"
             | "CanvasPattern"

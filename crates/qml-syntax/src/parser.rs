@@ -1183,6 +1183,14 @@ impl<'a> Parser<'a> {
     }
 
     fn expression_continues_after_newline(&self, previous: Option<char>) -> bool {
+        // Postfix `++`/`--` at the end of a line ends the statement; the
+        // trailing '+'/'-' must not be treated as a binary continuation.
+        if matches!(previous, Some('+') | Some('-')) {
+            let trimmed = self.source[..self.pos].trim_end();
+            if trimmed.ends_with("++") || trimmed.ends_with("--") {
+                return false;
+            }
+        }
         if previous.is_some_and(|c| {
             matches!(
                 c,

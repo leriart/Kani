@@ -18,6 +18,11 @@ pub mod advanced;
 pub mod io;
 pub mod ipc;
 pub mod qt;
+pub mod qt_controls;
+pub mod qt_dialogs;
+pub mod qt_effects;
+pub mod qt_multimedia;
+pub mod qt_kirigami;
 pub mod quickshell;
 mod services;
 pub mod state;
@@ -47,6 +52,7 @@ pub use state::{parse_screens, RuntimeConfig, Screen};
 pub use x11::{
     X11HeadlessAction, X11HeadlessBackend, X11HeadlessPanel, X11HeadlessScreen, X11HeadlessWindow,
 };
+pub use qt_dialogs::{DialogBackend, DialogFontSelection};
 
 use state::{RuntimeState, SharedState};
 
@@ -125,6 +131,11 @@ impl Runtime {
         io::install_io_types(&mut engine);
         services::install_service_types(&mut engine);
         qt::install_qt_singleton(&mut engine);
+        qt_controls::install_controls(&mut engine);
+        qt_dialogs::install_dialogs(&mut engine, shared.clone());
+        qt_effects::install_effect_types(&mut engine);
+        qt_multimedia::install_multimedia(&mut engine);
+        qt_kirigami::install_kirigami(&mut engine);
         advanced::install_advanced_types(&mut engine);
         x11::install_x11_types(&mut engine);
 
@@ -797,6 +808,44 @@ impl Runtime {
     /// Errors observed by live service backends since the last call.
     pub fn take_service_errors(&self) -> Vec<String> {
         std::mem::take(&mut self.shared.borrow_mut().services.errors)
+    }
+
+    /// Snapshot the deterministic dialog backend queues.
+    pub fn dialog_backend(&self) -> DialogBackend {
+        let state = self.shared.borrow();
+        DialogBackend {
+            auto_accept: state.dialogs.auto_accept,
+            files: state.dialogs.files.iter().cloned().collect(),
+            folders: state.dialogs.folders.iter().cloned().collect(),
+            colors: state.dialogs.colors.iter().cloned().collect(),
+            fonts: state.dialogs.fonts.iter().cloned().collect(),
+            message_buttons: state.dialogs.message_buttons.iter().copied().collect(),
+        }
+    }
+
+    /// Replace the deterministic dialog backend for subsequent opens.
+    pub fn set_dialog_backend(&mut self, backend: DialogBackend) {
+        self.shared.borrow_mut().dialogs.set_backend(&backend);
+    }
+
+    pub fn queue_file_dialog_result(&mut self, files: Vec<String>) {
+        self.shared.borrow_mut().dialogs.push_files(files);
+    }
+
+    pub fn queue_folder_dialog_result(&mut self, folder: impl Into<String>) {
+        self.shared.borrow_mut().dialogs.push_folder(folder.into());
+    }
+
+    pub fn queue_color_dialog_result(&mut self, color: impl Into<String>) {
+        self.shared.borrow_mut().dialogs.push_color(color.into());
+    }
+
+    pub fn queue_font_dialog_result(&mut self, font: DialogFontSelection) {
+        self.shared.borrow_mut().dialogs.push_font(font);
+    }
+
+    pub fn queue_message_dialog_button(&mut self, button: i32) {
+        self.shared.borrow_mut().dialogs.push_message_button(button);
     }
 
     pub fn manifest(&self) -> RuntimeManifest {

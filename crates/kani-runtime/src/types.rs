@@ -84,7 +84,7 @@ pub fn install_enum(engine: &mut Engine, name: &str, entries: &[(&str, f64)]) {
     engine.install_global_value(name, enum_map(entries));
 }
 
-fn item_common(meta: &mut TypeMetadata) {
+pub(crate) fn item_common(meta: &mut TypeMetadata) {
     for (name, kind, default) in [
         ("x", PropertyKind::Real, QmlValue::Number(0.0)),
         ("y", PropertyKind::Real, QmlValue::Number(0.0)),
@@ -136,7 +136,6 @@ fn item_common(meta: &mut TypeMetadata) {
             },
         ),
         ("transform", PropertyKind::List, QmlValue::Array(Vec::new())),
-        ("layer", PropertyKind::Var, QmlValue::Undefined),
     ] {
         if meta.property(name).is_none() {
             add_prop(meta, name, kind, default, false);
@@ -161,7 +160,7 @@ fn item_common(meta: &mut TypeMetadata) {
     }
 }
 
-fn item_visual_type(engine: &mut Engine, name: &str) {
+pub(crate) fn item_visual_type(engine: &mut Engine, name: &str) {
     mutate_type(engine, name, |meta| {
         item_common(meta);
         if meta.default_property.is_none() {
@@ -2685,7 +2684,7 @@ const FONT_LOADER_NULL: f64 = 0.0;
 const FONT_LOADER_READY: f64 = 2.0;
 const FONT_LOADER_ERROR: f64 = 3.0;
 
-fn default_font_map() -> QmlValue {
+pub(crate) fn default_font_map() -> QmlValue {
     let mut map = BTreeMap::new();
     map.insert("family".into(), QmlValue::String("sans-serif".into()));
     map.insert("pixelSize".into(), QmlValue::Number(16.0));

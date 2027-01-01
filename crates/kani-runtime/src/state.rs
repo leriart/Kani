@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use kani_shell::media::MediaBackend;
+
+use crate::qt_dialogs::{DialogBackend, DialogState};
 use qml_runtime::{ObjectId, QmlCacheConfig, QmlValue};
 
 /// One headless screen exposed through `Quickshell.screens`.
@@ -193,6 +195,8 @@ pub struct RuntimeConfig {
     pub pipewire_dump: Option<String>,
     /// Optional greetd Unix socket path (offline when absent).
     pub greetd_socket: Option<PathBuf>,
+    /// Injectable deterministic backend for QtQuick.Dialogs / Qt.labs.platform.
+    pub dialog_backend: DialogBackend,
 }
 
 impl Default for RuntimeConfig {
@@ -217,6 +221,7 @@ impl Default for RuntimeConfig {
             service_poll_interval_ms: 250,
             pipewire_dump: None,
             greetd_socket: None,
+            dialog_backend: DialogBackend::default(),
         }
     }
 }
@@ -306,6 +311,26 @@ impl RuntimeConfig {
         self.greetd_socket = Some(path.into());
         self
     }
+
+    pub fn with_dialog_backend(mut self, backend: DialogBackend) -> Self {
+        self.dialog_backend = backend;
+        self
+    }
+
+    pub fn with_dialog_file_selection(mut self, files: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.dialog_backend = self.dialog_backend.with_file_selection(files);
+        self
+    }
+
+    pub fn with_dialog_folder_selection(mut self, folder: impl Into<String>) -> Self {
+        self.dialog_backend = self.dialog_backend.with_folder_selection(folder);
+        self
+    }
+
+    pub fn with_dialog_color_selection(mut self, color: impl Into<String>) -> Self {
+        self.dialog_backend = self.dialog_backend.with_color_selection(color);
+        self
+    }
 }
 
 /// Standard XDG icon theme search directories.
@@ -357,6 +382,7 @@ pub(crate) struct RuntimeState {
     pub media_last_clock_ms: f64,
     pub media_has_clock: bool,
     pub services: crate::services::ServiceRuntimeState,
+    pub dialogs: DialogState,
 }
 
 #[derive(Debug, Clone)]
@@ -384,6 +410,7 @@ impl RuntimeState {
             .iter()
             .map(|(path, text)| (path.clone(), text.as_bytes().to_vec()))
             .collect();
+        let dialogs = DialogState::from_backend(&config.dialog_backend);
         Self {
             config,
             screens,
@@ -399,6 +426,7 @@ impl RuntimeState {
             media_last_clock_ms: 0.0,
             media_has_clock: false,
             services: crate::services::ServiceRuntimeState::default(),
+            dialogs,
         }
     }
 

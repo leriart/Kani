@@ -377,5 +377,9 @@ pub fn new_visual_engine() -> Engine {
     let mut engine = Engine::new_lenient();
     register_visual_types(&mut engine);
     kani_runtime::types::install_canvas_hooks(&mut engine);
+    kani_runtime::qt_controls::install_controls(&mut engine);
+    kani_runtime::qt_effects::install_effect_types(&mut engine);
+    kani_runtime::qt_multimedia::install_multimedia(&mut engine);
+    kani_runtime::qt_kirigami::install_kirigami(&mut engine);
     engine
 }

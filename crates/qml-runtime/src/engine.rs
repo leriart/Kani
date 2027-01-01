@@ -2107,10 +2107,10 @@ impl Engine {
                 }
             }
         }
-        if type_name == "TextInput" && !self.text_input_internal.contains(&object_id) {
+        if is_text_input_type(&type_name) && !self.text_input_internal.contains(&object_id) {
             self.on_text_input_property_changed(object_id, &prop_name);
         }
-        if matches!(prop_name.as_str(), "activeFocus" | "focus") && type_name == "TextInput" {
+        if matches!(prop_name.as_str(), "activeFocus" | "focus") && is_text_input_type(&type_name) {
             self.refresh_text_input_display(object_id);
         }
         match builtin {
@@ -7455,7 +7455,7 @@ impl Engine {
                     .property("activeFocusOnTab")
                     .map(|p| p.value.is_truthy())
                     .unwrap_or(false)
-                    || type_name == "TextInput"
+                    || is_text_input_type(type_name)
                 {
                     return Some(*child);
                 }
@@ -7592,7 +7592,7 @@ impl Engine {
                 if self
                     .objects
                     .get(&old)
-                    .is_some_and(|obj| obj.type_name == "TextInput" && !obj.destroyed)
+                    .is_some_and(|obj| is_text_input_type(&obj.type_name) && !obj.destroyed)
                 {
                     let acceptable = self.quick_bool(old, "acceptableInput", true);
                     let _ = self.assign_named_property(
@@ -7617,7 +7617,7 @@ impl Engine {
             if self
                 .objects
                 .get(&new)
-                .is_some_and(|obj| obj.type_name == "TextInput" && !obj.destroyed)
+                .is_some_and(|obj| is_text_input_type(&obj.type_name) && !obj.destroyed)
             {
                 let _ = self.assign_named_property(
                     new,
@@ -7964,7 +7964,7 @@ impl Engine {
                     && self
                         .objects
                         .get(&target)
-                        .is_some_and(|obj| obj.type_name == "TextInput" && !obj.destroyed)
+                        .is_some_and(|obj| is_text_input_type(&obj.type_name) && !obj.destroyed)
                 {
                     accepted = self.text_input_handle_key(target, event, event_object);
                 }
@@ -7973,7 +7973,7 @@ impl Engine {
                 }
             }
         }
-        if !accepted && pressed && self.obj_type(focused) == "TextInput" {
+        if !accepted && pressed && is_text_input_type(self.obj_type(focused)) {
             accepted = self.text_input_handle_key(focused, event, event_object);
         }
         if !accepted && priority == 2 {
@@ -8165,7 +8165,7 @@ impl Engine {
         if !self
             .objects
             .get(&object)
-            .is_some_and(|obj| obj.type_name == "TextInput" && !obj.destroyed)
+            .is_some_and(|obj| is_text_input_type(&obj.type_name) && !obj.destroyed)
         {
             return;
         }
@@ -8204,7 +8204,7 @@ impl Engine {
         if !self
             .objects
             .get(&object)
-            .is_some_and(|obj| obj.type_name == "TextInput" && !obj.destroyed)
+            .is_some_and(|obj| is_text_input_type(&obj.type_name) && !obj.destroyed)
         {
             return;
         }
@@ -8251,7 +8251,7 @@ impl Engine {
         if !self
             .objects
             .get(&object)
-            .is_some_and(|obj| obj.type_name == "TextInput" && !obj.destroyed)
+            .is_some_and(|obj| is_text_input_type(&obj.type_name) && !obj.destroyed)
         {
             return;
         }
@@ -8907,7 +8907,7 @@ impl Engine {
 
     pub(crate) fn has_quick_method(&self, object: ObjectId, name: &str) -> bool {
         let type_name = self.obj_type(object);
-        if type_name == "TextInput" {
+        if is_text_input_type(type_name) {
             if matches!(
                 name,
                 "select"
@@ -8946,7 +8946,7 @@ impl Engine {
     ) -> Option<Result<QmlValue, JsError>> {
         let type_name = self.obj_type(object).to_string();
         self.record_quick_method_dependencies(object, name, args);
-        if type_name == "TextInput" {
+        if is_text_input_type(&type_name) {
             match name {
                 "select" => {
                     let start = args.first().and_then(QmlValue::as_f64).unwrap_or(0.0);
@@ -9125,4 +9125,8 @@ impl Engine {
             _ => None,
         }
     }
+}
+
+fn is_text_input_type(type_name: &str) -> bool {
+    matches!(type_name, "TextInput" | "TextField" | "TextArea")
 }
