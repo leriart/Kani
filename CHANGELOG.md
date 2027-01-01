@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.1.1 — Completion pass
+
+- **Quickshell 0.3.2 parity**: checked-in API matrix now covers 145/145 types
+  and 1373/1373 members; `ShellRoot`/`ShellScreen`/models, windows, `QsMenu`/
+  `DesktopEntries`, Clipboard/Greetd, Widgets, Hyprland/I3/WindowManager and
+  X11 core client implemented with headless tests.
+- **QML/JS and QtQuick core**: MiniJs expanded (templates, destructuring, classes,
+  exceptions, regex, builtins) with start-up performance restored (full Kabuto
+  cold load ~418 ms release); models/views, states/transitions, TextInput/Keys,
+  complex text/bidi/rich/emoji, real Canvas 2D, shapes/SVG, MultiEffect masks,
+  WGSL/GLSL fallback, and graphics/media pipeline (persistent FFmpeg decoder,
+  play/pause/seek/loop, YUV→RGBA, AnimatedImage) implemented.
+- **Platform/services/IO**: XKB/pointer/touch/IME/clipboard Wayland models,
+  popup positioner/outputs/DPR/session protocol models, X11 wire client,
+  real Unix-socket `IpcHandler`/`Kani ipc`, background `FileView` watches,
+  async `Process` streaming, PipeWire/MPRIS/UPower/NetworkManager/BlueZ/
+  notifications/tray/QsMenu/greetd/clipboard service bridges, and shell-facing
+  Qt adapters (Controls/Dialogs/GraphicalEffects/Multimedia/Kirigami/Plasma).
+- **Hardening/perf**: parser/cache fuzz, transactional reload and leak fixes,
+  multi-monitor/DPI/locale tests, full-stack soak, shared GPU layer pool,
+  batched renderer arena and bounded caches with zero-growth soak.
+
 ## v0.1.1 — Pure-Rust engine rewrite
 
 Kani is now a pure-Rust desktop runtime for QML shells implementing the

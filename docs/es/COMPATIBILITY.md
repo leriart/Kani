@@ -10,73 +10,78 @@ usan las shells reales (referencia: Kabuto Shell), en tres niveles:
 | --- | --- | --- |
 | **0** | API QML, tipos, objetos adjuntos, CLI e IPC de Quickshell 0.3.2 | Obligatorio |
 | **1** | Lenguaje QML/JavaScript y núcleo QtQuick | Obligatorio |
-| **2** | Módulos opcionales de Qt (Controls, Dialogs, Platform, GraphicalEffects, Kirigami/Plasma, QtMultimedia completo, WebEngine) | Fuera de alcance; solo adaptadores documentados |
+| **2** | Módulos Qt usados por shells (Controls, Dialogs, GraphicalEffects, Multimedia, Kirigami/Plasma) | Adaptadores para el subconjunto documentado; Qt completo/WebEngine fuera de alcance |
+
+La matriz versionada cubre **145/145 tipos exportados y 1373/1373 miembros** de
+Quickshell 0.3.2; el test `api_parity` falla ante cualquier regresión.
 
 ## Superficie compatible
 
-- **Core**: singleton `Quickshell` (`screens`, `clipboardText`, `env`,
-  `hasVersion`, `execDetached`, `iconPath`, rutas y recarga), `ShellRoot`,
-  `ShellScreen`, `Variants`, `Scope`, `Singleton`, `LazyLoader`, `Loader`,
-  `Region`, `PanelAnchors`/`PanelMargins`, `ProxyWindowBase`.
-  `PersistentProperties`, `BoundComponent`, `Retainable`/`RetainableLock`,
-  `TransformWatcher`, `EasingCurve`, `ColorQuantizer`, `ObjectModel`,
-  `ScriptModel`, `ListView` y `GridView` tienen semántica headless real
-  (persistencia por `reloadableId`, componentes enlazados con propagación de
-  valores, señales de ciclo de vida de retainables, cuantización median-cut
-  sobre PPM/PAM/PNG y reutilización de delegates). `QsMenu*` y
-  `DesktopEntries` siguen siendo modelos de metadatos; las vistas no tienen
-  renderizado ni virtualización todavía (`cacheBuffer` se expone, pero todos
-  los delegates se instancian).
-- **Ventanas**: `PanelWindow`, `FloatingWindow`, `PopupWindow`,
-  `WlrLayershell` y adjuntos; los objetos QML son modelos nativos que se
-  proyectan a `WindowSpec`/`PopupSpec` y los crea la capa Wayland. Quedan
-  parciales detalles finos de popups y propiedades vivas de `QsWindow`.
-- **IO**: `FileView`/`JsonAdapter`, `Process`, `StdioCollector`, `SplitParser`,
-  `Socket`/`SocketServer`, `IpcHandler`, `RawLevelSource`. En el runtime
-  headless los procesos son dry-run por defecto, los archivos pueden ser
-  virtuales y no hay hilo de vigilancia ni transporte `Kani ipc` conectado.
-- **Servicios**: MPRIS, notificaciones, UPower/PowerProfiles, PipeWire,
-  bandeja/DBusMenu, Bluetooth, NetworkManager, Polkit/PAM y portapapeles tienen
-  modelos puros y adaptadores D-Bus/zbus en crates separados
-  (`kani-dbus-services`, `kani-dbus-extra`, `kani-system-services`); algunos
-  como PipeWire o Greetd aún no tienen cliente real conectado. `Quickshell.Wayland`
-  expone tipos y la capa `kani-wayland` implementa layer-shell/xdg-shell/popups,
-  DPR, outputs y máscaras; faltan XKB/IME/touch, sesión-lock real, screencopy y
-  Hyprland/I3 vivos. `Quickshell.WindowManager` está en `kani-wm`. La caché
-  persistente de AST QML y el `Loader` asíncrono con time-slicing están en
-  `qml-runtime`; el registro `IpcHandler` en proceso es seguro frente a fugas.
-- **QtQuick**: ítems base, layouts, texto, `TextInput` (edición, selección,
-  echo modes, validadores, inputMask, foco y `Keys`), `State`/
-  `PropertyChanges`/`Transition`, animaciones, `Shape`/`MultiEffect`/shaders
-  WGSL, imágenes y frames de vídeo. `MiniJs` es el evaluador por defecto e
-  implementa template strings, destructuring/spread/rest, getters/setters,
-  clases/prototipos, excepciones, regex, `Set`/`Map`, `JSON`, métodos estándar
-  y coerciones JS (quedan fuera generadores/async, Proxy/Symbol, tagged
-  templates, import dinámico y backreferences/lookbehind de regex); QuickJS
-  completo sigue siendo opcional (feature `quickjs`). `ListModel`/`ObjectModel`/
-  `ScriptModel`, `Repeater`/`Instantiator` y `ListView`/`GridView` (cabeceras,
-  secciones y reutilización de delegates) tienen modelo headless funcional.
-  Texto usa una fuente por nodo sin fallback complejo/bidi; no hay
-  `MultiEffect` masking ni shaders GLSL/QSB; `Canvas` existe en `kani-canvas`
-  pero el runtime QML lo registra como placeholder; multimedia no tiene
-  decodificación hardware.
+- **Core**: `Quickshell`, `ShellRoot` (incluido reload de `source`),
+  `ShellScreen` como objetos, `ShellModel`, `Scope`, `Singleton`,
+  `LazyLoader`/`Loader`, `Region` (geometría subtract/intersect/xor y
+  máscaras), `Variants`, `ProxyWindowBase`, `PersistentProperties`,
+  `BoundComponent`, `Retainable`/`RetainableLock`, `TransformWatcher`,
+  `EasingCurve`, `ColorQuantizer`, `ObjectModel`, `ScriptModel`, `ElapsedTimer`,
+  `SystemClock`, `DesktopEntries`/`QsMenu*` (con `.desktop` reales), `Clipboard`
+  y `Greetd`.
+- **Ventanas**: `PanelWindow`, `FloatingWindow`, `PopupWindow`, `QsWindow`,
+  `XPanelWindow`; proyección a `WindowSpec`/`PopupSpec`, layer-shell, popups con
+  positioner/slide/flip/resize/reposition tokens, hotplug de salidas, DPR/escala
+  fraccional/viewporter, regiones de entrada y frame callbacks. X11 incluye
+  cliente de protocolo core puro (auth/setup, requests/eventos core, subconjunto
+  EWMH) y adaptador de sesión headless; RandR/XInput2/GLX no están.
+- **IO**: `FileView` con watcher en background, reglas de escritura/atomicidad y
+  `JsonAdapter`; `Process` con streaming real stdout/stderr, stdin y
+  kill/terminate; `Socket`/`SocketServer`; `IpcHandler` servido por socket Unix
+  JSON-lines versionado con cliente `Kani ipc` real (`show/call/prop/wait/listen`);
+  `RawLevelSource` con `cava`/comando real y fallback puro.
+- **Servicios**: MPRIS, notificaciones con acciones/respuesta inline, UPower/
+  PowerProfiles, PipeWire (`pw-dump`/`wpctl`), SystemTray/DBusMenu/QsMenu,
+  NetworkManager, BlueZ, Polkit/PAM, Greetd por socket y portapapeles. La
+  sincronización D-Bus viva usa polling en background; los tests de bus privado
+  se omiten limpiamente sin `dbus-daemon`. Polkit/PAM en runtime son inyectables.
+- **Wayland/input/WM**: parseo XKB con fallback US, modificadores, dead
+  keys/compose, puntero/táctil/gestos, IME `text-input-v3`/`input-method-v2`,
+  portapapeles/DnD; modelos de contrato para session-lock, screencopy,
+  idle-inhibit/notify, shortcut-inhibit, background-effect, screen-corner y
+  global-shortcuts (los bindings vivos de esas extensiones no están cableados).
+  Proveedores Hyprland/Sway-i3/Niri/ext-workspace con tests de sockets Unix y
+  modelos Quickshell WindowManager/ToplevelManager.
+- **QML/JS**: `MiniJs` cubre template strings con interpolación,
+  destructuring/spread/rest, getters/setters, clases/prototipos, excepciones,
+  regex, `Set`/`Map`, `JSON`, métodos estándar y coerciones JS. Quedan fuera
+  generadores/async, Proxy/Symbol, tagged templates, import dinámico y
+  lookbehind/backreferences; QuickJS sigue siendo opcional.
+- **Modelos/vistas**: `ListModel`/`ObjectModel`/`ScriptModel`, `Repeater`/
+  `Instantiator`, `ListView`/`GridView` con selección, cabeceras/secciones y
+  reutilización de delegates; las vistas son modelos headless (sin renderizado
+  ni virtualización; `cacheBuffer` no virtualiza).
+- **QtQuick/Render/Media**: `TextInput`/`Keys`/foco, estados/transiciones,
+  `Canvas` Context2D real, `Shape`/SVG, `MultiEffect` con máscaras/capas,
+  `ShaderEffect`/`ShaderEffectSource`, WGSL y traducción GLSL parcial; shaping
+  complejo con bidi, fallback multi-fuente, emoji de color, rich text básico,
+  `FontLoader`/`FontMetrics`, SVG/iconos, GIF/APNG; `MediaPlayer`/`VideoOutput`/
+  `VideoFrameRelay` reales con FFmpeg persistente, YUV420P/NV12 software y
+  pacing; audio no se decodifica y no hay DMA-BUF hardware.
+- **Adaptadores Qt (subconjunto documentado)**: Controls, Dialogs/Platform,
+  GraphicalEffects, Multimedia, Kirigami/Plasma de Kabuto/Plasma/Neon cargan y
+  se comportan headless; efectos avanzados sin equivalente emiten diagnósticos
+  explícitos.
 
 ## No soportado explícitamente
 
-`QtQuick.Controls`, `QtQuick.Dialogs`, `Qt.labs.platform`,
-`Qt5Compat.GraphicalEffects`, Kirigami/Plasma, `QtMultimedia` completo,
-WebEngine y comportamiento de presentación exclusivo de Qt (plugins de
-plataforma, formato de caché QV4 de Qt, variables `QT_*`/`QSG_*`, `qt.conf`,
-jemalloc auto-reclaim, crash handler de Qt). Los pragmas `//@` y variables legacy se
-aceptan por compatibilidad y se ignoran si solo afectan a Qt.
+WebEngine; motor de estilos completo de QtQuick.Controls; diálogos nativos de
+plataforma; cámara/entrada-salida de audio; decodificación hardware; SVG/CSS
+completo; comportamiento de presentación exclusivo de Qt (plugins de plataforma,
+caché QV4, variables `QT_*`/`QSG_*`, `qt.conf`, jemalloc, crash handler).
 
 ## CLI e IPC
 
-El binario `Kani` implementa `--version`, `--help`, `-p/-c/-m`,
-`-n/--daemonize`, flags de log, `check`, `launch`, `list`, `kill`, cliente
-`ipc`, `log` y `errors`. `memory`, `frames` y `ui` son stubs explicativos y el
-transporte `IpcHandler` aún no está conectado (`call`/`prop`/`wait`/`listen`
-devuelven error claro). `KANI_ENGINE=qt` avisa y usa el motor Rust.
+`Kani` implementa `--version`, `--help`, `-p/-c/-m`, `-n/-d`, flags de log,
+`check`, `launch`, `list`, `kill`, `ipc`, `log`, `errors`, `memory`, `frames` y
+`ui` con datos vivos. `frames start FILE` aún no escribe logs por frame y
+`listen` se desconecta al recargar. `KANI_ENGINE=qt` avisa y usa el motor Rust.
 
-Verificación: `cargo test --workspace`, `sh scripts/test.sh` (fixtures
-`tests/pure/*.qml`) y `sh scripts/check-no-qt.sh`.
+Verificación: `cargo test --workspace`, `sh scripts/test.sh`,
+`sh scripts/bench.sh` y `sh scripts/check-no-qt.sh`.

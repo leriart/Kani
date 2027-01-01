@@ -50,9 +50,10 @@ genera un bundle reproducible con checksums.
 - **Nivel 0**: API QML, CLI e IPC de Quickshell 0.3.2 (obligatorio).
 - **Nivel 1**: lenguaje QML/JS y núcleo QtQuick usado por shells reales
   (obligatorio).
-- **Nivel 2**: módulos opcionales de Qt (Controls, Dialogs, Platform,
-  GraphicalEffects, Kirigami/Plasma, QtMultimedia completo, WebEngine), fuera
-  del núcleo salvo adaptador documentado.
+- **Nivel 2**: módulos Qt usados por shells (Controls, Dialogs/Platform,
+  GraphicalEffects, Multimedia, Kirigami/Plasma) con el subconjunto de
+  adaptadores documentado; WebEngine, UI nativa de plataforma y pipelines Qt
+  completos quedan fuera de alcance.
 
 Detalle y límites en [`../COMPATIBILITY.md`](../COMPATIBILITY.md) y
 [`COMPATIBILITY.md`](COMPATIBILITY.md).

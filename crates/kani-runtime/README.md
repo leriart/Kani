@@ -59,18 +59,17 @@ for window in manifest.kabuto_minimum() {
 
 ## Quickshell core types
 
-- **`Quickshell` singleton**: `screens` (injectable array of
-  `{name,width,height,scale,primary,x,y,virtualX,virtualY,devicePixelRatio}`),
-  `clipboardText` (writable, shared with the clipboard model), `env(name)`,
-  `hasVersion(major, minor, features)`, `hasQtVersion`, `execDetached(command)`
-  (records in `Runtime::exec_log()`, never spawns), `iconPath(name, extra)` and
-  `hasThemeIcon(name)` (driven by `RuntimeConfig::icons`), path helpers,
-  `_retire`/`GC`/`reload`/`inhibitReloadPopup` safe no-ops. The degraded
-  `Hyprland` singleton/type exists as an empty stub (`dispatch`/`refresh` are
-  no-ops).
-- **`ShellRoot`**, **`Region`**, **`IpcHandler`** (QML functions are callable
-  with `Engine::invoke`; no socket is opened), **`Singleton`**, **`Scope`**,
-  **`ShellScreen`**, **`PanelAnchors`**, **`PanelMargins`**,
+- **`Quickshell` singleton**: `screens` (injectable `ShellScreen` object list;
+  also accessible as screen records in tests), `clipboardText` (writable,
+  shared with the clipboard model), `env(name)`, `hasVersion(major, minor,
+  features)`, `hasQtVersion`, `execDetached(command)` (records in
+  `Runtime::exec_log()`; production launch can execute), `iconPath`/
+  `hasThemeIcon` (injected map plus Freedesktop icon themes), path helpers,
+  `reload`/`inhibitReloadPopup`, and configured properties. `Hyprland`/`I3`
+  models expose the source metadata; workspace providers live in `kani-wm`.
+- **`ShellRoot`**, **`Region`** (real rect/radius/mask geometry), **`IpcHandler`**
+  (in-process registry plus optional Unix-socket IPC server), **`Singleton`**,
+  **`Scope`**, **`ShellScreen`**, **`PanelAnchors`**, **`PanelMargins`**,
   **`ProxyWindowBase`**.
 - **`PanelWindow` / `FloatingWindow` / `PopupWindow`**: full property metadata
   (including `screen` as a `var` screen object, `anchors`/`margins` grouped
@@ -172,18 +171,18 @@ safe defaults:
   `Quickshell.clipboardText`.
 - `Quickshell.DBusMenu`: `DBusMenu`, `DBusMenuHandle`, `DBusMenuItem`,
   `QsMenuOpener`, `QsMenuHandle`, `QsMenuEntry`, `QsMenuAction`,
-  `QsMenuButtonType`; menu data models are empty and opener methods no-op.
+  `QsMenuButtonType`, `QsMenuAnchor`; backed by real DBusMenu/QsMenu models.
 - `Quickshell.Wayland`: `WlrLayer`, `WlrKeyboardFocus`, `WlrLayershell`
-  attached group metadata, `ScreenCorner`, `Toplevel`, `ToplevelManager`,
-  `BackgroundEffect`, `IdleInhibitor`, `Screencopy*` stubs.
-- `Quickshell.Widgets`: `IconImage`, `ClippingRectangle`, `WrapperItem`
-  metadata (visual behavior belongs to the renderer).
-- `DesktopEntries`/`DesktopEntry`/`DesktopAction` singleton stub with an empty
-  application model and null lookups.
+  attached group, `ScreenCorner`, `Toplevel`/`ToplevelManager`,
+  `BackgroundEffect`, `IdleInhibitor`/`IdleMonitor`, `ShortcutInhibitor`,
+  `ScreencopyView`, `WlSessionLock`/surfaces and `Screencopy*` models.
+- `Quickshell.Widgets`: `IconImage`, `ClippingRectangle`, `WrapperItem`,
+  wrapper rectangles/managers with layout sizing.
+- `DesktopEntries`/`DesktopEntry`/`DesktopAction` parse real `.desktop` files
+  in `qsmenu.rs`.
 
-No service opens a bus, socket, network connection or reads the user's session
-state. Models are intentionally empty unless driven through the in-memory
-properties above.
+QML types never open a real session/bus/socket directly; live backends are
+opt-in through `RuntimeConfig` and `kani-wayland`/`kani-host` integration.
 
 
 ## IPC registry and lifecycle (`ipc.rs`)
@@ -215,8 +214,9 @@ Public `Runtime` API (all headless, deterministic):
 - `ipc_stats()` -> `IpcStats` (`generation`, handlers/functions/properties/
   signals, clients, subscriptions, pending_events and cumulative counters),
   `ipc_handlers()` -> schema snapshots sorted by target.
-- `reload_str`/`reload_file`/`unload_root` bump the IPC generation, clear old
-  handlers/subscriptions and destroy the previous root before loading.
+- `reload_str`/`reload_file` are transactional: a failed load preserves the
+  previous root and IPC generation; successful reloads bump the IPC generation
+  and replace handlers/subscriptions. `unload_root` tears the root down.
 - Direct `IpcRegistry` APIs: `register_target`, `register_function`,
   `register_property`, `register_signal` with explicit `IpcFunctionSpec`/
   `IpcPropertySpec`/`IpcSignalSpec` and `IpcType::{String, Int, Real, Bool,
@@ -247,49 +247,43 @@ yields one bar, one dock, one wallpaper, two corner strips (top/bottom) per
 screen; the notch window is loaded only when `HandheldMode.enabled` and
 `HandheldMode.loaded` are true, and then appears as role `notch`.
 
-## Known stubs and limitations
+## Scope and remaining limitations
 
-- No real Wayland surfaces, rendering, input, keyboard focus or layer-shell
-  configuration is implemented in this crate; window objects are models and
-  manifest specs consumed by other layers.
-- No D-Bus session/system-bus access, network, BlueZ, NetworkManager, UPower,
-  PipeWire, Polkit/PAM, notification daemon or clipboard selection protocol.
-  All those services are metadata + in-memory/safe stubs.
-- IPC is in-process only: no Unix socket, framing or `Kani ipc` transport is
-  opened here. Client ids/subscriptions are virtual; `take_events` polling
-  replaces blocking `wait` timeouts. QML parameter type annotations are not
-  preserved by the current `qml-syntax` AST, so auto-discovered QML function/
-  signal parameters are registered as `Any` (use `IpcRegistry::register_function`
-  with explicit specs for strict typing; return types and property kinds are
-  inferred). Manual schema targets without a backing QML object validate schema
-  but return `IpcError::NoBackingObject` on call.
-- `Process` is dry-run by default; allowed commands run synchronously (no
-  streaming, no stdin writes, no async event loop integration). `FileView`
-  has no background watch thread/poll timer; change detection requires a
-  `reload()` call. Real reads are enabled by default unless using
-  `RuntimeConfig::isolated()`; real writes require `write_roots`.
-- `RawLevelSource` does not spawn `cava`; only the pure state machine and
-  properties are wired. `VideoFrameRelay`/`MediaPlayer` are metadata stubs.
-- `Variants` selects `currentIndex` from optional `available`/`minWidth`/
-  `maxWidth` fields and reuses delegate instances across model changes,
-  exposing live `instances`. `ListView`/`GridView` are headless: delegates are
-  instantiated and positioned but not rendered or virtualised (`cacheBuffer`
-  is metadata only).
-- `PersistentProperties`, `BoundComponent`, `Retainable`/`RetainableLock`,
-  `TransformWatcher`, `EasingCurve` and `ColorQuantizer` are implemented in
-  `advanced.rs` with headless semantics: persistence is in-memory plus JSON
-  under the configured state dir when available; retainables track lifecycle
-  counts/signals rather than physically keeping QObjects alive across reload;
-  the quantizer supports PPM/PGM/PBM/PAM and 8-bit non-interlaced PNG sources.
-- QML evaluation uses `qml-runtime`'s `MiniJs` evaluator by default, now with
-  template interpolation, destructuring/spread, getters/setters, classes,
-  exceptions, regex methods, `Set`/`Map`, JSON and broad built-ins. It remains
-  a subset of ECMAScript (no generators/async, Proxy/Symbol, tagged templates,
-  dynamic import, or JS regex backreferences/lookbehind); the optional
-  `quickjs` feature of `qml-runtime` is not exposed by this crate.
-- Some Kabuto typography/visual properties are registered as dynamic metadata
-  only; nothing is painted. Service enum values and defaults mirror
-  Quickshell's QML layer where needed for Kabuto load-time behavior.
+- This crate provides the QML/Quickshell runtime layer; live Wayland surfaces,
+  rendering, input, layer-shell and GPU composition live in `kani-wayland`,
+  `kani-session`, `kani-host`, `kani-render` and `kani-engine`. Window objects
+  here are native models projected to `WindowSpec`/`PopupSpec` and manifest
+  plans.
+- Desktop services are wired to injectable and optional live backends
+  (`kani-dbus-services`, `kani-dbus-extra`, `kani-system-services`,
+  `kani-shell`): MPRIS, notifications, UPower/PowerProfiles, NetworkManager,
+  BlueZ, PipeWire (`pw-dump`/`wpctl`), SystemTray/DBusMenu/QsMenu, Greetd
+  socket and clipboard history. Live D-Bus synchronization uses background
+  polling; Polkit/PAM runtime actions remain injectable/local.
+- IPC supports both the in-process registry and the real Unix-socket
+  JSON-lines transport (`Runtime::start_ipc_server`, `Kani ipc`). QML
+  parameter annotations are not preserved by the AST, so auto-discovered
+  parameters are `Any` (register explicit specs for strict typing).
+- `Process` runs real async commands in production with streaming collectors,
+  stdin and kill/terminate; headless tests default to dry-run unless a program
+  is allow-listed. `FileView` has a background watch thread and atomic/block
+  rules. Real reads/writes stay restricted unless configured.
+- `RawLevelSource` can spawn real `cava`/command levels with fallback pure
+  levels. `MediaPlayer`/`VideoOutput`/`VideoFrameRelay`/`AnimatedImage` use
+  the real FFmpeg/image pipeline with persistent decoders, pacing and frame
+  slots. Views remain headless (`cacheBuffer` is metadata only).
+- Quickshell 0.3.2 API parity is complete in the matrix
+  (145/145 types, 1373/1373 members); advanced types live in
+  `quickshell_advanced.rs`, `qsmenu.rs`, `widgets.rs`, `greetd.rs`,
+  `platform.rs`, `parity.rs`, `x11.rs` and `advanced.rs`. Some Wayland/
+  session protocols are contract/state models rather than live compositor
+  bindings.
+- QML evaluation uses `qml-runtime`'s `MiniJs`, with template interpolation,
+  destructuring/spread, getters/setters, classes, exceptions, regex methods,
+  `Set`/`Map`, JSON and broad built-ins; it remains a subset of ECMAScript (no
+  generators/async, Proxy/Symbol, tagged templates, dynamic import, or JS
+  regex backreferences/lookbehind). The optional `quickjs` feature is not
+  exposed by this crate.
 
 ## Tests
 

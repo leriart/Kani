@@ -89,33 +89,21 @@ Documentación de referencia:
 
 ## Rendimiento y comparativas
 
-Medido con el arnés headless reproducible [`kani-bench`](crates/kani-bench/README.md) en release (`--runs 3 --frames 30`, AMD Ryzen 7 5700G, 16 hilos, 15.5 GiB RAM, NVIDIA GTX 1050 Ti Vulkan / driver 580.196.11). Reproducible con `sh scripts/bench.sh`; metodología, entorno y esquema JSON completos en [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) y resumen en [`docs/es/BENCHMARKS.md`](docs/es/BENCHMARKS.md).
+Medido con el arnés headless reproducible [`kani-bench`](crates/kani-bench/README.md) en release (`--runs 3 --frames 30`, AMD Ryzen Z1 Extreme, 16 hilos, 11.4 GiB RAM, Vulkan RADV PHOENIX / Mesa 26.2.8). Reproducible con `sh scripts/bench.sh`; metodología, entorno y esquema JSON en [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) y resumen en [`docs/es/BENCHMARKS.md`](docs/es/BENCHMARKS.md).
 
 | Benchmark | Resultado |
 | --- | --- |
-| Parseo QML | 327 ficheros / 3.56 MB en 34.0 ms (~99.9 MB/s), 0 fallos (134 Kani + 193 Kabuto) |
-| Arranque con caché AST en disco | `theme/SpectrumFeed.qml` 1.392 ms frío / 1.096 ms caliente (0 parses); `shell.qml` completo de Kabuto 1.68 s frío / 1.42 s caliente (2.236 objetos, 8.759 bindings, 93 timers) |
-| `Loader` asíncrono con time-slicing | 64 hijos: presupuesto 1 = 66 ticks, 4 = 17, 16 = 5 (máximo de objetos por tick acotado); síncrono bloquea en 1 tick |
-| Renderer wgpu offscreen | 1280x720, 57 nodos: 1.227 ms/frame estable (815 FPS), primer frame 18.63 ms, 16 draw calls, 11 texturas, 39.0 MB VRAM estimada |
-| Cotas y reclaim de cachés | El reclaim oculto libera 35.5 MB de glifos/atlas/imágenes/texturas/capas; las cotas estrictas se cumplen (`within_limits: true`, evicción LRU de glifos e imágenes) |
-| Huella del binario | Binario release `Kani` 10.02 MiB, 5 dependencias del sistema (`libc`, `libm`, `libgcc_s`, `ld-linux`, vdso), sin Qt/QRhi |
+| Parseo QML | 208 ficheros / 3.32 MB en 30.3 ms (~104 MB/s), 0 fallos (15 Kani + 193 Kabuto) |
+| Arranque con caché AST en disco | `theme/SpectrumFeed.qml` 5.69 ms frío / 4.50 ms caliente; `shell.qml` completo de Kabuto **417.6 ms frío / 393.1 ms caliente** (5.073 objetos, 8.745 bindings, 93 timers) |
+| `Loader` asíncrono | 64 hijos: presupuesto 1 = 66 ticks, 4 = 17, 16 = 5; máximo de objetos/tick acotado; síncrono en 1 tick |
+| Renderer wgpu offscreen | 1280x720, 57 nodos: 9.20 ms/frame (108.7 FPS), primer frame 30.10 ms, 16 draw calls, 11 texturas, 39.0 MB VRAM estimada |
+| Cotas y reclaim | El reclaim oculto libera 35.5 MB de glifos/atlas/imágenes/texturas/capas; `within_limits: true` |
+| Soak/reload | Soak de 6 ciclos: texturas/VRAM/RSS sin crecimiento, `within_bounds: true`; 40 ciclos reload y 55 generaciones SDK estables |
+| Huella del binario | Release `Kani` 18.04 MiB, 5 dependencias del sistema (`libc`, `libm`, `libgcc_s`, `ld-linux`, vdso), sin Qt/QRhi |
 
-### Comparativa real con Kabuto Shell (medido)
+### Comparativa real con Kabuto Shell (histórica)
 
-Prueba en una sesión Wayland virtual aislada (`kwin_wayland --virtual`, 2 x 1920x1080, escala Qt 1.25, bus de sesión privado, config/caché de Kabuto copiadas, ventana `/proc` de 8 s muestreada cada 0,5 s con `kabuto-shell/scripts/bench-kani.py`). Ambos runtimes cargaron el mismo checkout de Kabuto Shell y la misma configuración de fondo de vídeo H.264 4K.
-
-| Métrica | Quickshell 0.3.2 (C++ original) | Kani 0.1.1 (Rust puro) |
-| --- | ---: | ---: |
-| Arranque hasta `Configuration Loaded` | 1,98 s | 8,57 s |
-| RSS media / máx | 1637 / 1930 MiB | 741 / 742 MiB |
-| PSS media | 1514 MiB | 691 MiB |
-| RSS privada (última muestra) | 1764 MiB | 665 MiB |
-| Hilos | 121 | 13 |
-| CPU (un núcleo, ventana de 8 s) | 47,2% | 9,3% |
-| FDs de medios abiertos | 4 | 0 |
-| Salida renderizada | UI completa de Kabuto (barras, dock, fondo de vídeo) | barras, dock, esquinas y textos visibles; faltan frames de vídeo/visualizador |
-
-Esta prueba valida el contexto GPU compartido (`GpuShared`), anchors/layout/texto implícito de QtQuick, streaming asíncrono de `Process`/collectors y render sólo en frames sucios: memoria y CPU quedan muy por debajo de Quickshell, mientras el arranque en frío aún lo limita la carga QML/JS y la entrega de frames de vídeo está pendiente. La tabla headless anterior es la base reproducible; detalles y línea base histórica Qt en [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Sesión Wayland virtual aislada medida en hardware anterior (`kwin_wayland --virtual`, 2 x 1920x1080, escala 1.25, bus privado, `/proc` 8 s): Quickshell 0.3.2 arrancaba en 1.98 s con 1637 MiB RSS media y 47.2% CPU, frente a Kani 8.57 s / 741 MiB / 9.3% (sin frames de vídeo en esa versión). Las fases 2-5 completaron vídeo FFmpeg real, Canvas/efectos, shaping, servicios, adaptadores Qt y GPU compartida; la fase 6 bajó el arranque QML headless a 417.6 ms y dejó el soak sin crecimiento. No se pudo repetir una medición viva CPU/RSS en el entorno final headless (sin compositor); detalles en [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Instalación
 
@@ -176,7 +164,7 @@ Los pragmas `//@ pragma` (`Env`, `DefaultEnv`, `AppId`, `ShellId`, `DataDir`, `S
 
 ## Compatibilidad
 
-Kani sigue la API de **Quickshell 0.3.2** (mismos tipos/propiedades/señales, objetos adjuntos, reload y CLI/IPC) y cubre el contrato QML/QtQuick que usan las shells reales. La superficie y el estado detallados están en [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). Los módulos opcionales de Qt (Controls, Dialogs, Kirigami/Plasma, WebEngine, etc.) quedan fuera del núcleo puro y se delimitan allí.
+Kani sigue la API de **Quickshell 0.3.2** (145/145 tipos y 1373/1373 miembros de la matriz, objetos adjuntos, reload y CLI/IPC real por socket Unix) y cubre el contrato QML/QtQuick de shells reales. La superficie y límites documentados están en [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). Los adaptadores Qt usados por shells (Controls, Dialogs/Platform, GraphicalEffects, Multimedia, Kirigami/Plasma) cubren el subconjunto documentado; WebEngine y la presentación Qt completa quedan fuera de alcance.
 
 Los tests corren siempre en modo headless y aislado: sin display, sin audio, sin compositor Wayland, sin bus de sesión real y sin escribir fuera de directorios temporales. Las pruebas de servicios que necesitan D-Bus usan un bus aislado si `dbus-daemon` está disponible y se omiten limpiamente si no.
 

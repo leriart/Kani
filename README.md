@@ -89,33 +89,21 @@ Reference documentation:
 
 ## Performance and comparisons
 
-Measured with the reproducible headless harness [`kani-bench`](crates/kani-bench/README.md) in release mode (`--runs 3 --frames 30`, AMD Ryzen 7 5700G, 16 threads, 15.5 GiB RAM, NVIDIA GTX 1050 Ti Vulkan / driver 580.196.11). Reproduce with `sh scripts/bench.sh`; full methodology, environment and JSON schema are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Measured with the reproducible headless harness [`kani-bench`](crates/kani-bench/README.md) in release mode (`--runs 3 --frames 30`, AMD Ryzen Z1 Extreme, 16 threads, 11.4 GiB RAM, Vulkan RADV PHOENIX / Mesa 26.2.8). Reproduce with `sh scripts/bench.sh`; full methodology, environment and JSON schema are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 | Benchmark | Result |
 | --- | --- |
-| QML parse throughput | 327 files / 3.56 MB in 34.0 ms (~99.9 MB/s), 0 failures (134 Kani + 193 Kabuto) |
-| Startup with AST disk cache | `theme/SpectrumFeed.qml` 1.392 ms cold / 1.096 ms warm (0 parses); full Kabuto `shell.qml` 1.68 s cold / 1.42 s warm (2,236 objects, 8,759 bindings, 93 timers) |
+| QML parse throughput | 208 files / 3.32 MB in 30.3 ms (~104 MB/s), 0 failures (15 Kani + 193 Kabuto) |
+| Startup with AST disk cache | `theme/SpectrumFeed.qml` 5.69 ms cold / 4.50 ms warm; full Kabuto `shell.qml` **417.6 ms cold / 393.1 ms warm** (5,073 objects, 8,745 bindings, 93 timers) |
 | Async `Loader` time-slicing | 64 children: budget 1 = 66 ticks, budget 4 = 17, budget 16 = 5 (max objects/tick strictly bounded); sync blocks in 1 tick |
-| Offscreen wgpu renderer | 1280x720, 57 nodes: 1.227 ms/frame steady (815 FPS), 18.63 ms first frame, 16 draw calls, 11 textures, 39.0 MB estimated VRAM |
-| Cache bounds and reclaim | Hidden reclaim frees 35.5 MB of cached glyph/atlas/image/texture/layer-pool memory; tight budgets hold (`within_limits: true`, glyph cache and image LRU evict as configured) |
-| Binary footprint | `Kani` release binary 10.02 MiB, 5 system dependencies (`libc`, `libm`, `libgcc_s`, `ld-linux`, vdso), no Qt/QRhi |
+| Offscreen wgpu renderer | 1280x720, 57 nodes: 9.20 ms/frame steady (108.7 FPS), 30.10 ms first frame, 16 draw calls, 11 textures, 39.0 MB estimated VRAM |
+| Cache bounds and reclaim | Hidden reclaim frees 35.5 MB of cached glyph/atlas/image/texture/layer-pool memory; tight budgets hold (`within_limits: true`) |
+| Soak/reload stability | 6-cycle renderer soak: textures/VRAM/RSS growth 0, `within_bounds: true`; 40 reload and 55 SDK hot-reload cycles keep objects/bindings/scopes/FDs/threads stable |
+| Binary footprint | `Kani` release binary 18.04 MiB, 5 system dependencies (`libc`, `libm`, `libgcc_s`, `ld-linux`, vdso), no Qt/QRhi |
 
-### Live Kabuto Shell comparison (measured)
+### Live Kabuto Shell comparison (historical)
 
-Real-session check in an isolated virtual Wayland session (`kwin_wayland --virtual`, 2 x 1920x1080, Qt scale 1.25, private session bus, copied Kabuto config/cache, 8 s `/proc` window sampled every 0.5 s with `kabuto-shell/scripts/bench-kani.py`). Both runtimes loaded the same Kabuto Shell checkout and 4K H.264 video-wallpaper configuration.
-
-| Metric | Quickshell 0.3.2 (original C++) | Kani 0.1.1 (pure Rust) |
-| --- | ---: | ---: |
-| Startup to `Configuration Loaded` | 1.98 s | 8.57 s |
-| RSS mean / max | 1637 / 1930 MiB | 741 / 742 MiB |
-| PSS mean | 1514 MiB | 691 MiB |
-| Private RSS (last sample) | 1764 MiB | 665 MiB |
-| Threads | 121 | 13 |
-| CPU (one core, 8 s window) | 47.2% | 9.3% |
-| Open media FDs | 4 | 0 |
-| Rendered output | full Kabuto UI (bars, dock, video wallpaper) | bars, dock, screen corners and labels visible; video wallpaper/visualizer frames still incomplete |
-
-This run validates the shared GPU context (`GpuShared`), full QtQuick anchor/line/layout/text implicit sizing, async `Process`/collector streaming and idle-frame gating: memory and CPU are now well below Quickshell, while cold startup is still limited by QML/JS loading and video-frame delivery remains to be wired. The headless table above is the reproducible benchmark baseline; details and the historical Qt baseline are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+An isolated virtual Wayland session (`kwin_wayland --virtual`, 2 x 1920x1080, Qt scale 1.25, private session bus, 8 s `/proc` sampling) compared Quickshell 0.3.2 against the earlier Kani build on older hardware: Quickshell 1.98 s startup / 1637 MiB mean RSS / 47.2% CPU vs Kani 8.57 s / 741 MiB / 9.3% (Kani then lacked live video frames). Phase 2-5 have since completed real FFmpeg video playback, Canvas/effects, shaping, services, Qt adapters and shared GPU composition; Phase 6 brought headless Kabuto QML startup down to 417.6 ms cold and zero-growth soak. A fresh live GUI CPU/RSS run could not be re-executed in the final headless environment (no Wayland compositor); details are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Install
 
@@ -179,7 +167,7 @@ The resulting bundle (`dist/kani-<version>-x86_64.tar.gz`, `.sha256` and `SHA256
 
 ## Compatibility
 
-Kani tracks the **Quickshell 0.3.2 API** (types/properties/signals, attached objects, reload and CLI/IPC) and covers the QtQuick/QML contract real shells rely on. See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for the detailed surface and status. Optional Qt modules (Controls, Dialogs, Kirigami/Plasma, WebEngine, etc.) are outside the pure core and explicitly scoped there.
+Kani tracks the **Quickshell 0.3.2 API** (145/145 types and 1373/1373 matrix members, attached objects, reload and real Unix-socket CLI/IPC) and covers the QtQuick/QML contract real shells rely on. See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for the detailed surface and documented limits. Shell-facing Qt adapters (Controls, Dialogs/Platform, GraphicalEffects, Multimedia, Kirigami/Plasma) are implemented for the documented subset; WebEngine and full Qt presentation remain out of scope.
 
 All tests run headless and isolated: no display, audio, Wayland compositor, real session bus or writes outside temporary directories. Service tests needing D-Bus use an isolated bus when `dbus-daemon` is available and skip cleanly otherwise.
 

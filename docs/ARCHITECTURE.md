@@ -119,9 +119,10 @@ Kani targets three levels, detailed in [`COMPATIBILITY.md`](COMPATIBILITY.md):
 - **Level 1**: QML/JavaScript language and the QtQuick core required by real
   shells (items, layouts, text, input, animations, shapes, effects, Canvas,
   views and video frames).
-- **Level 2**: optional Qt ecosystem modules (Controls, Dialogs, Platform,
-  GraphicalEffects, Kirigami/Plasma, full QtMultimedia, WebEngine). These are
-  outside the core and unsupported unless a specific adapter is documented.
+- **Level 2**: Qt ecosystem modules used by shells (Controls, Dialogs/Platform,
+  GraphicalEffects, Multimedia, Kirigami/Plasma) implemented for the documented
+  adapter subset; WebEngine, native platform UI and full Qt pipelines are out
+  of scope.
 
 ## Build, tests and isolation
 
