@@ -14,34 +14,29 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kani_render::{GpuShared, RenderError, RenderStats, Renderer, Scene};
+use kani_runtime::{ClipboardSelection, Runtime, WaylandProtocolAction, WaylandProtocolEvent};
 use kani_session::protocols::{
-    CaptureId, CaptureProtocol, GlobalShortcutId, IdleInhibitorId,
+    BackgroundEffectId, CaptureId, CaptureProtocol, GlobalShortcutId, IdleInhibitorId,
     IdleNotificationId, LockSurfaceId, LockSurfaceSpec, ScreenCorner, ScreenCornerSpec,
-    SessionProtocols, ShortcutInhibitorId, BackgroundEffectId,
+    SessionProtocols, ShortcutInhibitorId,
 };
 use kani_session::{
     ScreenInfo, SessionError, SessionPlan, SessionProtocolContract, WaylandAdapter, WindowId,
     WindowRecord,
 };
-use kani_runtime::{
-    ClipboardSelection, Runtime, WaylandProtocolAction, WaylandProtocolEvent,
-};
 use kani_wayland::{InputRegion, Rect};
 
 pub mod headless;
 pub mod input;
+pub mod lock_raster;
 pub mod x11_live;
 
-pub use headless::{
-    HeadlessReport, HeadlessShell, OffscreenSummary, OffscreenWindow,
-};
-pub use x11_live::{
-    X11LiveConfig, X11LiveController, X11LiveStatus,
-};
+pub use headless::{HeadlessReport, HeadlessShell, OffscreenSummary, OffscreenWindow};
 pub use input::{
     key_output_to_qt, modifier_mask_from_xkb, pointer_button_from_evdev, qt_key_from_keysym,
     route_input_events, HostInputState,
 };
+pub use x11_live::{X11LiveConfig, X11LiveController, X11LiveStatus};
 
 /// One-window fallback used when a QML root does not declare shell windows
 /// (`PanelWindow`/`FloatingWindow`/`PopupWindow`): a 1280x720 top-left
@@ -63,11 +58,11 @@ pub fn fallback_window_config(screen: Option<&str>) -> kani_session::WindowConfi
     }
     config
 }
+use kani_wayland::physical_size as scale_physical_size;
 use kani_wayland::{
     Anchors, FrameInfo, KeyboardInteractivity, Layer, OutputInfo, StateConfig, SurfaceId,
     SurfacePhase, WaylandClient,
 };
-use kani_wayland::physical_size as scale_physical_size;
 
 /// Outcome of [`ShellHost::wait`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +154,11 @@ pub struct ShellHost {
     wake_tx: UnixStream,
     /// Last presented `(scene revision, width, height)` per window.
     presented: HashMap<WindowId, (u64, u32, u32)>,
+    /// Staged QML lock content per `WlSessionLockSurface` object id, fed by
+    /// the frontend each frame while locked. Rasterized into the live lock
+    /// surface shm buffer via `kani_wayland` (CPU fallback; text/images are
+    /// omitted — see `lock_raster` limits).
+    lock_scenes: HashMap<u64, (u64, kani_wayland::LockSurfaceContent)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +236,7 @@ impl ShellHost {
             wake_rx,
             wake_tx,
             presented: HashMap::new(),
+            lock_scenes: HashMap::new(),
         }
     }
 
@@ -250,7 +251,8 @@ impl ShellHost {
         screens: impl IntoIterator<Item = ScreenInfo>,
         plan: &SessionPlan,
     ) -> Result<Self, HostError> {
-        let adapter = WaylandAdapter::connect().map_err(|err| HostError::Connection(err.to_string()))?;
+        let adapter =
+            WaylandAdapter::connect().map_err(|err| HostError::Connection(err.to_string()))?;
         let mut host = Self::with_adapter(adapter);
         for screen in screens {
             host.adapter.add_screen(screen);
@@ -299,18 +301,26 @@ impl ShellHost {
         let mut effective = plan.clone();
         let protocol_plan = self.protocol_contract.to_host_plan();
         for window in protocol_plan.windows {
-            if !effective.windows.iter().any(|existing| existing.key() == window.key()) {
+            if !effective
+                .windows
+                .iter()
+                .any(|existing| existing.key() == window.key())
+            {
                 effective.windows.push(window);
             }
         }
         let ids = kani_engine::trace::timed("host_apply_plan_session", "", || {
             self.adapter.apply_plan(&effective)
         })?;
-        kani_engine::trace::timed("host_apply_plan_flush_configure", "", || -> Result<(), HostError> {
-            self.adapter.flush()?;
-            self.pump_initial_configure(8)?;
-            Ok(())
-        })?;
+        kani_engine::trace::timed(
+            "host_apply_plan_flush_configure",
+            "",
+            || -> Result<(), HostError> {
+                self.adapter.flush()?;
+                self.pump_initial_configure(8)?;
+                Ok(())
+            },
+        )?;
         kani_engine::trace::timed("host_sync_renderers", "", || self.sync_renderers())?;
         kani_engine::trace::phase(
             "host_apply_plan_done",
@@ -349,7 +359,8 @@ impl ShellHost {
         }
         let mut surface_objects = std::collections::BTreeMap::new();
         for record in self.adapter.windows() {
-            if let (Some(surface), Some(object)) = (record.surface, window_objects.get(&record.id)) {
+            if let (Some(surface), Some(object)) = (record.surface, window_objects.get(&record.id))
+            {
                 surface_objects.insert(surface, *object);
             }
         }
@@ -489,7 +500,11 @@ impl ShellHost {
 
     /// Render one scene to the window's wgpu surface and queue a frame
     /// callback request.
-    pub fn render_window(&mut self, window: WindowId, scene: &Scene) -> Result<RenderStats, HostError> {
+    pub fn render_window(
+        &mut self,
+        window: WindowId,
+        scene: &Scene,
+    ) -> Result<RenderStats, HostError> {
         let entry = self
             .renderers
             .get_mut(&window)
@@ -543,7 +558,10 @@ impl ShellHost {
     }
 
     /// Render every mapped window using a caller-provided scene provider.
-    pub fn render_all<F>(&mut self, mut scene_for: F) -> Result<Vec<(WindowId, RenderStats)>, HostError>
+    pub fn render_all<F>(
+        &mut self,
+        mut scene_for: F,
+    ) -> Result<Vec<(WindowId, RenderStats)>, HostError>
     where
         F: FnMut(&WindowRecord, u32, u32) -> Scene,
     {
@@ -633,6 +651,47 @@ impl ShellHost {
         Ok(frames)
     }
 
+    /// Stage rasterized QML content for a lock surface object. `revision`
+    /// dedupes unchanged scenes. Content is pushed to the live client on
+    /// the next [`Self::poll_protocol_to_runtime`] / flush when the surface
+    /// is configured.
+    pub fn stage_lock_content(
+        &mut self,
+        object: u64,
+        revision: u64,
+        content: kani_wayland::LockSurfaceContent,
+    ) {
+        let entry = self
+            .lock_scenes
+            .entry(object)
+            .or_insert((0, content.clone()));
+        if entry.0 != revision {
+            entry.0 = revision;
+            entry.1 = content;
+        }
+    }
+
+    /// Push staged lock content for all bound lock surfaces to the client.
+    fn push_lock_content(&mut self) {
+        if self.lock_scenes.is_empty() {
+            return;
+        }
+        let staged: Vec<(u64, kani_wayland::LockSurfaceContent)> = self
+            .lock_scenes
+            .iter()
+            .map(|(obj, (_, content))| (*obj, content.clone()))
+            .collect();
+        let client = self.adapter.session_mut().backend_mut();
+        for (object, content) in staged {
+            let Some(LiveProtocolBinding::LockSurface(id)) =
+                self.protocol_bindings.get(&object).copied()
+            else {
+                continue;
+            };
+            let _ = client.set_lock_surface_content(id, content);
+        }
+    }
+
     /// Live session/security protocol state owned by the Wayland client.
     pub fn session_protocols(&self) -> &SessionProtocols {
         self.adapter.session().backend().session_protocols()
@@ -676,8 +735,9 @@ impl ShellHost {
 
     /// Release every runtime-owned protocol object on reload/replacement.
     pub fn release_protocol_objects(&mut self) -> Result<(), HostError> {
-        let bindings: Vec<(u64, LiveProtocolBinding)> =
-            std::mem::take(&mut self.protocol_bindings).into_iter().collect();
+        let bindings: Vec<(u64, LiveProtocolBinding)> = std::mem::take(&mut self.protocol_bindings)
+            .into_iter()
+            .collect();
         let mut plan_changed = false;
         {
             let client = self.adapter.session_mut().backend_mut();
@@ -763,11 +823,10 @@ impl ShellHost {
                         ClipboardSelection::Clipboard => kani_wayland::SelectionKind::Clipboard,
                         ClipboardSelection::Primary => kani_wayland::SelectionKind::Primary,
                     };
-                    let _ = self
-                        .adapter
-                        .session_mut()
-                        .backend_mut()
-                        .receive_clipboard(kind, &[kani_wayland::MIME_TEXT, kani_wayland::MIME_TEXT_PLAIN]);
+                    let _ = self.adapter.session_mut().backend_mut().receive_clipboard(
+                        kind,
+                        &[kani_wayland::MIME_TEXT, kani_wayland::MIME_TEXT_PLAIN],
+                    );
                     flush_needed = true;
                 }
                 WaylandProtocolAction::ClipboardHistoryClear => {
@@ -833,7 +892,11 @@ impl ShellHost {
                     flush_needed = true;
                 }
                 WaylandProtocolAction::TextInputDisable => {
-                    let _ = self.adapter.session_mut().backend_mut().disable_text_input();
+                    let _ = self
+                        .adapter
+                        .session_mut()
+                        .backend_mut()
+                        .disable_text_input();
                     flush_needed = true;
                 }
                 WaylandProtocolAction::TextInputCommit => {
@@ -955,9 +1018,9 @@ impl ShellHost {
                             if !client.session_protocols().lock.phase().is_active() {
                                 let _ = client.lock_session();
                             }
-                            if let Ok(created) = client.create_lock_surface(
-                                LockSurfaceSpec::new(output, width, height),
-                            ) {
+                            if let Ok(created) = client
+                                .create_lock_surface(LockSurfaceSpec::new(output, width, height))
+                            {
                                 id = Some(created);
                             }
                         }
@@ -976,26 +1039,48 @@ impl ShellHost {
                     width,
                     height,
                 } => {
-                    let output = target.unwrap_or_else(|| {
-                        self.adapter
-                            .session()
-                            .screens()
-                            .next()
-                            .map(|screen| screen.name.clone())
-                            .unwrap_or_else(|| "display".into())
-                    });
+                    // Disambiguate the capture source before borrowing the
+                    // client mutably: a target matching a foreign toplevel
+                    // (app_id/title/identifier/protocol id) uses ext-image-copy
+                    // toplevel capture; anything else is an output name.
+                    let fallback_output = self
+                        .adapter
+                        .session()
+                        .screens()
+                        .next()
+                        .map(|screen| screen.name.clone())
+                        .unwrap_or_else(|| "display".into());
                     let client = self.adapter.session_mut().backend_mut();
                     if let Some(LiveProtocolBinding::Capture(old)) =
                         self.protocol_bindings.remove(&object)
                     {
                         let _ = client.destroy_capture(old);
                     }
-                    let id = client.capture_output(
-                        CaptureProtocol::WlrScreencopy,
-                        output,
-                        paint_cursor,
-                        false,
-                    );
+                    let target_name = target.clone();
+                    let is_toplevel = target_name.as_deref().is_some_and(|name| {
+                        !name.is_empty()
+                            && client.foreign_toplevels().iter().any(|(proto, info)| {
+                                proto.to_string() == name
+                                    || info.app_id == name
+                                    || info.identifier == name
+                                    || info.title == name
+                            })
+                    });
+                    let id = if is_toplevel {
+                        client.capture_toplevel(
+                            CaptureProtocol::ExtImageCopy,
+                            target_name.unwrap(),
+                            false,
+                        )
+                    } else {
+                        let output = target.unwrap_or(fallback_output);
+                        client.capture_output(
+                            CaptureProtocol::WlrScreencopy,
+                            output,
+                            paint_cursor,
+                            false,
+                        )
+                    };
                     let _ = (width, height);
                     self.protocol_bindings
                         .insert(object, LiveProtocolBinding::Capture(id));
@@ -1053,7 +1138,10 @@ impl ShellHost {
                     if let Some(LiveProtocolBinding::IdleMonitor(id)) =
                         self.protocol_bindings.remove(&object)
                     {
-                        self.adapter.session_mut().backend_mut().destroy_idle_monitor(id);
+                        self.adapter
+                            .session_mut()
+                            .backend_mut()
+                            .destroy_idle_monitor(id);
                     }
                 }
                 WaylandProtocolAction::ShortcutInhibit {
@@ -1194,7 +1282,11 @@ impl ShellHost {
                     });
                     let _ = name;
                     if let Some(LiveProtocolBinding::GlobalShortcut(id)) = binding {
-                        let _ = self.adapter.session_mut().backend_mut().unbind_global_shortcut(id);
+                        let _ = self
+                            .adapter
+                            .session_mut()
+                            .backend_mut()
+                            .unbind_global_shortcut(id);
                     }
                 }
                 WaylandProtocolAction::GlobalShortcutState {
@@ -1238,6 +1330,7 @@ impl ShellHost {
     /// Feed live client protocol events back into QML runtime properties and
     /// signals.
     pub fn poll_protocol_to_runtime(&mut self, runtime: &mut Runtime) {
+        self.push_lock_content();
         let mut events: Vec<WaylandProtocolEvent> = Vec::new();
         {
             let client = self.adapter.session_mut().backend_mut();
@@ -1472,19 +1565,17 @@ impl ShellHost {
 
     fn pump_initial_configure(&mut self, rounds: usize) -> Result<(), HostError> {
         for _ in 0..rounds {
-            let all_ready = self.adapter.windows().all(|record| {
-                match record.surface {
-                    Some(surface) => matches!(
-                        self.adapter
-                            .session()
-                            .backend()
-                            .state()
-                            .surface(surface)
-                            .map(|state| state.phase),
-                        Some(SurfacePhase::Mapped) | Some(SurfacePhase::Reloading)
-                    ),
-                    None => true,
-                }
+            let all_ready = self.adapter.windows().all(|record| match record.surface {
+                Some(surface) => matches!(
+                    self.adapter
+                        .session()
+                        .backend()
+                        .state()
+                        .surface(surface)
+                        .map(|state| state.phase),
+                    Some(SurfacePhase::Mapped) | Some(SurfacePhase::Reloading)
+                ),
+                None => true,
             });
             if all_ready {
                 break;
@@ -1500,7 +1591,15 @@ impl ShellHost {
 
     fn sync_renderers(&mut self) -> Result<(), HostError> {
         let screens = self.screens_snapshot();
-        let active: Vec<(WindowId, Option<SurfaceId>, u32, u32, f32, i32, Option<(i32, i32)>)> = self
+        let active: Vec<(
+            WindowId,
+            Option<SurfaceId>,
+            u32,
+            u32,
+            f32,
+            i32,
+            Option<(i32, i32)>,
+        )> = self
             .adapter
             .windows()
             .map(|record| {
@@ -1724,10 +1823,11 @@ pub fn resolve_render_geometry(
 ) -> RenderGeometry {
     let (logical_width, logical_height, scale) =
         resolve_render_size(record, screens, surface_logical);
-    let (physical_width, physical_height) = resolve_physical_size(logical_width, logical_height, scale);
+    let (physical_width, physical_height) =
+        resolve_physical_size(logical_width, logical_height, scale);
     let buffer_scale = fractional_buffer_scale(scale);
-    let viewport_destination =
-        needs_viewport(scale, buffer_scale).then_some((logical_width as i32, logical_height as i32));
+    let viewport_destination = needs_viewport(scale, buffer_scale)
+        .then_some((logical_width as i32, logical_height as i32));
     RenderGeometry {
         logical_width,
         logical_height,
@@ -1768,11 +1868,7 @@ pub fn screens_from_outputs(client: &WaylandClient) -> Vec<ScreenInfo> {
         // integer/fractional scale; fall back to the raw mode if unknown.
         let (width, height) = output
             .logical_size()
-            .or_else(|| {
-                output
-                    .mode
-                    .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32))
-            })
+            .or_else(|| output.mode.map(|(w, h)| (w.max(1) as u32, h.max(1) as u32)))
             .unwrap_or((1920, 1080));
         let scale = output.effective_scale().max(1.0);
         let mut screen = ScreenInfo::new(name, width, height, scale);

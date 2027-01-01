@@ -11,9 +11,9 @@ use kani_runtime::{
     ClipboardSelection, RuntimeConfig, WaylandProtocolAction, WaylandProtocolEvent,
 };
 use kani_session::protocols::{
-    BackgroundEffectCapabilities, CaptureEvent, CaptureId, CaptureProtocol,
-    GlobalShortcutId, IdleInhibitorId, IdleNotificationId, LockSurfaceId,
-    ShortcutInhibitorId, ScreenCorner, ScreenCornerSpec,
+    BackgroundEffectCapabilities, CaptureEvent, CaptureId, CaptureProtocol, GlobalShortcutId,
+    IdleInhibitorId, IdleNotificationId, LockSurfaceId, ScreenCorner, ScreenCornerSpec,
+    ShortcutInhibitorId,
 };
 use kani_session::{
     PopupRequest, ScreenInfo, Session, SessionPlan, SessionProtocolContract, WindowId, WindowRole,
@@ -21,8 +21,8 @@ use kani_session::{
 use kani_wayland::{CompositorEvent, EventLoop, InputRegion, Rect, SurfaceId};
 
 use crate::input::{route_input_events, HostInputState};
-use crate::{resolve_physical_size, window_render_size, HostError};
 use crate::x11_live::{X11LiveConfig, X11LiveController};
+use crate::{resolve_physical_size, window_render_size, HostError};
 
 /// Summary of an offscreen multi-window render pass.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -341,17 +341,15 @@ impl HeadlessShell {
     /// Drain Wayland/compositor input events queued by the headless session
     /// and dispatch them into the QML window objects.
     pub fn route_pending_input(&mut self) -> usize {
-        let events = self
-            .session
-            .backend_mut()
-            .state_mut()
-            .take_input_events();
+        let events = self.session.backend_mut().state_mut().take_input_events();
         if events.is_empty() {
             return 0;
         }
         let mut surface_objects = BTreeMap::new();
         for record in self.session.windows() {
-            if let (Some(surface), Some(object)) = (record.surface, self.window_objects.get(&record.id)) {
+            if let (Some(surface), Some(object)) =
+                (record.surface, self.window_objects.get(&record.id))
+            {
                 surface_objects.insert(surface, *object);
             }
         }
@@ -507,7 +505,11 @@ impl HeadlessShell {
         let mut plan = self.plan.plan.clone();
         let protocol_plan: SessionPlan = self.protocol_contract.to_host_plan();
         for window in protocol_plan.windows {
-            if !plan.windows.iter().any(|existing| existing.key() == window.key()) {
+            if !plan
+                .windows
+                .iter()
+                .any(|existing| existing.key() == window.key())
+            {
                 plan.windows.push(window);
             }
         }
@@ -557,8 +559,9 @@ impl HeadlessShell {
     /// Release every runtime-owned protocol object (inhibitors, captures,
     /// locks, effects, corners and shortcuts). Used on reload and shutdown.
     pub fn release_protocol_bindings(&mut self) -> Result<(), HostError> {
-        let bindings: Vec<(u64, ProtocolBinding)> =
-            std::mem::take(&mut self.protocol_bindings).into_iter().collect();
+        let bindings: Vec<(u64, ProtocolBinding)> = std::mem::take(&mut self.protocol_bindings)
+            .into_iter()
+            .collect();
         let mut plan_changed = false;
         for (_object, binding) in bindings {
             match binding {
@@ -593,13 +596,21 @@ impl HeadlessShell {
                     let _ = self.protocol_contract.protocols.global_shortcuts.unbind(id);
                 }
                 ProtocolBinding::Corner(corner) => {
-                    self.protocol_contract.protocols.screen_corners.remove(corner);
+                    self.protocol_contract
+                        .protocols
+                        .screen_corners
+                        .remove(corner);
                     plan_changed = true;
                 }
             }
         }
         if self.protocol_contract.lock().phase().is_active() {
-            if self.protocol_contract.lock_mut().unlock_and_destroy().is_err() {
+            if self
+                .protocol_contract
+                .lock_mut()
+                .unlock_and_destroy()
+                .is_err()
+            {
                 self.protocol_contract.lock_mut().finished();
             }
             plan_changed = true;
@@ -734,16 +745,10 @@ impl HeadlessShell {
                     state.drain_text_input_requests();
                 }
                 WaylandProtocolAction::TextInputDisable => {
-                    self.session
-                        .backend_mut()
-                        .state_mut()
-                        .disable_text_input();
+                    self.session.backend_mut().state_mut().disable_text_input();
                 }
                 WaylandProtocolAction::TextInputCommit => {
-                    self.session
-                        .backend_mut()
-                        .state_mut()
-                        .commit_text_input();
+                    self.session.backend_mut().state_mut().commit_text_input();
                 }
                 WaylandProtocolAction::InputMethodPreedit {
                     text,
@@ -774,7 +779,10 @@ impl HeadlessShell {
                             let _ = self.protocol_contract.lock_mut().lock(1);
                         }
                         let outputs = if outputs.is_empty() {
-                            self.screens.iter().map(|screen| screen.name.clone()).collect()
+                            self.screens
+                                .iter()
+                                .map(|screen| screen.name.clone())
+                                .collect()
                         } else {
                             outputs
                         };
@@ -802,7 +810,12 @@ impl HeadlessShell {
                         }
                     } else {
                         if self.protocol_contract.lock().phase().is_active() {
-                            if self.protocol_contract.lock_mut().unlock_and_destroy().is_err() {
+                            if self
+                                .protocol_contract
+                                .lock_mut()
+                                .unlock_and_destroy()
+                                .is_err()
+                            {
                                 self.protocol_contract.lock_mut().finished();
                             }
                         }
@@ -820,13 +833,17 @@ impl HeadlessShell {
                 }
                 WaylandProtocolAction::SessionUnlock => {
                     if self.protocol_contract.lock().phase().is_active() {
-                        if self.protocol_contract.lock_mut().unlock_and_destroy().is_err() {
+                        if self
+                            .protocol_contract
+                            .lock_mut()
+                            .unlock_and_destroy()
+                            .is_err()
+                        {
                             self.protocol_contract.lock_mut().finished();
                         }
                     }
-                    self.protocol_bindings.retain(|_, binding| {
-                        !matches!(binding, ProtocolBinding::LockSurface(_))
-                    });
+                    self.protocol_bindings
+                        .retain(|_, binding| !matches!(binding, ProtocolBinding::LockSurface(_)));
                     plan_changed = true;
                     events.push(WaylandProtocolEvent::SessionLock {
                         locked: false,
@@ -916,26 +933,44 @@ impl HeadlessShell {
                         .first()
                         .map(|screen| (screen.width, screen.height, screen.name.clone()))
                         .unwrap_or((1920, 1080, "display".into()));
-                    let output = target.unwrap_or(screen_name);
+                    let target_name = target.clone().unwrap_or(screen_name);
                     let frame_w = width.filter(|w| *w > 0).unwrap_or(screen_w);
                     let frame_h = height.filter(|h| *h > 0).unwrap_or(screen_h);
-                    let id = self.protocol_contract.capture_mut().capture_output(
-                        CaptureProtocol::WlrScreencopy,
-                        output,
-                        paint_cursor,
-                        false,
-                    );
-                    let _ = self.protocol_contract.capture_mut().handle_event(CaptureEvent::Buffer {
-                        request: id,
-                        width: frame_w,
-                        height: frame_h,
-                        stride: frame_w.saturating_mul(4),
-                        format: 0,
-                    });
-                    let _ = self.protocol_contract.capture_mut().handle_event(CaptureEvent::Ready {
-                        request: id,
-                        timestamp_mhz: 1,
-                    });
+                    // Headless: known screen names capture as outputs; any
+                    // other target is recorded as a toplevel capture so the
+                    // model distinguishes the source kinds.
+                    let is_screen = self.screens.iter().any(|s| s.name == target_name);
+                    let id = if is_screen {
+                        self.protocol_contract.capture_mut().capture_output(
+                            CaptureProtocol::WlrScreencopy,
+                            target_name,
+                            paint_cursor,
+                            false,
+                        )
+                    } else {
+                        self.protocol_contract.capture_mut().capture_toplevel(
+                            CaptureProtocol::ExtImageCopy,
+                            target_name,
+                            false,
+                        )
+                    };
+                    let _ =
+                        self.protocol_contract
+                            .capture_mut()
+                            .handle_event(CaptureEvent::Buffer {
+                                request: id,
+                                width: frame_w,
+                                height: frame_h,
+                                stride: frame_w.saturating_mul(4),
+                                format: 0,
+                            });
+                    let _ =
+                        self.protocol_contract
+                            .capture_mut()
+                            .handle_event(CaptureEvent::Ready {
+                                request: id,
+                                timestamp_mhz: 1,
+                            });
                     self.protocol_bindings
                         .insert(object, ProtocolBinding::Capture(id));
                     events.push(WaylandProtocolEvent::ScreencopyFrame {
@@ -1112,12 +1147,8 @@ impl HeadlessShell {
                         _ => ScreenCorner::TopLeft,
                     };
                     if active {
-                        let mut spec = ScreenCornerSpec::new(
-                            corner,
-                            size.max(1),
-                            size.max(1),
-                            radius,
-                        );
+                        let mut spec =
+                            ScreenCornerSpec::new(corner, size.max(1), size.max(1), radius);
                         if let Some(screen) = self.screens.first() {
                             spec = spec.with_output(screen.name.clone());
                         }
@@ -1143,11 +1174,7 @@ impl HeadlessShell {
                     if let Some(ProtocolBinding::GlobalShortcut(id)) =
                         self.protocol_bindings.remove(&object)
                     {
-                        let _ = self
-                            .protocol_contract
-                            .protocols
-                            .global_shortcuts
-                            .unbind(id);
+                        let _ = self.protocol_contract.protocols.global_shortcuts.unbind(id);
                     }
                     if let Ok(id) = self.protocol_contract.protocols.global_shortcuts.bind(
                         name,
@@ -1169,11 +1196,7 @@ impl HeadlessShell {
                             .map(|shortcut| ProtocolBinding::GlobalShortcut(shortcut.id))
                     });
                     if let Some(ProtocolBinding::GlobalShortcut(id)) = binding {
-                        let _ = self
-                            .protocol_contract
-                            .protocols
-                            .global_shortcuts
-                            .unbind(id);
+                        let _ = self.protocol_contract.protocols.global_shortcuts.unbind(id);
                     }
                 }
                 WaylandProtocolAction::GlobalShortcutState {
@@ -1192,7 +1215,11 @@ impl HeadlessShell {
                     };
                     if let Some(id) = id {
                         if pressed {
-                            let _ = self.protocol_contract.protocols.global_shortcuts.pressed(id, 0);
+                            let _ = self
+                                .protocol_contract
+                                .protocols
+                                .global_shortcuts
+                                .pressed(id, 0);
                         } else {
                             let _ = self
                                 .protocol_contract
@@ -1348,7 +1375,9 @@ impl HeadlessShell {
             .collect();
         for (window, surface) in targets {
             let _ = self.session.request_frame(window);
-            let _ = self.session.inject_event(CompositorEvent::FrameDone { surface });
+            let _ = self
+                .session
+                .inject_event(CompositorEvent::FrameDone { surface });
         }
     }
 
@@ -1357,7 +1386,10 @@ impl HeadlessShell {
         let object = *self.window_objects.get(&window)?;
         let record = self.session.window(window)?;
         let (width, height, _) = window_render_size(record, &self.screens);
-        Some(self.runtime.window_scene(object, Some(width as f32), Some(height as f32)))
+        Some(
+            self.runtime
+                .window_scene(object, Some(width as f32), Some(height as f32)),
+        )
     }
 
     /// Render up to `max_windows` visible window scenes offscreen with
@@ -1411,8 +1443,7 @@ impl HeadlessShell {
         let gpu = match &self.gpu {
             Some(gpu) => gpu.clone(),
             None => {
-                let created =
-                    kani_engine::trace::timed("gpu_shared_new", "", || GpuShared::new())?;
+                let created = kani_engine::trace::timed("gpu_shared_new", "", || GpuShared::new())?;
                 self.gpu = Some(created.clone());
                 created
             }
@@ -1432,7 +1463,7 @@ impl HeadlessShell {
                 (entry.revision == revision
                     && entry.render_width == render_width
                     && entry.render_height == render_height)
-                .then(|| entry.scene.clone())
+                    .then(|| entry.scene.clone())
             });
             let (scene, cache_hit) = match cached {
                 Some(scene) => {

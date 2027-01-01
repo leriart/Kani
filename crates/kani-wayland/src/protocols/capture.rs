@@ -32,6 +32,13 @@ pub enum CaptureTarget {
     },
     /// Foreign toplevel capture (`ext-image-copy-capture`).
     Toplevel(String),
+    /// Pre-created image-capture source (foreign-toplevel source created via
+    /// `ext_foreign_toplevel_image_capture_source_manager_v1.create_source`).
+    /// `handle` is the `ext_foreign_toplevel_handle_v1` object identity
+    /// (protocol id) used to resolve the live proxy at capture time.
+    Source {
+        handle: u32,
+    },
 }
 
 impl CaptureTarget {
@@ -40,6 +47,7 @@ impl CaptureTarget {
             CaptureTarget::Output(name) => Some(name),
             CaptureTarget::Region { output, .. } => Some(output),
             CaptureTarget::Toplevel(_) => None,
+            CaptureTarget::Source { .. } => None,
         }
     }
 }
@@ -67,10 +75,7 @@ pub enum CapturePhase {
 
 impl CapturePhase {
     pub fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            CapturePhase::Failed(_) | CapturePhase::Done
-        )
+        matches!(self, CapturePhase::Failed(_) | CapturePhase::Done)
     }
 }
 
@@ -129,10 +134,7 @@ pub enum CaptureEvent {
         timestamp_mhz: u64,
     },
     /// Frame copy failed.
-    Failed {
-        request: CaptureId,
-        reason: String,
-    },
+    Failed { request: CaptureId, reason: String },
     /// Buffer damage notification.
     Damage {
         request: CaptureId,
@@ -148,7 +150,10 @@ pub enum CaptureEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureAction {
     /// Create the protocol frame request object.
-    CreateFrame { request: CaptureId, protocol: CaptureProtocol },
+    CreateFrame {
+        request: CaptureId,
+        protocol: CaptureProtocol,
+    },
     /// Create a buffer matching the frame metadata and request the copy.
     CopyBuffer {
         request: CaptureId,
@@ -171,7 +176,10 @@ pub enum CaptureAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureError {
     UnknownRequest(CaptureId),
-    InvalidState { request: CaptureId, phase: CapturePhase },
+    InvalidState {
+        request: CaptureId,
+        phase: CapturePhase,
+    },
     InvalidBufferSize,
 }
 
@@ -288,6 +296,17 @@ impl CaptureState {
                 height,
             },
             overlay_cursor,
+            with_damage,
+        )
+    }
+
+    /// Request capture from a pre-created foreign-toplevel image source.
+    /// `handle` is the `ext_foreign_toplevel_handle_v1` protocol id.
+    pub fn capture_source(&mut self, handle: u32, with_damage: bool) -> CaptureId {
+        self.create_request(
+            CaptureProtocol::ExtImageCopy,
+            CaptureTarget::Source { handle },
+            false,
             with_damage,
         )
     }
@@ -453,23 +472,23 @@ impl CaptureState {
                         .requests
                         .get_mut(&request)
                         .ok_or(CaptureError::UnknownRequest(request))?;
-                if !matches!(
-                    entry.phase,
-                    CapturePhase::BufferAttached | CapturePhase::FrameAvailable
-                ) {
-                    return Err(CaptureError::InvalidState {
-                        request,
-                        phase: entry.phase.clone(),
-                    });
-                }
-                entry.phase = CapturePhase::FrameReady;
-                entry.ready_timestamp_mhz = Some(timestamp_mhz);
-                let (w, h) = entry
-                    .frame
-                    .as_ref()
-                    .map(|f| (f.width, f.height))
-                    .unwrap_or((0, 0));
-                (w, h)
+                    if !matches!(
+                        entry.phase,
+                        CapturePhase::BufferAttached | CapturePhase::FrameAvailable
+                    ) {
+                        return Err(CaptureError::InvalidState {
+                            request,
+                            phase: entry.phase.clone(),
+                        });
+                    }
+                    entry.phase = CapturePhase::FrameReady;
+                    entry.ready_timestamp_mhz = Some(timestamp_mhz);
+                    let (w, h) = entry
+                        .frame
+                        .as_ref()
+                        .map(|f| (f.width, f.height))
+                        .unwrap_or((0, 0));
+                    (w, h)
                 };
                 self.frames_completed += 1;
                 self.actions.push(CaptureAction::FrameCompleted {
@@ -486,10 +505,8 @@ impl CaptureState {
                     .ok_or(CaptureError::UnknownRequest(request))?;
                 entry.phase = CapturePhase::Failed(reason.clone());
                 self.frames_failed += 1;
-                self.actions.push(CaptureAction::FrameFailed {
-                    request,
-                    reason,
-                });
+                self.actions
+                    .push(CaptureAction::FrameFailed { request, reason });
             }
             CaptureEvent::Damage {
                 request,
@@ -531,7 +548,8 @@ impl CaptureState {
             return Ok(());
         }
         entry.phase = CapturePhase::Done;
-        self.actions.push(CaptureAction::DestroyFrame { request: id });
+        self.actions
+            .push(CaptureAction::DestroyFrame { request: id });
         Ok(())
     }
 

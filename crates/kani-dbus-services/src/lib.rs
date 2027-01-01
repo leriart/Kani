@@ -27,6 +27,7 @@
 //! state models; no mutex guard is held across an `.await`.
 
 pub mod convert;
+pub mod global_shortcuts;
 pub mod mpris;
 pub mod notifications;
 pub mod pipewire;
@@ -35,6 +36,7 @@ pub mod upower;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use global_shortcuts::{PortalActivation, PortalGlobalShortcuts, PortalShortcut};
 pub use mpris::{
     MprisCommand, MprisCommandTransport, MprisEvent, MprisLoopStatus, MprisMetadataExt,
     MprisRegistry, MprisService, PlaybackStatus as MprisPlaybackStatus, ZbusMprisTransport,
@@ -43,9 +45,9 @@ pub use notifications::{
     NotificationDaemon, NotificationDaemonSignal, NotificationHandler, NotificationsInterface,
 };
 pub use upower::{
-    POWER_PROFILES_SERVICE_HADESS, POWER_PROFILES_SERVICE_UPOWER, PowerProfile, PowerProfileHold,
+    device_from_properties, health_percentage, PowerProfile, PowerProfileHold,
     PowerProfilesEndpoint, PowerProfilesState, UPowerEvent, UPowerService, UPowerState,
-    device_from_properties, health_percentage,
+    POWER_PROFILES_SERVICE_HADESS, POWER_PROFILES_SERVICE_UPOWER,
 };
 
 /// Error type shared by all connectors and service handles.
@@ -109,7 +111,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// This is the only function in the crate that consults the ambient session
 /// environment; it is not called during construction of any service handle.
 pub async fn connect_session() -> Result<zbus::Connection> {
-    zbus::connection::Builder::session()?.build().await.map_err(Error::from)
+    zbus::connection::Builder::session()?
+        .build()
+        .await
+        .map_err(Error::from)
 }
 
 /// Connects to an explicit D-Bus address (for example an isolated

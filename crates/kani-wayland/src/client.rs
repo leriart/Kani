@@ -16,11 +16,13 @@ use std::os::fd::{AsFd, FromRawFd};
 use std::time::Duration;
 
 use wayland_client::backend::{ObjectId, WaylandError};
-use wayland_client::globals::{BindError, GlobalError, GlobalList, GlobalListContents, registry_queue_init};
+use wayland_client::globals::{
+    registry_queue_init, BindError, GlobalError, GlobalList, GlobalListContents,
+};
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
-    wl_data_offer, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry,
-    wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface, wl_touch,
 };
 use wayland_client::{
     event_created_child, ConnectError, Connection, Dispatch, DispatchError, EventQueue, Proxy,
@@ -29,11 +31,15 @@ use wayland_client::{
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
 };
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
+    ext_foreign_toplevel_handle_v1, ext_foreign_toplevel_list_v1,
+};
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1, ext_idle_notifier_v1,
 };
 use wayland_protocols::ext::image_capture_source::v1::client::{
-    ext_image_capture_source_v1, ext_output_image_capture_source_manager_v1,
+    ext_foreign_toplevel_image_capture_source_manager_v1, ext_image_capture_source_v1,
+    ext_output_image_capture_source_manager_v1,
 };
 use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_frame_v1, ext_image_copy_capture_manager_v1,
@@ -61,42 +67,41 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
 };
-use wayland_protocols::wp::viewporter::client::{wp_viewporter, wp_viewport};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
-use wayland_protocols_wlr::layer_shell::v1::client::{
-    zwlr_layer_shell_v1, zwlr_layer_surface_v1,
-};
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
 };
 
 use crate::clipboard::{
-    ClipboardError, ClipboardEvent, ClipboardRequest, ClipboardState, DndAction,
-    OfferId, SelectionKind, TransferId,
+    ClipboardError, ClipboardEvent, ClipboardRequest, ClipboardState, DndAction, OfferId,
+    SelectionKind, TransferId,
 };
 use crate::handle::SurfaceHandle;
 use crate::ime::{
-    AppliedTextEdit, InputMethodRequest, InputMethodState, TextInputEvent,
-    TextInputRequest, TextInputState,
+    AppliedTextEdit, ContentType as ImeContentType, InputMethodEvent, InputMethodRequest,
+    InputMethodState, SurroundingText, TextChangeCause, TextInputEvent, TextInputRequest,
+    TextInputState,
 };
 use crate::input::{InputRegion, Rect};
 use crate::pointer::{AxisSource as InputAxisSource, PointerAxis, TouchEvent};
-use crate::popup::{
-    Anchor, ConstraintAdjustment, Gravity, Positioner,
-};
+use crate::popup::{Anchor, ConstraintAdjustment, Gravity, Positioner};
 use crate::protocols::{
-    BackgroundEffectAction, BackgroundEffectCapabilities, BackgroundEffectId,
-    CaptureAction, CaptureEvent, CaptureId, CaptureProtocol,
-    IdleInhibitAction, IdleInhibitorId, IdleMonitorAction, IdleNotificationId, LockAction,
-    LockError, LockSurfaceId, LockSurfaceSpec, ShortcutInhibitAction, ShortcutInhibitorId,
-    SessionProtocolAction, SessionProtocols,
+    BackgroundEffectAction, BackgroundEffectCapabilities, BackgroundEffectId, CaptureAction,
+    CaptureEvent, CaptureId, CaptureProtocol, CaptureTarget, IdleInhibitAction, IdleInhibitorId,
+    IdleMonitorAction, IdleNotificationId, LockAction, LockError, LockSurfaceContent,
+    LockSurfaceId, LockSurfaceSpec, SessionProtocolAction, SessionProtocols, ShortcutInhibitAction,
+    ShortcutInhibitorId,
+};
+use crate::raw::{
+    HyprlandGlobalShortcutV1, HyprlandGlobalShortcutsManagerV1, ZwpInputMethodKeyboardGrabV2,
+    ZwpInputMethodManagerV2, ZwpInputMethodV2, ZwpInputPopupSurfaceV2,
 };
 use crate::scale::ScaleState;
-use crate::spec::{
-    Anchors, KeyboardInteractivity, Layer, ResolvedSpec, SurfaceKind, WindowSpec,
-};
+use crate::spec::{Anchors, KeyboardInteractivity, Layer, ResolvedSpec, SurfaceKind, WindowSpec};
 use crate::state::{
     Action, CompositorEvent, CompositorState, FocusTarget, KeyState, OutputId, PopupId, PopupSpec,
     StateConfig, StateError, SurfaceId,
@@ -116,9 +121,16 @@ pub struct SurfaceCapabilities {
     pub data_device: bool,
     pub primary_selection: bool,
     pub text_input: bool,
-    /// `zwp_input_method_v2` is not exposed by the workspace protocol crates;
-    /// input-method state remains model-only unless a live adapter is added.
+    /// Live `zwp_input_method_manager_v2` bound (raw wire client in
+    /// [`crate::raw`]; `wayland-protocols` 0.32 only ships v1).
     pub input_method: bool,
+    /// Live `hyprland_global_shortcuts_manager_v1` bound (raw wire client;
+    /// this is the transport Quickshell's `GlobalShortcut` uses and KWin
+    /// 6.x supports). When neither this nor the portal is available the
+    /// model-only fallback applies.
+    pub global_shortcuts_hyprland: bool,
+    /// Live `ext_foreign_toplevel_list_v1` bound (toplevel capture sources).
+    pub foreign_toplevel_list: bool,
     pub session_lock: bool,
     pub screencopy: bool,
     pub image_copy_capture: bool,
@@ -165,6 +177,15 @@ impl WorkspaceState {
     pub fn group(&self, id: u64) -> Option<&WorkspaceGroupInfo> {
         self.groups.iter().find(|group| group.id == id)
     }
+}
+
+/// Snapshot of a foreign toplevel handle (`ext_foreign_toplevel_handle_v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ForeignToplevelInfo {
+    pub title: String,
+    pub app_id: String,
+    pub identifier: String,
+    pub closed: bool,
 }
 
 /// Frame callback notification delivered to the renderer.
@@ -310,6 +331,20 @@ impl ShmBuffer {
         self.buffer.destroy();
         self.pool.destroy();
     }
+}
+
+impl LiveSurface {
+    fn cloned_surface(&self) -> Option<wayland_client::protocol::wl_surface::WlSurface> {
+        Some(self.wl_surface.clone())
+    }
+}
+
+#[allow(dead_code)]
+fn live_wl_surface(
+    state: &ClientState,
+    surface: SurfaceId,
+) -> Option<wayland_client::protocol::wl_surface::WlSurface> {
+    state.live.get(&surface).map(|live| live.wl_surface.clone())
 }
 
 struct LiveSurface {
@@ -506,6 +541,27 @@ struct ClientState {
     pending_text_edits: Vec<AppliedTextEdit>,
     pending_input_method_requests: Vec<InputMethodRequest>,
     pending_clipboard_changes: Vec<SelectionKind>,
+    input_method_manager: Option<ZwpInputMethodManagerV2>,
+    input_method: Option<ZwpInputMethodV2>,
+    input_method_grab: Option<ZwpInputMethodKeyboardGrabV2>,
+    input_method_popup: Option<ZwpInputPopupSurfaceV2>,
+    input_method_popup_rect: Option<(i32, i32, i32, i32)>,
+    input_method_done_count: u32,
+    /// `wl_surface` currently wrapped as the IME popup (host supplies via
+    /// live surface map; `None` until a popup surface is bound).
+    input_popup_surface: Option<SurfaceId>,
+    pending_grab_keys: Vec<crate::raw::ZwpInputMethodKeyboardGrabV2Event>,
+    hyprland_shortcuts_manager: Option<HyprlandGlobalShortcutsManagerV1>,
+    hyprland_shortcut_proxies:
+        HashMap<crate::protocols::GlobalShortcutId, HyprlandGlobalShortcutV1>,
+    /// Model global-shortcut ids with no live Hyprland proxy (portal/model fallback).
+    global_shortcut_fallback_ids: Vec<crate::protocols::GlobalShortcutId>,
+    foreign_toplevel_manager: Option<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1>,
+    foreign_toplevel_source_manager:
+        Option<ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1>,
+    foreign_toplevel_handles:
+        HashMap<ObjectId, ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1>,
+    foreign_toplevel_info: HashMap<ObjectId, ForeignToplevelInfo>,
     workspace_manager: Option<ext_workspace_manager_v1::ExtWorkspaceManagerV1>,
     workspace_groups: HashMap<ObjectId, u64>,
     workspace_handles: HashMap<ObjectId, u64>,
@@ -581,6 +637,21 @@ impl ClientState {
             pending_text_edits: Vec::new(),
             pending_input_method_requests: Vec::new(),
             pending_clipboard_changes: Vec::new(),
+            input_method_manager: None,
+            input_method: None,
+            input_method_grab: None,
+            input_method_popup: None,
+            input_method_popup_rect: None,
+            input_method_done_count: 0,
+            input_popup_surface: None,
+            pending_grab_keys: Vec::new(),
+            hyprland_shortcuts_manager: None,
+            hyprland_shortcut_proxies: HashMap::new(),
+            global_shortcut_fallback_ids: Vec::new(),
+            foreign_toplevel_manager: None,
+            foreign_toplevel_source_manager: None,
+            foreign_toplevel_handles: HashMap::new(),
+            foreign_toplevel_info: HashMap::new(),
             workspace_manager: None,
             workspace_groups: HashMap::new(),
             workspace_handles: HashMap::new(),
@@ -620,12 +691,7 @@ impl ClientState {
         version: u32,
         qh: &QueueHandle<ClientState>,
     ) {
-        let proxy = registry.bind::<wl_seat::WlSeat, _, _>(
-            name,
-            version.min(4).max(1),
-            qh,
-            (),
-        );
+        let proxy = registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(4).max(1), qh, ());
         if self.primary_seat.is_none() {
             self.primary_seat = Some(proxy.clone());
         }
@@ -642,35 +708,34 @@ impl ClientState {
         for global in globals.contents().clone_list() {
             match global.interface.as_str() {
                 "wl_compositor" => {
-                    self.compositor = Some(globals.bind::<
-                        wl_compositor::WlCompositor,
-                        ClientState,
-                        _,
-                    >(qh, 1..=4, ())?);
+                    self.compositor =
+                        Some(globals.bind::<wl_compositor::WlCompositor, ClientState, _>(
+                            qh,
+                            1..=4,
+                            (),
+                        )?);
                 }
                 "wl_shm" => {
-                    self.shm = Some(globals.bind::<wl_shm::WlShm, ClientState, _>(
-                        qh,
-                        1..=1,
-                        (),
-                    )?);
+                    self.shm =
+                        Some(globals.bind::<wl_shm::WlShm, ClientState, _>(qh, 1..=1, ())?);
                 }
                 "zwlr_layer_shell_v1" => {
                     let version = global.version.min(4).max(1);
-                    let shell = globals.registry().bind::<
-                        zwlr_layer_shell_v1::ZwlrLayerShellV1,
-                        _,
-                        _,
-                    >(global.name, version, qh, ());
+                    let shell = globals
+                        .registry()
+                        .bind::<zwlr_layer_shell_v1::ZwlrLayerShellV1, _, _>(
+                            global.name,
+                            version,
+                            qh,
+                            (),
+                        );
                     self.layer_shell = Some(shell);
                     self.layer_shell_version = version;
                 }
                 "xdg_wm_base" => {
-                    self.xdg_wm_base = Some(globals.bind::<
-                        xdg_wm_base::XdgWmBase,
-                        ClientState,
-                        _,
-                    >(qh, 1..=6, ())?);
+                    self.xdg_wm_base = Some(
+                        globals.bind::<xdg_wm_base::XdgWmBase, ClientState, _>(qh, 1..=6, ())?,
+                    );
                 }
                 "wp_fractional_scale_manager_v1" => {
                     self.fractional_manager = Some(globals.bind::<
@@ -680,11 +745,12 @@ impl ClientState {
                     >(qh, 1..=1, ())?);
                 }
                 "wp_viewporter" => {
-                    self.viewporter = Some(globals.bind::<
-                        wp_viewporter::WpViewporter,
-                        ClientState,
-                        _,
-                    >(qh, 1..=1, ())?);
+                    self.viewporter =
+                        Some(globals.bind::<wp_viewporter::WpViewporter, ClientState, _>(
+                            qh,
+                            1..=1,
+                            (),
+                        )?);
                 }
                 "wl_output" => {
                     self.bind_output(globals.registry(), global.name, global.version, qh);
@@ -693,11 +759,14 @@ impl ClientState {
                     self.bind_seat(globals.registry(), global.name, global.version, qh);
                 }
                 "wl_data_device_manager" => {
-                    self.data_device_manager = Some(globals.bind::<
-                        wl_data_device_manager::WlDataDeviceManager,
-                        ClientState,
-                        _,
-                    >(qh, 1..=3, ())?);
+                    self.data_device_manager = Some(
+                        globals
+                            .bind::<wl_data_device_manager::WlDataDeviceManager, ClientState, _>(
+                                qh,
+                                1..=3,
+                                (),
+                            )?,
+                    );
                 }
                 "zwp_primary_selection_device_manager_v1" => {
                     self.primary_manager = Some(globals.bind::<
@@ -729,11 +798,14 @@ impl ClientState {
                 }
                 "ext_idle_notifier_v1" => {
                     let version = global.version.min(2).max(1);
-                    let notifier = globals.registry().bind::<
-                        ext_idle_notifier_v1::ExtIdleNotifierV1,
-                        _,
-                        _,
-                    >(global.name, version, qh, ());
+                    let notifier = globals
+                        .registry()
+                        .bind::<ext_idle_notifier_v1::ExtIdleNotifierV1, _, _>(
+                            global.name,
+                            version,
+                            qh,
+                            (),
+                        );
                     self.idle_notifier = Some(notifier);
                 }
                 "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
@@ -752,11 +824,14 @@ impl ClientState {
                 }
                 "zwlr_screencopy_manager_v1" => {
                     let version = global.version.min(3).max(1);
-                    let manager = globals.registry().bind::<
-                        zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
-                        _,
-                        _,
-                    >(global.name, version, qh, ());
+                    let manager = globals
+                        .registry()
+                        .bind::<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1, _, _>(
+                        global.name,
+                        version,
+                        qh,
+                        (),
+                    );
                     self.screencopy_manager = Some(manager);
                 }
                 "ext_image_copy_capture_manager_v1" => {
@@ -769,6 +844,45 @@ impl ClientState {
                 "ext_output_image_capture_source_manager_v1" => {
                     self.image_source_manager = Some(globals.bind::<
                         ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+                        ClientState,
+                        _,
+                    >(qh, 1..=1, ())?);
+                }
+                "zwp_input_method_manager_v2" => {
+                    // Raw wire client (not in wayland-protocols 0.32). Bind via
+                    // the registry directly with our hand-written Interface.
+                    let version = global.version.min(1).max(1);
+                    let manager = globals.registry().bind::<ZwpInputMethodManagerV2, _, _>(
+                        global.name,
+                        version,
+                        qh,
+                        (),
+                    );
+                    self.input_method_manager = Some(manager);
+                    self.ensure_input_method(qh);
+                }
+                "hyprland_global_shortcuts_manager_v1" => {
+                    let version = global.version.min(1).max(1);
+                    let manager = globals
+                        .registry()
+                        .bind::<HyprlandGlobalShortcutsManagerV1, _, _>(
+                            global.name,
+                            version,
+                            qh,
+                            (),
+                        );
+                    self.hyprland_shortcuts_manager = Some(manager);
+                }
+                "ext_foreign_toplevel_list_v1" => {
+                    self.foreign_toplevel_manager = Some(globals.bind::<
+                        ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1,
+                        ClientState,
+                        _,
+                    >(qh, 1..=1, ())?);
+                }
+                "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                    self.foreign_toplevel_source_manager = Some(globals.bind::<
+                        ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
                         ClientState,
                         _,
                     >(qh, 1..=1, ())?);
@@ -812,6 +926,42 @@ impl ClientState {
                 self.text_input = Some(manager.get_text_input(&seat, qh, ()));
             }
         }
+        self.ensure_input_method(qh);
+    }
+
+    /// Create the per-seat `zwp_input_method_v2` object when the manager is
+    /// bound and no input method exists yet. Re-created after `unavailable`
+    /// cleanup or seat loss.
+    fn ensure_input_method(&mut self, qh: &QueueHandle<ClientState>) {
+        if self.input_method.is_some() {
+            return;
+        }
+        let Some(manager) = self.input_method_manager.clone() else {
+            return;
+        };
+        let Some(seat) = self.primary_seat.clone() else {
+            return;
+        };
+        self.input_method = Some(manager.get_input_method(&seat, qh, ()));
+        self.input_method_done_count = 0;
+    }
+
+    /// Tear down live input-method objects (destroy/unavailable/seat removal).
+    /// The model state is reset so stale preedit/serials cannot leak into the
+    /// next activation.
+    fn teardown_input_method(&mut self) {
+        if let Some(grab) = self.input_method_grab.take() {
+            grab.release();
+        }
+        if let Some(popup) = self.input_method_popup.take() {
+            popup.destroy();
+        }
+        if let Some(method) = self.input_method.take() {
+            method.destroy();
+        }
+        self.input_method_popup_rect = None;
+        self.input_method_done_count = 0;
+        self.model.input_method_mut().reset();
     }
 
     fn allocate_offer_id(&mut self) -> OfferId {
@@ -850,7 +1000,9 @@ impl ClientState {
             data_device: self.data_device_manager.is_some(),
             primary_selection: self.primary_manager.is_some(),
             text_input: self.text_input_manager.is_some(),
-            input_method: false,
+            input_method: self.input_method_manager.is_some(),
+            global_shortcuts_hyprland: self.hyprland_shortcuts_manager.is_some(),
+            foreign_toplevel_list: self.foreign_toplevel_manager.is_some(),
             session_lock: self.session_lock_manager.is_some(),
             screencopy: self.screencopy_manager.is_some(),
             image_copy_capture: self.image_copy_manager.is_some(),
@@ -948,7 +1100,10 @@ impl fmt::Debug for WaylandClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WaylandClient")
             .field("capabilities", &self.state.capabilities())
-            .field("active_surfaces", &self.state.model.active_surfaces().count())
+            .field(
+                "active_surfaces",
+                &self.state.model.active_surfaces().count(),
+            )
             .finish()
     }
 }
@@ -1188,15 +1343,25 @@ impl WaylandClient {
         cursor: u32,
         anchor: u32,
     ) -> Result<(), ClientError> {
-        self.state.model.text_input_mut().set_surrounding_text(text, cursor, anchor);
+        self.state
+            .model
+            .text_input_mut()
+            .set_surrounding_text(text, cursor, anchor);
         self.state.model.drain_text_input_requests();
         self.apply_actions()?;
         self.flush()?;
         Ok(())
     }
 
-    pub fn set_text_input_content_type(&mut self, hint: u32, purpose: u32) -> Result<(), ClientError> {
-        self.state.model.text_input_mut().set_content_type(hint, purpose);
+    pub fn set_text_input_content_type(
+        &mut self,
+        hint: u32,
+        purpose: u32,
+    ) -> Result<(), ClientError> {
+        self.state
+            .model
+            .text_input_mut()
+            .set_content_type(hint, purpose);
         self.state.model.drain_text_input_requests();
         self.apply_actions()?;
         self.flush()?;
@@ -1221,7 +1386,11 @@ impl WaylandClient {
     /// the model (`ext_session_lock_v1.locked` has no wire serial).
     pub fn lock_session(&mut self) -> Result<u32, ClientError> {
         let serial = self.state.last_input_serial.max(1);
-        self.state.protocols.lock.lock(serial).map_err(ClientError::Lock)?;
+        self.state
+            .protocols
+            .lock
+            .lock(serial)
+            .map_err(ClientError::Lock)?;
         self.apply_actions()?;
         self.apply_actions()?;
         self.flush()?;
@@ -1319,7 +1488,11 @@ impl WaylandClient {
     }
 
     pub fn create_background_effect(&mut self, surface: SurfaceId) -> BackgroundEffectId {
-        let id = self.state.protocols.background_effect.create_effect(surface);
+        let id = self
+            .state
+            .protocols
+            .background_effect
+            .create_effect(surface);
         let _ = self.apply_actions();
         let _ = self.flush();
         id
@@ -1407,6 +1580,164 @@ impl WaylandClient {
         id
     }
 
+    /// Resolve a foreign toplevel by app_id, identifier, title, or exact
+    /// protocol id string (for example `"12"`). Returns the live handle.
+    fn resolve_foreign_toplevel(
+        &self,
+        name: &str,
+    ) -> Option<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1> {
+        let by_proto = name.parse::<u32>().ok();
+        for (oid, handle) in &self.state.foreign_toplevel_handles {
+            if Some(oid.protocol_id()) == by_proto {
+                return Some(handle.clone());
+            }
+            if let Some(info) = self.state.foreign_toplevel_info.get(oid) {
+                if !info.app_id.is_empty() && info.app_id == name {
+                    return Some(handle.clone());
+                }
+                if !info.identifier.is_empty() && info.identifier == name {
+                    return Some(handle.clone());
+                }
+                if !info.title.is_empty() && info.title == name {
+                    return Some(handle.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Snapshot of known foreign toplevels (app_id/title/identifier).
+    pub fn foreign_toplevels(&self) -> Vec<(u32, ForeignToplevelInfo)> {
+        self.state
+            .foreign_toplevel_info
+            .iter()
+            .map(|(oid, info)| (oid.protocol_id(), info.clone()))
+            .collect()
+    }
+
+    /// Request capture from a foreign-toplevel image source by protocol id
+    /// (from [`Self::foreign_toplevels`]). Uses ext-image-copy-capture.
+    pub fn capture_toplevel_source(&mut self, handle: u32, with_damage: bool) -> CaptureId {
+        let id = self
+            .state
+            .protocols
+            .capture
+            .capture_source(handle, with_damage);
+        let _ = self.apply_actions();
+        let _ = self.flush();
+        id
+    }
+
+    /// Stage QML-rendered content for a lock surface and recommit it.
+    /// The live client rasterizes color+rects into the shm buffer (see
+    /// [`LockSurfaceContent`]); without staged content the surface keeps
+    /// its last buffer (opaque black on first configure).
+    pub fn set_lock_surface_content(
+        &mut self,
+        surface: LockSurfaceId,
+        content: LockSurfaceContent,
+    ) -> Result<(), ClientError> {
+        self.state
+            .protocols
+            .lock
+            .set_content(surface, content)
+            .map_err(ClientError::Lock)?;
+        // Recommit with fresh pixels when the surface is already configured.
+        if self
+            .state
+            .protocols
+            .lock
+            .surface(surface)
+            .map(|s| s.configured)
+            .unwrap_or(false)
+        {
+            let _ = self.apply_lock_content(surface);
+        }
+        let _ = self.flush();
+        Ok(())
+    }
+
+    /// Rasterize staged lock content into the live shm buffer and commit.
+    fn apply_lock_content(&mut self, surface: LockSurfaceId) -> Result<(), ClientError> {
+        let size = self
+            .state
+            .protocols
+            .lock
+            .surface(surface)
+            .map(|state| state.logical_size)
+            .unwrap_or((0, 0));
+        let content = self
+            .state
+            .protocols
+            .lock
+            .surface(surface)
+            .map(|state| state.content.clone())
+            .unwrap_or_default();
+        let Some(shm) = self.state.shm.clone() else {
+            return Ok(());
+        };
+        if let Some(live) = self.state.lock_surfaces.get_mut(&surface) {
+            let width = size.0.max(1);
+            let height = size.1.max(1);
+            let needs_new = live
+                .buffer
+                .as_ref()
+                .is_none_or(|buffer| (buffer.width, buffer.height) != (width, height));
+            if needs_new {
+                if let Some(old) = live.buffer.take() {
+                    old.destroy();
+                }
+                live.buffer = Some(create_shm_buffer(&shm, &self.qh, width, height)?);
+            }
+            if let Some(buffer) = live.buffer.as_mut() {
+                rasterize_lock_content(buffer, &content);
+                live.wl_surface.attach(Some(&buffer.buffer), 0, 0);
+                if live.wl_surface.version() >= 4 {
+                    live.wl_surface
+                        .damage_buffer(0, 0, buffer.width as i32, buffer.height as i32);
+                } else {
+                    live.wl_surface
+                        .damage(0, 0, buffer.width as i32, buffer.height as i32);
+                }
+            }
+            live.wl_surface.commit();
+        }
+        Ok(())
+    }
+
+    /// Model global-shortcut ids awaiting a live transport (no Hyprland
+    /// manager bound): the host should route these via the portal fallback.
+    pub fn global_shortcut_fallback_ids(&self) -> &[crate::protocols::GlobalShortcutId] {
+        &self.state.global_shortcut_fallback_ids
+    }
+
+    /// Whether the Hyprland global-shortcuts transport is live.
+    pub fn global_shortcuts_live(&self) -> bool {
+        self.state.hyprland_shortcuts_manager.is_some()
+    }
+
+    /// Input-method keys queued from a keyboard grab
+    /// (`zwp_input_method_keyboard_grab_v2.key`), drained by the host.
+    pub fn take_input_grab_keys(&mut self) -> Vec<crate::raw::ZwpInputMethodKeyboardGrabV2Event> {
+        std::mem::take(&mut self.state.pending_grab_keys)
+    }
+
+    /// Text-input rectangle reported for the IME popup, if any.
+    pub fn input_popup_rectangle(&self) -> Option<(i32, i32, i32, i32)> {
+        self.state.input_method_popup_rect
+    }
+
+    /// Bind (or clear) the `wl_surface` wrapped as the IME popup. The host
+    /// passes its live surface for candidate-window rendering; the next
+    /// `GetInputPopupSurface` request uses it.
+    pub fn set_input_popup_surface(&mut self, surface: Option<SurfaceId>) {
+        self.state.input_popup_surface = surface;
+        self.state
+            .model
+            .input_method_mut()
+            .set_popup_surface(surface);
+    }
+
     pub fn attach_capture_buffer(
         &mut self,
         id: CaptureId,
@@ -1442,11 +1773,11 @@ impl WaylandClient {
         cursor_begin: u32,
         cursor_end: u32,
     ) -> bool {
-        let changed = self
-            .state
-            .model
-            .input_method_mut()
-            .set_preedit_string(text, cursor_begin, cursor_end);
+        let changed =
+            self.state
+                .model
+                .input_method_mut()
+                .set_preedit_string(text, cursor_begin, cursor_end);
         self.state.model.drain_input_method_requests();
         let _ = self.apply_actions();
         changed
@@ -1593,11 +1924,7 @@ impl WaylandClient {
     }
 
     /// Reload a surface with updated properties.
-    pub fn reload_surface(
-        &mut self,
-        id: SurfaceId,
-        spec: WindowSpec,
-    ) -> Result<(), ClientError> {
+    pub fn reload_surface(&mut self, id: SurfaceId, spec: WindowSpec) -> Result<(), ClientError> {
         self.state.model.reload_surface(id, spec)?;
         self.apply_actions()
     }
@@ -1857,7 +2184,64 @@ impl WaylandClient {
                 self.state.pending_text_edits.push(edit);
             }
             Action::InputMethodRequest(request) => {
-                self.state.pending_input_method_requests.push(request);
+                if let Some(method) = self.state.input_method.clone() {
+                    match &request {
+                        InputMethodRequest::CommitString(text) => {
+                            method.commit_string(text.clone());
+                        }
+                        InputMethodRequest::SetPreeditString {
+                            text,
+                            cursor_begin,
+                            cursor_end,
+                        } => {
+                            method.set_preedit_string(
+                                text.clone(),
+                                *cursor_begin as i32,
+                                *cursor_end as i32,
+                            );
+                        }
+                        InputMethodRequest::DeleteSurroundingText {
+                            before_length,
+                            after_length,
+                        } => {
+                            method.delete_surrounding_text(*before_length, *after_length);
+                        }
+                        InputMethodRequest::Commit { serial } => {
+                            method.commit(*serial);
+                        }
+                        InputMethodRequest::GrabKeyboard => {
+                            let grab = method.grab_keyboard(&self.qh, ());
+                            self.state.input_method_grab = Some(grab);
+                            self.state
+                                .model
+                                .input_method_mut()
+                                .set_keyboard_grabbed(true);
+                        }
+                        InputMethodRequest::GetInputPopupSurface { surface } => {
+                            let target = surface
+                                .or(self.state.input_popup_surface)
+                                .or_else(|| self.state.model.input_method().popup_surface());
+                            if let Some(surface_id) = target {
+                                if let Some(live) = self
+                                    .state
+                                    .live
+                                    .get(&surface_id)
+                                    .and_then(|l| l.cloned_surface())
+                                {
+                                    let popup = method.get_input_popup_surface(&live, &self.qh, ());
+                                    self.state.input_method_popup = Some(popup);
+                                } else {
+                                    // No live wl_surface yet: keep queued for the host.
+                                    self.state.pending_input_method_requests.push(request);
+                                }
+                            } else {
+                                self.state.pending_input_method_requests.push(request);
+                            }
+                        }
+                    }
+                } else {
+                    self.state.pending_input_method_requests.push(request);
+                }
             }
             Action::ClipboardRequest(request) => {
                 self.apply_clipboard_request(request)?;
@@ -1900,7 +2284,10 @@ impl WaylandClient {
             .and_then(|p| self.state.model.surface(p.parent))
             .map(|surface| {
                 if surface.logical_size == (0, 0) {
-                    (surface.resolved.width.max(1), surface.resolved.height.max(1))
+                    (
+                        surface.resolved.width.max(1),
+                        surface.resolved.height.max(1),
+                    )
                 } else {
                     surface.logical_size
                 }
@@ -1989,11 +2376,8 @@ impl WaylandClient {
                     .xdg_wm_base
                     .clone()
                     .ok_or(ClientError::MissingGlobal("xdg_wm_base"))?;
-                let xdg = wm_base.get_xdg_surface(
-                    &wl_surface,
-                    &self.qh,
-                    XdgSurfaceRef::Surface(surface),
-                );
+                let xdg =
+                    wm_base.get_xdg_surface(&wl_surface, &self.qh, XdgSurfaceRef::Surface(surface));
                 let toplevel = xdg.get_toplevel(&self.qh, ToplevelUdata(surface));
                 toplevel.set_title(config.namespace.clone());
                 toplevel.set_app_id("kani".to_string());
@@ -2011,10 +2395,9 @@ impl WaylandClient {
             .surface(surface)
             .map(|s| s.scale)
             .unwrap_or_else(|| ScaleState::new(config.scale));
-        self.state.wl_targets.insert(
-            wl_surface.id(),
-            FocusTarget::Surface(surface),
-        );
+        self.state
+            .wl_targets
+            .insert(wl_surface.id(), FocusTarget::Surface(surface));
         self.state.live.insert(
             surface,
             LiveSurface {
@@ -2045,8 +2428,14 @@ impl WaylandClient {
         // Destroy protocol objects attached to the surface through the model
         // so their cleanup actions run in the next action pass.
         self.state.protocols.idle_inhibit.surface_destroyed(surface);
-        self.state.protocols.shortcut_inhibit.surface_destroyed(surface);
-        self.state.protocols.background_effect.surface_destroyed(surface);
+        self.state
+            .protocols
+            .shortcut_inhibit
+            .surface_destroyed(surface);
+        self.state
+            .protocols
+            .background_effect
+            .surface_destroyed(surface);
         if self.state.model.text_input().active_surface() == Some(surface) {
             self.state.model.disable_text_input();
         }
@@ -2229,11 +2618,8 @@ impl WaylandClient {
         let parent_xdg = parent_live.xdg_surface.clone();
 
         let wl_surface = compositor.create_surface(&self.qh, SurfaceRef::Popup(popup));
-        let xdg_surface = wm_base.get_xdg_surface(
-            &wl_surface,
-            &self.qh,
-            XdgSurfaceRef::Popup(popup),
-        );
+        let xdg_surface =
+            wm_base.get_xdg_surface(&wl_surface, &self.qh, XdgSurfaceRef::Popup(popup));
 
         let (parent_width, parent_height) = self
             .state
@@ -2274,12 +2660,7 @@ impl WaylandClient {
         } else {
             parent_xdg.as_ref()
         };
-        let xdg_popup = xdg_surface.get_popup(
-            xdg_parent,
-            &positioner,
-            &self.qh,
-            PopupUdata(popup),
-        );
+        let xdg_popup = xdg_surface.get_popup(xdg_parent, &positioner, &self.qh, PopupUdata(popup));
         if let Some(layer) = &parent_layer {
             layer.get_popup(&xdg_popup);
         }
@@ -2360,8 +2741,12 @@ impl WaylandClient {
                 if let Some(buffer) = live.buffer.as_ref() {
                     live.wl_surface.attach(Some(&buffer.buffer), 0, 0);
                     if live.wl_surface.version() >= 4 {
-                        live.wl_surface
-                            .damage_buffer(0, 0, buffer.width as i32, buffer.height as i32);
+                        live.wl_surface.damage_buffer(
+                            0,
+                            0,
+                            buffer.width as i32,
+                            buffer.height as i32,
+                        );
                     } else {
                         live.wl_surface
                             .damage(0, 0, buffer.width as i32, buffer.height as i32);
@@ -2430,10 +2815,7 @@ fn configure_positioner(
     spec: &Positioner,
     parent_size: (u32, u32),
 ) {
-    positioner.set_size(
-        spec.size.0.max(1) as i32,
-        spec.size.1.max(1) as i32,
-    );
+    positioner.set_size(spec.size.0.max(1) as i32, spec.size.1.max(1) as i32);
     let (ax, ay, aw, ah) = spec.anchor_rect;
     let (parent_w, parent_h) = spec
         .parent_size
@@ -2501,33 +2883,35 @@ impl Dispatch<wl_touch::WlTouch, ()> for ClientState {
                 state.last_input_serial = serial;
                 state.last_touch_time = time;
                 if let Some(target) = state.resolve_target(&surface) {
-                    state.model.handle_event(CompositorEvent::Touch(TouchEvent::Down {
-                        id,
-                        target,
-                        x,
-                        y,
-                        time,
-                        serial,
-                    }));
+                    state
+                        .model
+                        .handle_event(CompositorEvent::Touch(TouchEvent::Down {
+                            id,
+                            target,
+                            x,
+                            y,
+                            time,
+                            serial,
+                        }));
                 }
             }
             wl_touch::Event::Up { serial, time, id } => {
                 state.last_input_serial = serial;
                 state.last_touch_time = time;
-                state.model.handle_event(CompositorEvent::Touch(TouchEvent::Up {
-                    id,
-                    time,
-                    serial,
-                }));
+                state
+                    .model
+                    .handle_event(CompositorEvent::Touch(TouchEvent::Up { id, time, serial }));
             }
             wl_touch::Event::Motion { time, id, x, y } => {
                 state.last_touch_time = time;
-                state.model.handle_event(CompositorEvent::Touch(TouchEvent::Motion {
-                    id,
-                    x,
-                    y,
-                    time,
-                }));
+                state
+                    .model
+                    .handle_event(CompositorEvent::Touch(TouchEvent::Motion {
+                        id,
+                        x,
+                        y,
+                        time,
+                    }));
             }
             wl_touch::Event::Frame => {
                 state
@@ -2551,9 +2935,7 @@ fn keyboard_mode(
     layer_shell_version: u32,
 ) -> Option<zwlr_layer_surface_v1::KeyboardInteractivity> {
     match mode {
-        KeyboardInteractivity::None => {
-            Some(zwlr_layer_surface_v1::KeyboardInteractivity::None)
-        }
+        KeyboardInteractivity::None => Some(zwlr_layer_surface_v1::KeyboardInteractivity::None),
         KeyboardInteractivity::Exclusive => {
             Some(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive)
         }
@@ -2659,13 +3041,16 @@ impl WaylandClient {
                 let Some(offer_id) = self.state.model.clipboard().dnd().offer else {
                     return Ok(());
                 };
-                if let Some(OfferProxy::Data(offer)) = self.state.offer_proxies.get(&offer_id).cloned() {
+                if let Some(OfferProxy::Data(offer)) =
+                    self.state.offer_proxies.get(&offer_id).cloned()
+                {
                     let _ = action;
                     offer.accept(serial, Some(mime));
                 }
             }
             ClipboardRequest::FinishDnd { offer, action } => {
-                if let Some(OfferProxy::Data(offer)) = self.state.offer_proxies.get(&offer).cloned() {
+                if let Some(OfferProxy::Data(offer)) = self.state.offer_proxies.get(&offer).cloned()
+                {
                     offer.finish();
                     let _ = action;
                 }
@@ -2695,7 +3080,12 @@ impl WaylandClient {
                 text_input.set_content_type(hint, purpose);
             }
             TextInputRequest::SetCursorRectangle(rect) => {
-                text_input.set_cursor_rectangle(rect.x, rect.y, rect.width as i32, rect.height as i32);
+                text_input.set_cursor_rectangle(
+                    rect.x,
+                    rect.y,
+                    rect.width as i32,
+                    rect.height as i32,
+                );
             }
             TextInputRequest::SetTextChangeCause(cause) => {
                 let cause = match cause.to_wire() {
@@ -2718,8 +3108,19 @@ impl WaylandClient {
                         return Ok(());
                     };
                     let wl_surface = surface
-                        .and_then(|surface| self.state.live.get(&surface).map(|live| live.wl_surface.clone()))
-                        .or_else(|| self.state.live.values().next().map(|live| live.wl_surface.clone()));
+                        .and_then(|surface| {
+                            self.state
+                                .live
+                                .get(&surface)
+                                .map(|live| live.wl_surface.clone())
+                        })
+                        .or_else(|| {
+                            self.state
+                                .live
+                                .values()
+                                .next()
+                                .map(|live| live.wl_surface.clone())
+                        });
                     if let Some(wl_surface) = wl_surface {
                         let inhibitor = manager.create_inhibitor(&wl_surface, &self.qh, ());
                         self.state.idle_inhibitors.insert(id, inhibitor);
@@ -2747,7 +3148,9 @@ impl WaylandClient {
                                 .seats
                                 .iter()
                                 .find(|(_, runtime)| runtime.name.as_deref() == Some(name))
-                                .and_then(|(object, _)| self.state.seat_proxies.get(object).cloned())
+                                .and_then(|(object, _)| {
+                                    self.state.seat_proxies.get(object).cloned()
+                                })
                         })
                         .or_else(|| self.state.primary_seat.clone());
                     if let Some(seat_proxy) = seat_proxy {
@@ -2772,8 +3175,11 @@ impl WaylandClient {
                     let Some(manager) = self.state.shortcut_inhibit_manager.clone() else {
                         return Ok(());
                     };
-                    let Some(wl_surface) =
-                        self.state.live.get(&surface).map(|live| live.wl_surface.clone())
+                    let Some(wl_surface) = self
+                        .state
+                        .live
+                        .get(&surface)
+                        .map(|live| live.wl_surface.clone())
                     else {
                         return Ok(());
                     };
@@ -2784,7 +3190,9 @@ impl WaylandClient {
                                 .seats
                                 .iter()
                                 .find(|(_, runtime)| runtime.name.as_deref() == Some(name))
-                                .and_then(|(object, _)| self.state.seat_proxies.get(object).cloned())
+                                .and_then(|(object, _)| {
+                                    self.state.seat_proxies.get(object).cloned()
+                                })
                         })
                         .or_else(|| self.state.primary_seat.clone());
                     let Some(seat_proxy) = seat_proxy else {
@@ -2809,8 +3217,11 @@ impl WaylandClient {
                     let Some(manager) = self.state.background_effect_manager.clone() else {
                         return Ok(());
                     };
-                    let Some(wl_surface) =
-                        self.state.live.get(&surface).map(|live| live.wl_surface.clone())
+                    let Some(wl_surface) = self
+                        .state
+                        .live
+                        .get(&surface)
+                        .map(|live| live.wl_surface.clone())
                     else {
                         return Ok(());
                     };
@@ -2828,7 +3239,13 @@ impl WaylandClient {
                             };
                             let wl_region = compositor.create_region(&self.qh, ());
                             if let InputRegion::Rects(rects) = &region {
-                                for Rect { x, y, width, height } in rects {
+                                for Rect {
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                } in rects
+                                {
                                     wl_region.add(*x, *y, *width, *height);
                                 }
                             } else if region == InputRegion::Full {
@@ -2846,10 +3263,44 @@ impl WaylandClient {
                     }
                 }
             },
-            SessionProtocolAction::GlobalShortcut(_) => {
-                // No standard global-shortcuts Wayland protocol is available
-                // in the workspace protocol crates; the pure model and host
-                // action routing remain authoritative.
+            SessionProtocolAction::GlobalShortcut(action) => {
+                use crate::protocols::GlobalShortcutAction;
+                match action {
+                    GlobalShortcutAction::Bind {
+                        id,
+                        name,
+                        description,
+                        trigger,
+                        ..
+                    } => {
+                        if let Some(manager) = self.state.hyprland_shortcuts_manager.clone() {
+                            let proxy = manager.register_shortcut(
+                                name.clone(),
+                                "kani".to_string(),
+                                description.clone(),
+                                trigger.clone(),
+                                &self.qh,
+                                ShortcutUdata(id),
+                            );
+                            self.state.hyprland_shortcut_proxies.insert(id, proxy);
+                            let _ = self.state.protocols.global_shortcuts.bound(id);
+                        } else {
+                            // No Hyprland manager on this compositor (e.g. older
+                            // KWin): keep the model-only fallback explicitly so
+                            // the host can route via the portal path instead of
+                            // silently dropping the registration.
+                            if !self.state.global_shortcut_fallback_ids.contains(&id) {
+                                self.state.global_shortcut_fallback_ids.push(id);
+                            }
+                        }
+                    }
+                    GlobalShortcutAction::Unbind { id } => {
+                        if let Some(proxy) = self.state.hyprland_shortcut_proxies.remove(&id) {
+                            proxy.destroy();
+                        }
+                        self.state.global_shortcut_fallback_ids.retain(|f| *f != id);
+                    }
+                }
             }
         }
         Ok(())
@@ -2875,7 +3326,8 @@ impl WaylandClient {
                 let Some(compositor) = self.state.compositor.clone() else {
                     return Ok(());
                 };
-                let wl_surface = compositor.create_surface(&self.qh, SurfaceRef::Surface(SurfaceId(0)));
+                let wl_surface =
+                    compositor.create_surface(&self.qh, SurfaceRef::Surface(SurfaceId(0)));
                 let output = spec
                     .output
                     .as_deref()
@@ -2907,42 +3359,7 @@ impl WaylandClient {
                 }
             }
             LockAction::CommitSurface { surface } => {
-                let size = self
-                    .state
-                    .protocols
-                    .lock
-                    .surface(surface)
-                    .map(|state| state.logical_size)
-                    .unwrap_or((0, 0));
-                let Some(shm) = self.state.shm.clone() else {
-                    return Ok(());
-                };
-                if let Some(live) = self.state.lock_surfaces.get_mut(&surface) {
-                    let width = size.0.max(1);
-                    let height = size.1.max(1);
-                    if live.buffer.is_none() {
-                        live.buffer = Some(create_shm_buffer(&shm, &self.qh, width, height)?);
-                    }
-                    if let Some(buffer) = live.buffer.as_ref() {
-                        live.wl_surface.attach(Some(&buffer.buffer), 0, 0);
-                        if live.wl_surface.version() >= 4 {
-                            live.wl_surface.damage_buffer(
-                                0,
-                                0,
-                                buffer.width as i32,
-                                buffer.height as i32,
-                            );
-                        } else {
-                            live.wl_surface.damage(
-                                0,
-                                0,
-                                buffer.width as i32,
-                                buffer.height as i32,
-                            );
-                        }
-                    }
-                    live.wl_surface.commit();
-                }
+                self.apply_lock_content(surface)?;
             }
             LockAction::DestroySurface { surface } => {
                 if let Some(live) = self.state.lock_surfaces.remove(&surface) {
@@ -2977,10 +3394,14 @@ impl WaylandClient {
                 match protocol {
                     CaptureProtocol::WlrScreencopy => {
                         let Some(manager) = self.state.screencopy_manager.clone() else {
-                            let _ = self.state.protocols.capture.handle_event(CaptureEvent::Failed {
-                                request,
-                                reason: "zwlr_screencopy_manager_v1 not bound".into(),
-                            });
+                            let _ =
+                                self.state
+                                    .protocols
+                                    .capture
+                                    .handle_event(CaptureEvent::Failed {
+                                        request,
+                                        reason: "zwlr_screencopy_manager_v1 not bound".into(),
+                                    });
                             return Ok(());
                         };
                         let output_name = req.target.output_name().unwrap_or("");
@@ -2991,26 +3412,34 @@ impl WaylandClient {
                             .and_then(|id| self.state.output_proxies.get(&id).cloned())
                             .or_else(|| self.state.output_proxies.values().next().cloned());
                         let Some(output) = output else {
-                            let _ = self.state.protocols.capture.handle_event(CaptureEvent::Failed {
-                                request,
-                                reason: "capture output not found".into(),
-                            });
+                            let _ =
+                                self.state
+                                    .protocols
+                                    .capture
+                                    .handle_event(CaptureEvent::Failed {
+                                        request,
+                                        reason: "capture output not found".into(),
+                                    });
                             return Ok(());
                         };
                         let overs = if req.overlay_cursor { 1 } else { 0 };
                         let frame = match &req.target {
-                            crate::protocols::CaptureTarget::Region { x, y, width, height, .. } => {
-                                manager.capture_output_region(
-                                    overs,
-                                    &output,
-                                    *x,
-                                    *y,
-                                    *width as i32,
-                                    *height as i32,
-                                    &self.qh,
-                                    CaptureUdata(request),
-                                )
-                            }
+                            crate::protocols::CaptureTarget::Region {
+                                x,
+                                y,
+                                width,
+                                height,
+                                ..
+                            } => manager.capture_output_region(
+                                overs,
+                                &output,
+                                *x,
+                                *y,
+                                *width as i32,
+                                *height as i32,
+                                &self.qh,
+                                CaptureUdata(request),
+                            ),
                             _ => manager.capture_output(
                                 overs,
                                 &output,
@@ -3021,44 +3450,112 @@ impl WaylandClient {
                         live.wlr_frame = Some(frame);
                     }
                     CaptureProtocol::ExtImageCopy => {
-                        let Some(source_manager) = self.state.image_source_manager.clone() else {
-                            let _ = self.state.protocols.capture.handle_event(CaptureEvent::Failed {
-                                request,
-                                reason: "ext_output_image_capture_source_manager_v1 not bound".into(),
-                            });
-                            return Ok(());
-                        };
                         let Some(copy_manager) = self.state.image_copy_manager.clone() else {
-                            let _ = self.state.protocols.capture.handle_event(CaptureEvent::Failed {
-                                request,
-                                reason: "ext_image_copy_capture_manager_v1 not bound".into(),
-                            });
+                            let _ =
+                                self.state
+                                    .protocols
+                                    .capture
+                                    .handle_event(CaptureEvent::Failed {
+                                        request,
+                                        reason: "ext_image_copy_capture_manager_v1 not bound"
+                                            .into(),
+                                    });
                             return Ok(());
                         };
-                        let Some(output_name) = req.target.output_name() else {
-                            let _ = self.state.protocols.capture.handle_event(CaptureEvent::Failed {
-                                request,
-                                reason: "toplevel capture source unsupported without foreign toplevel list".into(),
-                            });
-                            return Ok(());
+                        // Region captures on ext-image-copy have no source
+                        // factory of their own: fall back to the full output
+                        // source and let the caller crop (documented limit;
+                        // wlr-screencopy handles true regions natively).
+                        let source = match &req.target {
+                            CaptureTarget::Output(name)
+                            | CaptureTarget::Region { output: name, .. } => {
+                                let Some(source_manager) = self.state.image_source_manager.clone()
+                                else {
+                                    let _ = self
+                                        .state
+                                        .protocols
+                                        .capture
+                                        .handle_event(CaptureEvent::Failed {
+                                        request,
+                                        reason:
+                                            "ext_output_image_capture_source_manager_v1 not bound"
+                                                .into(),
+                                    });
+                                    return Ok(());
+                                };
+                                let output = self
+                                    .state
+                                    .model
+                                    .output_by_name(name)
+                                    .and_then(|id| self.state.output_proxies.get(&id).cloned())
+                                    .or_else(|| self.state.output_proxies.values().next().cloned());
+                                let Some(output) = output else {
+                                    let _ = self.state.protocols.capture.handle_event(
+                                        CaptureEvent::Failed {
+                                            request,
+                                            reason: "capture output not found".into(),
+                                        },
+                                    );
+                                    return Ok(());
+                                };
+                                source_manager.create_source(&output, &self.qh, ())
+                            }
+                            CaptureTarget::Toplevel(name) => {
+                                let Some(handle) = self.resolve_foreign_toplevel(name) else {
+                                    let _ = self.state.protocols.capture.handle_event(CaptureEvent::Failed {
+                                        request,
+                                        reason: format!(
+                                            "foreign toplevel '{name}' not found (ext_foreign_toplevel_list_v1 required)"
+                                        ),
+                                    });
+                                    return Ok(());
+                                };
+                                let Some(source_manager) =
+                                    self.state.foreign_toplevel_source_manager.clone()
+                                else {
+                                    let _ = self.state.protocols.capture.handle_event(CaptureEvent::Failed {
+                                        request,
+                                        reason: "ext_foreign_toplevel_image_capture_source_manager_v1 not bound".into(),
+                                    });
+                                    return Ok(());
+                                };
+                                source_manager.create_source(&handle, &self.qh, ())
+                            }
+                            CaptureTarget::Source { handle } => {
+                                let proto_id = *handle;
+                                let Some(handle) = self
+                                    .state
+                                    .foreign_toplevel_handles
+                                    .values()
+                                    .find(|h| h.id().protocol_id() == proto_id)
+                                    .cloned()
+                                else {
+                                    let _ = self.state.protocols.capture.handle_event(
+                                        CaptureEvent::Failed {
+                                            request,
+                                            reason: format!(
+                                                "foreign toplevel handle {proto_id} not found"
+                                            ),
+                                        },
+                                    );
+                                    return Ok(());
+                                };
+                                let Some(source_manager) =
+                                    self.state.foreign_toplevel_source_manager.clone()
+                                else {
+                                    let _ = self.state.protocols.capture.handle_event(CaptureEvent::Failed {
+                                        request,
+                                        reason: "ext_foreign_toplevel_image_capture_source_manager_v1 not bound".into(),
+                                    });
+                                    return Ok(());
+                                };
+                                source_manager.create_source(&handle, &self.qh, ())
+                            }
                         };
-                        let output = self
-                            .state
-                            .model
-                            .output_by_name(output_name)
-                            .and_then(|id| self.state.output_proxies.get(&id).cloned())
-                            .or_else(|| self.state.output_proxies.values().next().cloned());
-                        let Some(output) = output else {
-                            let _ = self.state.protocols.capture.handle_event(CaptureEvent::Failed {
-                                request,
-                                reason: "capture output not found".into(),
-                            });
-                            return Ok(());
-                        };
-                        let source = source_manager.create_source(&output, &self.qh, ());
-                        let options = ext_image_copy_capture_manager_v1::Options::from_bits_truncate(
-                            if req.overlay_cursor { 1 } else { 0 },
-                        );
+                        let options =
+                            ext_image_copy_capture_manager_v1::Options::from_bits_truncate(
+                                if req.overlay_cursor { 1 } else { 0 },
+                            );
                         let session = copy_manager.create_session(
                             &source,
                             options,
@@ -3085,12 +3582,7 @@ impl WaylandClient {
                 if let Some(live) = self.state.capture_live.get_mut(&request) {
                     if let Some(frame) = live.ext_frame.clone() {
                         frame.attach_buffer(&shm_buffer.buffer);
-                        frame.damage_buffer(
-                            0,
-                            0,
-                            buffer.width as i32,
-                            buffer.height as i32,
-                        );
+                        frame.damage_buffer(0, 0, buffer.width as i32, buffer.height as i32);
                         frame.capture();
                         live.ext_frame_created_or_capture = true;
                     }
@@ -3137,12 +3629,7 @@ fn create_memfd() -> io::Result<File> {
 
 fn create_pipe_nonblock() -> io::Result<(File, File)> {
     let mut fds = [0i32; 2];
-    let result = unsafe {
-        libc::pipe2(
-            fds.as_mut_ptr(),
-            libc::O_CLOEXEC | libc::O_NONBLOCK,
-        )
-    };
+    let result = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -3171,6 +3658,87 @@ fn create_shm_buffer(
     create_shm_buffer_strided(shm, qh, width, height, stride as u32)
 }
 
+/// Rasterize staged QML lock content into a shm buffer (ARGB8888, top-down).
+/// Pixels are `[B, G, R, A]` in memory (little-endian ARGB8888). The background
+/// is `content.color` (default opaque black); rects paint in order with
+/// straight-alpha source-over blending. This is the CPU fallback that lets the
+/// QML `WlSessionLockSurface.contentItem` scene reach the lock surface without
+/// a GPU/wgpu surface (lock surfaces have no `SurfaceHandle`).
+fn rasterize_lock_content(buffer: &mut ShmBuffer, content: &LockSurfaceContent) {
+    use std::os::fd::AsRawFd as _;
+    let width = buffer.width as i32;
+    let height = buffer.height as i32;
+    let stride = width.saturating_mul(4);
+    let len = stride.saturating_mul(height);
+    if len <= 0 {
+        return;
+    }
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            buffer._file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return;
+    }
+    let pixels = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) };
+    let bg = content.color.unwrap_or([0, 0, 0, 255]);
+    let bg_bgra = [bg[2], bg[1], bg[0], bg[3]];
+    for row in pixels.chunks_exact_mut(stride.max(1) as usize) {
+        for px in row.chunks_exact_mut(4) {
+            px.copy_from_slice(&bg_bgra);
+        }
+    }
+    for &(x, y, w, h, color) in &content.rects {
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x as i64 + w as i64).min(width as i64).max(0) as i32;
+        let y1 = (y as i64 + h as i64).min(height as i64).max(0) as i32;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let (sr, sg, sb, sa) = (
+            color[0] as u32,
+            color[1] as u32,
+            color[2] as u32,
+            color[3] as u32,
+        );
+        let inv_a = 255 - sa;
+        for yy in y0..y1 {
+            let row_off = (yy * stride) as usize;
+            for xx in x0..x1 {
+                let off = row_off + (xx * 4) as usize;
+                if off + 4 > pixels.len() {
+                    continue;
+                }
+                let (db, dg, dr, da) = (
+                    pixels[off] as u32,
+                    pixels[off + 1] as u32,
+                    pixels[off + 2] as u32,
+                    pixels[off + 3] as u32,
+                );
+                let out_r = (sr * sa + dr * inv_a + 127) / 255;
+                let out_g = (sg * sa + dg * inv_a + 127) / 255;
+                let out_b = (sb * sa + db * inv_a + 127) / 255;
+                let out_a = sa + (da * inv_a + 127) / 255;
+                pixels[off] = out_b.min(255) as u8;
+                pixels[off + 1] = out_g.min(255) as u8;
+                pixels[off + 2] = out_r.min(255) as u8;
+                pixels[off + 3] = out_a.min(255) as u8;
+            }
+        }
+    }
+    unsafe {
+        libc::msync(ptr, len as usize, libc::MS_SYNC);
+        libc::munmap(ptr, len as usize);
+    }
+}
+
 fn create_shm_buffer_strided(
     shm: &wl_shm::WlShm,
     qh: &QueueHandle<ClientState>,
@@ -3181,12 +3749,12 @@ fn create_shm_buffer_strided(
     if width == 0 || height == 0 {
         return Err(ClientError::InvalidBufferSize(width, height));
     }
-    let width_i32 = i32::try_from(width)
-        .map_err(|_| ClientError::InvalidBufferSize(width, height))?;
-    let height_i32 = i32::try_from(height)
-        .map_err(|_| ClientError::InvalidBufferSize(width, height))?;
-    let stride = i32::try_from(stride_u32)
-        .map_err(|_| ClientError::InvalidBufferSize(width, height))?;
+    let width_i32 =
+        i32::try_from(width).map_err(|_| ClientError::InvalidBufferSize(width, height))?;
+    let height_i32 =
+        i32::try_from(height).map_err(|_| ClientError::InvalidBufferSize(width, height))?;
+    let stride =
+        i32::try_from(stride_u32).map_err(|_| ClientError::InvalidBufferSize(width, height))?;
     if stride < width_i32.saturating_mul(4) {
         return Err(ClientError::InvalidBufferSize(width, height));
     }
@@ -3280,6 +3848,37 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
                 state
                     .model
                     .handle_event(CompositorEvent::GlobalRemoved { name });
+                // Live input-method / shortcut / foreign-toplevel globals
+                // disappearing must tear down their objects cleanly.
+                if state
+                    .input_method_manager
+                    .as_ref()
+                    .is_some_and(|m| m.id().protocol_id() == name)
+                {
+                    state.teardown_input_method();
+                    state.input_method_manager = None;
+                }
+                if state
+                    .hyprland_shortcuts_manager
+                    .as_ref()
+                    .is_some_and(|m| m.id().protocol_id() == name)
+                {
+                    for (_, proxy) in state.hyprland_shortcut_proxies.drain() {
+                        proxy.destroy();
+                    }
+                    state.hyprland_shortcuts_manager = None;
+                }
+                if state
+                    .foreign_toplevel_manager
+                    .as_ref()
+                    .is_some_and(|m| m.id().protocol_id() == name)
+                {
+                    for (_, handle) in state.foreign_toplevel_handles.drain() {
+                        handle.destroy();
+                    }
+                    state.foreign_toplevel_info.clear();
+                    state.foreign_toplevel_manager = None;
+                }
                 if let Some(output) = state.outputs.remove(&name) {
                     state.output_proxies.remove(&output);
                     state.output_by_object.retain(|_, value| *value != output);
@@ -3336,11 +3935,9 @@ impl Dispatch<wl_output::WlOutput, OutputUdata> for ClientState {
                     WEnum::Value(value) => value as u32,
                     WEnum::Unknown(value) => value,
                 };
-                state.model.handle_event(CompositorEvent::OutputPosition {
-                    output,
-                    x,
-                    y,
-                });
+                state
+                    .model
+                    .handle_event(CompositorEvent::OutputPosition { output, x, y });
                 state.model.handle_event(CompositorEvent::OutputGeometry {
                     output,
                     make,
@@ -3348,11 +3945,13 @@ impl Dispatch<wl_output::WlOutput, OutputUdata> for ClientState {
                     transform,
                 });
                 if physical_width > 0 && physical_height > 0 {
-                    state.model.handle_event(CompositorEvent::OutputPhysicalSize {
-                        output,
-                        width: physical_width,
-                        height: physical_height,
-                    });
+                    state
+                        .model
+                        .handle_event(CompositorEvent::OutputPhysicalSize {
+                            output,
+                            width: physical_width,
+                            height: physical_height,
+                        });
                 }
             }
             wl_output::Event::Mode {
@@ -3385,10 +3984,12 @@ impl Dispatch<wl_output::WlOutput, OutputUdata> for ClientState {
                     .handle_event(CompositorEvent::OutputName { output, name });
             }
             wl_output::Event::Description { description } => {
-                state.model.handle_event(CompositorEvent::OutputDescription {
-                    output,
-                    description,
-                });
+                state
+                    .model
+                    .handle_event(CompositorEvent::OutputDescription {
+                        output,
+                        description,
+                    });
             }
             _ => {}
         }
@@ -3417,14 +4018,11 @@ impl Dispatch<wl_seat::WlSeat, ()> for ClientState {
                 {
                     runtime.keyboard = Some(seat.get_keyboard(qh, ()));
                 }
-                if capabilities.contains(wl_seat::Capability::Pointer)
-                    && runtime.pointer.is_none()
+                if capabilities.contains(wl_seat::Capability::Pointer) && runtime.pointer.is_none()
                 {
                     runtime.pointer = Some(seat.get_pointer(qh, ()));
                 }
-                if capabilities.contains(wl_seat::Capability::Touch)
-                    && runtime.touch.is_none()
-                {
+                if capabilities.contains(wl_seat::Capability::Touch) && runtime.touch.is_none() {
                     runtime.touch = Some(seat.get_touch(qh, ()));
                 }
                 if state.primary_seat.is_none() {
@@ -3513,13 +4111,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientState {
                 group,
             } => {
                 state.last_input_serial = serial;
-                state.model.handle_event(CompositorEvent::KeyboardModifiers {
-                    serial,
-                    depressed: mods_depressed,
-                    latched: mods_latched,
-                    locked: mods_locked,
-                    group,
-                });
+                state
+                    .model
+                    .handle_event(CompositorEvent::KeyboardModifiers {
+                        serial,
+                        depressed: mods_depressed,
+                        latched: mods_latched,
+                        locked: mods_locked,
+                        group,
+                    });
             }
             _ => {}
         }
@@ -3592,9 +4192,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
                 state.axis_source = match axis_source {
                     WEnum::Value(wl_pointer::AxisSource::Wheel) => InputAxisSource::Wheel,
                     WEnum::Value(wl_pointer::AxisSource::Finger) => InputAxisSource::Finger,
-                    WEnum::Value(wl_pointer::AxisSource::Continuous) => {
-                        InputAxisSource::Continuous
-                    }
+                    WEnum::Value(wl_pointer::AxisSource::Continuous) => InputAxisSource::Continuous,
                     WEnum::Value(wl_pointer::AxisSource::WheelTilt) => InputAxisSource::WheelTilt,
                     _ => InputAxisSource::Wheel,
                 };
@@ -3604,11 +4202,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
                     state.axis_discrete[index] = Some(discrete);
                 }
             }
-            wl_pointer::Event::Axis {
-                time,
-                axis,
-                value,
-            } => {
+            wl_pointer::Event::Axis { time, axis, value } => {
                 if let Some(axis) = map_pointer_axis(axis) {
                     let index = match axis {
                         PointerAxis::VerticalScroll => 0,
@@ -3652,11 +4246,9 @@ impl Dispatch<wl_callback::WlCallback, CallbackUdata> for ClientState {
             if let Some(live) = state.live.get_mut(&data.surface) {
                 live.frame_callback = None;
             }
-            state
-                .model
-                .handle_event(CompositorEvent::FrameDone {
-                    surface: data.surface,
-                });
+            state.model.handle_event(CompositorEvent::FrameDone {
+                surface: data.surface,
+            });
         }
     }
 }
@@ -3711,11 +4303,9 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceUdata> for 
                 });
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                state
-                    .model
-                    .handle_event(CompositorEvent::LayerClosed {
-                        surface: data.surface,
-                    });
+                state.model.handle_event(CompositorEvent::LayerClosed {
+                    surface: data.surface,
+                });
             }
             _ => {}
         }
@@ -3813,13 +4403,7 @@ impl Dispatch<xdg_popup::XdgPopup, PopupUdata> for ClientState {
                 width,
                 height,
             } => {
-                state.on_popup_configure(
-                    data.0,
-                    x,
-                    y,
-                    width.max(0) as u32,
-                    height.max(0) as u32,
-                );
+                state.on_popup_configure(data.0, x, y, width.max(0) as u32, height.max(0) as u32);
             }
             xdg_popup::Event::PopupDone => {
                 state
@@ -3879,14 +4463,276 @@ delegate_ignore!(
     zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
     ()
 );
-delegate_ignore!(ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1, ());
+delegate_ignore!(
+    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+    ()
+);
 delegate_ignore!(zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1, ());
-delegate_ignore!(ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1, ());
+delegate_ignore!(
+    ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
+    ()
+);
 delegate_ignore!(
     ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
     ()
 );
 delegate_ignore!(ext_image_capture_source_v1::ExtImageCaptureSourceV1, ());
+delegate_ignore!(ZwpInputMethodManagerV2, ());
+delegate_ignore!(HyprlandGlobalShortcutsManagerV1, ());
+delegate_ignore!(
+    ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
+    ()
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShortcutUdata(crate::protocols::GlobalShortcutId);
+
+impl Dispatch<ZwpInputMethodV2, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpInputMethodV2,
+        event: crate::raw::ZwpInputMethodV2Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use crate::raw::ZwpInputMethodV2Event as Wire;
+        match event {
+            Wire::Activate => {
+                state
+                    .model
+                    .handle_event(CompositorEvent::InputMethod(InputMethodEvent::Activate));
+            }
+            Wire::Deactivate => {
+                state
+                    .model
+                    .handle_event(CompositorEvent::InputMethod(InputMethodEvent::Deactivate));
+                state.input_method_grab = None;
+                state.input_method_popup_rect = None;
+            }
+            Wire::SurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                state.model.handle_event(CompositorEvent::InputMethod(
+                    InputMethodEvent::SurroundingText(SurroundingText::new(text, cursor, anchor)),
+                ));
+            }
+            Wire::TextChangeCause { cause } => {
+                state.model.handle_event(CompositorEvent::InputMethod(
+                    InputMethodEvent::TextChangeCause(TextChangeCause::from_wire(cause)),
+                ));
+            }
+            Wire::ContentType { hint, purpose } => {
+                state.model.handle_event(CompositorEvent::InputMethod(
+                    InputMethodEvent::ContentType(ImeContentType::new(hint, purpose)),
+                ));
+            }
+            Wire::Done => {
+                state.input_method_done_count = state.input_method_done_count.saturating_add(1);
+                let serial = state.input_method_done_count;
+                state
+                    .model
+                    .handle_event(CompositorEvent::InputMethod(InputMethodEvent::Done {
+                        serial,
+                    }));
+            }
+            Wire::Unavailable => {
+                state
+                    .model
+                    .handle_event(CompositorEvent::InputMethod(InputMethodEvent::Unavailable));
+                state.teardown_input_method();
+            }
+        }
+    }
+}
+
+impl Dispatch<ZwpInputPopupSurfaceV2, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpInputPopupSurfaceV2,
+        event: crate::raw::ZwpInputPopupSurfaceV2Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let crate::raw::ZwpInputPopupSurfaceV2Event::TextInputRectangle {
+            x,
+            y,
+            width,
+            height,
+        } = event;
+        {
+            state.input_method_popup_rect = Some((x, y, width, height));
+            if let Some(surface) = state.input_popup_surface {
+                state
+                    .model
+                    .input_method_mut()
+                    .set_popup_surface(Some(surface));
+            }
+        }
+    }
+}
+
+impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpInputMethodKeyboardGrabV2,
+        event: crate::raw::ZwpInputMethodKeyboardGrabV2Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use crate::raw::ZwpInputMethodKeyboardGrabV2Event as Wire;
+        match event {
+            Wire::Keymap { .. } => {
+                state.model.input_method_mut().set_keyboard_grabbed(true);
+            }
+            Wire::Key {
+                serial,
+                time,
+                key,
+                state: key_state,
+            } => {
+                let ks = match key_state {
+                    1 => KeyState::Pressed,
+                    _ => KeyState::Released,
+                };
+                state.last_input_serial = serial;
+                state.model.handle_event(CompositorEvent::Key {
+                    key,
+                    state: ks,
+                    time,
+                    serial,
+                });
+            }
+            Wire::Modifiers {
+                serial,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            } => {
+                state.last_input_serial = serial;
+                state
+                    .model
+                    .handle_event(CompositorEvent::KeyboardModifiers {
+                        serial,
+                        depressed: mods_depressed,
+                        latched: mods_latched,
+                        locked: mods_locked,
+                        group,
+                    });
+            }
+            Wire::RepeatInfo { .. } => {}
+        }
+    }
+}
+
+impl Dispatch<HyprlandGlobalShortcutV1, ShortcutUdata> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &HyprlandGlobalShortcutV1,
+        event: crate::raw::HyprlandGlobalShortcutV1Event,
+        data: &ShortcutUdata,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let id = data.0;
+        let (hi, lo, nsec) = match event {
+            crate::raw::HyprlandGlobalShortcutV1Event::Pressed {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            }
+            | crate::raw::HyprlandGlobalShortcutV1Event::Released {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => (tv_sec_hi, tv_sec_lo, tv_nsec),
+        };
+        let ts = crate::raw::global_shortcut_timestamp_ms(hi, lo, nsec);
+        match event {
+            crate::raw::HyprlandGlobalShortcutV1Event::Pressed { .. } => {
+                let _ = state.protocols.global_shortcuts.bound(id);
+                let _ = state.protocols.global_shortcuts.pressed(id, ts);
+                let _ = state.protocols.global_shortcuts.activated(id);
+            }
+            crate::raw::HyprlandGlobalShortcutV1Event::Released { .. } => {
+                let _ = state.protocols.global_shortcuts.released(id, ts);
+            }
+        }
+    }
+}
+
+impl Dispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1,
+        event: ext_foreign_toplevel_list_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel: handle } => {
+                let oid = handle.id();
+                state.foreign_toplevel_handles.insert(oid.clone(), handle);
+                state.foreign_toplevel_info.entry(oid).or_default();
+            }
+            ext_foreign_toplevel_list_v1::Event::Finished => {
+                for (_, handle) in state.foreign_toplevel_handles.drain() {
+                    handle.destroy();
+                }
+                state.foreign_toplevel_info.clear();
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(ClientState, ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, [
+        ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+        event: ext_foreign_toplevel_handle_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let oid = proxy.id();
+        match event {
+            ext_foreign_toplevel_handle_v1::Event::Title { title } => {
+                state.foreign_toplevel_info.entry(oid).or_default().title = title;
+            }
+            ext_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                state.foreign_toplevel_info.entry(oid).or_default().app_id = app_id;
+            }
+            ext_foreign_toplevel_handle_v1::Event::Identifier { identifier } => {
+                state
+                    .foreign_toplevel_info
+                    .entry(oid)
+                    .or_default()
+                    .identifier = identifier;
+            }
+            ext_foreign_toplevel_handle_v1::Event::Closed => {
+                state
+                    .foreign_toplevel_info
+                    .entry(oid.clone())
+                    .or_default()
+                    .closed = true;
+                state.foreign_toplevel_handles.remove(&oid);
+                proxy.destroy();
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<wl_data_device::WlDataDevice, ()> for ClientState {
     fn event(
@@ -3899,14 +4745,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for ClientState {
     ) {
         match event {
             wl_data_device::Event::DataOffer { id } => {
-                let offer = state.offer_for_object(
-                    id.id(),
-                    SelectionKind::Clipboard,
-                    OfferProxy::Data(id),
-                );
-                state.model.handle_event(CompositorEvent::Clipboard(
-                    ClipboardEvent::Offer { offer },
-                ));
+                let offer =
+                    state.offer_for_object(id.id(), SelectionKind::Clipboard, OfferProxy::Data(id));
+                state
+                    .model
+                    .handle_event(CompositorEvent::Clipboard(ClipboardEvent::Offer { offer }));
             }
             wl_data_device::Event::Enter {
                 serial,
@@ -3930,30 +4773,34 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for ClientState {
                         .unwrap_or(SurfaceId(0)),
                     None => SurfaceId(0),
                 };
-                state.model.handle_event(CompositorEvent::Clipboard(
-                    ClipboardEvent::DndEnter {
+                state
+                    .model
+                    .handle_event(CompositorEvent::Clipboard(ClipboardEvent::DndEnter {
                         offer,
                         surface: surface_id,
                         x,
                         y,
                         serial,
-                    },
-                ));
+                    }));
             }
             wl_data_device::Event::Motion { time, x, y } => {
-                state.model.handle_event(CompositorEvent::Clipboard(
-                    ClipboardEvent::DndMotion { x, y, time },
-                ));
+                state
+                    .model
+                    .handle_event(CompositorEvent::Clipboard(ClipboardEvent::DndMotion {
+                        x,
+                        y,
+                        time,
+                    }));
             }
             wl_data_device::Event::Leave => {
-                state.model.handle_event(CompositorEvent::Clipboard(
-                    ClipboardEvent::DndLeave,
-                ));
+                state
+                    .model
+                    .handle_event(CompositorEvent::Clipboard(ClipboardEvent::DndLeave));
             }
             wl_data_device::Event::Drop => {
-                state.model.handle_event(CompositorEvent::Clipboard(
-                    ClipboardEvent::DndDrop,
-                ));
+                state
+                    .model
+                    .handle_event(CompositorEvent::Clipboard(ClipboardEvent::DndDrop));
             }
             wl_data_device::Event::Selection { id } => {
                 let offer = id.map(|offer_proxy| {
@@ -3968,12 +4815,12 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for ClientState {
                         )
                     }
                 });
-                state.model.handle_event(CompositorEvent::Clipboard(
-                    ClipboardEvent::Selection {
+                state
+                    .model
+                    .handle_event(CompositorEvent::Clipboard(ClipboardEvent::Selection {
                         selection: SelectionKind::Clipboard,
                         offer,
-                    },
-                ));
+                    }));
             }
             _ => {}
         }
@@ -3998,12 +4845,12 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for ClientState {
         };
         match event {
             wl_data_offer::Event::Offer { mime_type } => {
-                state.model.handle_event(CompositorEvent::Clipboard(
-                    ClipboardEvent::OfferMime {
+                state
+                    .model
+                    .handle_event(CompositorEvent::Clipboard(ClipboardEvent::OfferMime {
                         offer,
                         mime: mime_type,
-                    },
-                ));
+                    }));
             }
             wl_data_offer::Event::SourceActions { source_actions } => {
                 let actions = match source_actions {
@@ -4064,9 +4911,7 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceUdata> for ClientState {
     }
 }
 
-impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()>
-    for ClientState
-{
+impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()> for ClientState {
     fn event(
         state: &mut Self,
         _proxy: &zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
@@ -4082,9 +4927,11 @@ impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()>
                     SelectionKind::Primary,
                     OfferProxy::Primary(offer),
                 );
-                state.model.handle_event(CompositorEvent::Clipboard(
-                    ClipboardEvent::Offer { offer: offer_id },
-                ));
+                state
+                    .model
+                    .handle_event(CompositorEvent::Clipboard(ClipboardEvent::Offer {
+                        offer: offer_id,
+                    }));
             }
             zwp_primary_selection_device_v1::Event::Selection { id } => {
                 let offer = id.map(|offer_proxy| {
@@ -4099,12 +4946,12 @@ impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()>
                         )
                     }
                 });
-                state.model.handle_event(CompositorEvent::Clipboard(
-                    ClipboardEvent::Selection {
+                state
+                    .model
+                    .handle_event(CompositorEvent::Clipboard(ClipboardEvent::Selection {
                         selection: SelectionKind::Primary,
                         offer,
-                    },
-                ));
+                    }));
             }
             _ => {}
         }
@@ -4115,9 +4962,7 @@ impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()>
     ]);
 }
 
-impl Dispatch<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()>
-    for ClientState
-{
+impl Dispatch<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()> for ClientState {
     fn event(
         state: &mut Self,
         proxy: &zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
@@ -4130,12 +4975,12 @@ impl Dispatch<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()>
             return;
         };
         if let zwp_primary_selection_offer_v1::Event::Offer { mime_type } = event {
-            state.model.handle_event(CompositorEvent::Clipboard(
-                ClipboardEvent::OfferMime {
+            state
+                .model
+                .handle_event(CompositorEvent::Clipboard(ClipboardEvent::OfferMime {
                     offer,
                     mime: mime_type,
-                },
-            ));
+                }));
         }
     }
 }
@@ -4180,55 +5025,52 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for ClientState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        let mapped = match event {
-            zwp_text_input_v3::Event::Enter { surface } => state
-                .resolve_target(&surface)
-                .and_then(|target| match target {
-                    FocusTarget::Surface(surface) => Some(TextInputEvent::Enter { surface }),
-                    FocusTarget::Popup(popup) => state
-                        .model
-                        .popup(popup)
-                        .map(|popup| TextInputEvent::Enter {
-                            surface: popup.parent,
-                        }),
+        let mapped =
+            match event {
+                zwp_text_input_v3::Event::Enter { surface } => state
+                    .resolve_target(&surface)
+                    .and_then(|target| match target {
+                        FocusTarget::Surface(surface) => Some(TextInputEvent::Enter { surface }),
+                        FocusTarget::Popup(popup) => {
+                            state.model.popup(popup).map(|popup| TextInputEvent::Enter {
+                                surface: popup.parent,
+                            })
+                        }
+                    }),
+                zwp_text_input_v3::Event::Leave { surface } => state
+                    .resolve_target(&surface)
+                    .and_then(|target| match target {
+                        FocusTarget::Surface(surface) => Some(TextInputEvent::Leave { surface }),
+                        FocusTarget::Popup(popup) => {
+                            state.model.popup(popup).map(|popup| TextInputEvent::Leave {
+                                surface: popup.parent,
+                            })
+                        }
+                    }),
+                zwp_text_input_v3::Event::PreeditString {
+                    text,
+                    cursor_begin,
+                    cursor_end,
+                } => Some(TextInputEvent::Preedit {
+                    text: text.unwrap_or_default(),
+                    cursor_begin: cursor_begin.max(0) as u32,
+                    cursor_end: cursor_end.max(0) as u32,
                 }),
-            zwp_text_input_v3::Event::Leave { surface } => state
-                .resolve_target(&surface)
-                .and_then(|target| match target {
-                    FocusTarget::Surface(surface) => Some(TextInputEvent::Leave { surface }),
-                    FocusTarget::Popup(popup) => state
-                        .model
-                        .popup(popup)
-                        .map(|popup| TextInputEvent::Leave {
-                            surface: popup.parent,
-                        }),
+                zwp_text_input_v3::Event::CommitString { text } => Some(TextInputEvent::Commit {
+                    text: text.unwrap_or_default(),
                 }),
-            zwp_text_input_v3::Event::PreeditString {
-                text,
-                cursor_begin,
-                cursor_end,
-            } => Some(TextInputEvent::Preedit {
-                text: text.unwrap_or_default(),
-                cursor_begin: cursor_begin.max(0) as u32,
-                cursor_end: cursor_end.max(0) as u32,
-            }),
-            zwp_text_input_v3::Event::CommitString { text } => Some(TextInputEvent::Commit {
-                text: text.unwrap_or_default(),
-            }),
-            zwp_text_input_v3::Event::DeleteSurroundingText {
-                before_length,
-                after_length,
-            } => Some(TextInputEvent::DeleteSurrounding {
-                before_length,
-                after_length,
-            }),
-            zwp_text_input_v3::Event::Done { serial } => Some(TextInputEvent::Done { serial }),
-            _ => None,
-        };
+                zwp_text_input_v3::Event::DeleteSurroundingText {
+                    before_length,
+                    after_length,
+                } => Some(TextInputEvent::DeleteSurrounding {
+                    before_length,
+                    after_length,
+                }),
+                zwp_text_input_v3::Event::Done { serial } => Some(TextInputEvent::Done { serial }),
+                _ => None,
+            };
         if let Some(mapped) = mapped {
-            state
-                .model
-                .handle_event(CompositorEvent::TextInput(mapped));
+            state.model.handle_event(CompositorEvent::TextInput(mapped));
         }
     }
 }
@@ -4316,8 +5158,11 @@ impl Dispatch<ext_idle_notification_v1::ExtIdleNotificationV1, IdleNotificationU
     }
 }
 
-impl Dispatch<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1, ShortcutInhibitorUdata>
-    for ClientState
+impl
+    Dispatch<
+        zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
+        ShortcutInhibitorUdata,
+    > for ClientState
 {
     fn event(
         state: &mut Self,
@@ -4339,9 +5184,7 @@ impl Dispatch<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitor
     }
 }
 
-impl Dispatch<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1, ()>
-    for ClientState
-{
+impl Dispatch<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1, ()> for ClientState {
     fn event(
         state: &mut Self,
         _proxy: &ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
@@ -4400,7 +5243,8 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, CaptureUdata> for
                     .map(|request| request.with_damage)
                     .unwrap_or(false);
                 if let Some(shm) = state.shm.clone() {
-                    if let Ok(buffer) = create_shm_buffer_strided(&shm, _qh, width, height, stride) {
+                    if let Ok(buffer) = create_shm_buffer_strided(&shm, _qh, width, height, stride)
+                    {
                         if with_damage && proxy.version() >= 2 {
                             proxy.copy_with_damage(&buffer.buffer);
                         } else {
@@ -4569,12 +5413,14 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, Captu
                         ext_image_copy_capture_frame_v1::FailureReason::Stopped => "stopped",
                         _ => "unknown",
                     },
-                    WEnum::Unknown(value) => return {
-                        let _ = state.protocols.capture.handle_event(CaptureEvent::Failed {
-                            request,
-                            reason: format!("capture failed ({value})"),
-                        });
-                    },
+                    WEnum::Unknown(value) => {
+                        return {
+                            let _ = state.protocols.capture.handle_event(CaptureEvent::Failed {
+                                request,
+                                reason: format!("capture failed ({value})"),
+                            });
+                        }
+                    }
                 };
                 let _ = state.protocols.capture.handle_event(CaptureEvent::Failed {
                     request,
@@ -4849,6 +5695,8 @@ mod tests {
                 primary_selection: false,
                 text_input: false,
                 input_method: false,
+                global_shortcuts_hyprland: false,
+                foreign_toplevel_list: false,
                 session_lock: false,
                 screencopy: false,
                 image_copy_capture: false,
@@ -4872,10 +5720,7 @@ mod tests {
         assert_eq!(anchor_bits(Anchors::LEFT).bits(), 4);
         assert_eq!(anchor_bits(Anchors::RIGHT).bits(), 8);
         assert_eq!(anchor_bits(Anchors::ALL).bits(), 15);
-        assert_eq!(
-            anchor_bits(Anchors::TOP | Anchors::RIGHT).bits(),
-            1 | 8
-        );
+        assert_eq!(anchor_bits(Anchors::TOP | Anchors::RIGHT).bits(), 1 | 8);
     }
 
     #[test]

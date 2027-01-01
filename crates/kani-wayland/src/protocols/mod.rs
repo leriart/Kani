@@ -18,11 +18,11 @@ pub use capture::{
     CaptureId, CapturePhase, CaptureProtocol, CaptureRequest, CaptureState, CaptureTarget,
 };
 pub use controls::{
-    BackgroundEffect, BackgroundEffectAction, BackgroundEffectCapabilities,
-    BackgroundEffectId, BackgroundEffectState, GlobalShortcut, GlobalShortcutAction,
-    GlobalShortcutError, GlobalShortcutId, GlobalShortcutPhase, GlobalShortcutSignal,
-    GlobalShortcutsState, ResizeEdge, ScreenCorner, ScreenCornerSpec, ScreenCornerState,
-    ToplevelConfigure, ToplevelState, WindowControlAction, WindowControlError, WindowControlState,
+    BackgroundEffect, BackgroundEffectAction, BackgroundEffectCapabilities, BackgroundEffectId,
+    BackgroundEffectState, GlobalShortcut, GlobalShortcutAction, GlobalShortcutError,
+    GlobalShortcutId, GlobalShortcutPhase, GlobalShortcutSignal, GlobalShortcutsState, ResizeEdge,
+    ScreenCorner, ScreenCornerSpec, ScreenCornerState, ToplevelConfigure, ToplevelState,
+    WindowControlAction, WindowControlError, WindowControlState,
 };
 pub use inhibit::{
     IdleInhibitAction, IdleInhibitState, IdleInhibitor, IdleInhibitorId, IdleMonitorAction,
@@ -30,8 +30,8 @@ pub use inhibit::{
     ShortcutInhibitError, ShortcutInhibitState, ShortcutInhibitor, ShortcutInhibitorId,
 };
 pub use session_lock::{
-    LockAction, LockError, LockSurfaceId, LockSurfaceSpec, LockSurfaceState, SessionLockPhase,
-    SessionLockState,
+    LockAction, LockError, LockSurfaceContent, LockSurfaceId, LockSurfaceSpec, LockSurfaceState,
+    SessionLockPhase, SessionLockState,
 };
 
 /// Combined action emitted by any of the session/security protocol models.
@@ -69,24 +69,15 @@ impl SessionProtocols {
     }
 
     /// Track a tiled/floating window's configure state.
-    pub fn window_mut(
-        &mut self,
-        surface: crate::state::SurfaceId,
-    ) -> &mut WindowControlState {
+    pub fn window_mut(&mut self, surface: crate::state::SurfaceId) -> &mut WindowControlState {
         self.windows
             .entry(surface)
             .or_insert_with(|| WindowControlState::new(surface))
     }
 
     /// Register the standard four click-through corner overlays for an output.
-    pub fn install_screen_corners(
-        &mut self,
-        output: Option<&str>,
-        size: (u32, u32),
-        radius: u32,
-    ) {
-        self.screen_corners =
-            ScreenCornerState::standard(output, size, radius, true);
+    pub fn install_screen_corners(&mut self, output: Option<&str>, size: (u32, u32), radius: u32) {
+        self.screen_corners = ScreenCornerState::standard(output, size, radius, true);
     }
 
     /// Set a blur region on an existing background effect.
@@ -106,8 +97,20 @@ impl SessionProtocols {
     /// Actions emitted by all session/security protocol models.
     pub fn actions(&self) -> Vec<SessionProtocolAction> {
         let mut out = Vec::new();
-        out.extend(self.lock.actions().iter().cloned().map(SessionProtocolAction::Lock));
-        out.extend(self.capture.actions().iter().cloned().map(SessionProtocolAction::Capture));
+        out.extend(
+            self.lock
+                .actions()
+                .iter()
+                .cloned()
+                .map(SessionProtocolAction::Lock),
+        );
+        out.extend(
+            self.capture
+                .actions()
+                .iter()
+                .cloned()
+                .map(SessionProtocolAction::Capture),
+        );
         out.extend(
             self.idle_inhibit
                 .actions()
@@ -149,8 +152,18 @@ impl SessionProtocols {
     /// Drain every pending session/security protocol action.
     pub fn take_actions(&mut self) -> Vec<SessionProtocolAction> {
         let mut out = Vec::new();
-        out.extend(self.lock.take_actions().into_iter().map(SessionProtocolAction::Lock));
-        out.extend(self.capture.take_actions().into_iter().map(SessionProtocolAction::Capture));
+        out.extend(
+            self.lock
+                .take_actions()
+                .into_iter()
+                .map(SessionProtocolAction::Lock),
+        );
+        out.extend(
+            self.capture
+                .take_actions()
+                .into_iter()
+                .map(SessionProtocolAction::Capture),
+        );
         out.extend(
             self.idle_inhibit
                 .take_actions()

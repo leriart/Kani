@@ -17,9 +17,7 @@ use crate::instance;
 use crate::launch;
 use crate::log;
 use crate::scan;
-use kani_engine::{
-    screens_from_env, ManifestSessionPlan, ObjectId, ShellRuntime,
-};
+use kani_engine::{screens_from_env, ManifestSessionPlan, ObjectId, ShellRuntime};
 use kani_host::{
     fallback_window_config, screens_from_outputs, HeadlessReport, HeadlessShell, ShellHost,
     X11LiveController,
@@ -131,9 +129,12 @@ fn runtime_config(isolated: bool) -> RuntimeConfig {
     } else {
         // The production CLI enables the persistent QML AST cache by default
         // (XDG cache dir, overridable via KANI_QML_CACHE/KANI_QML_CACHE_DIR).
-        let cache = QmlCacheConfig { enabled: true, ..QmlCacheConfig::default() }
-            .resolve()
-            .unwrap_or_default();
+        let cache = QmlCacheConfig {
+            enabled: true,
+            ..QmlCacheConfig::default()
+        }
+        .resolve()
+        .unwrap_or_default();
         let mut config = RuntimeConfig::default().with_qml_cache(cache);
         // Real sessions persist shell configuration and state through the
         // XDG user directories. Isolated/test configurations remain restricted
@@ -197,12 +198,8 @@ fn runtime_config(isolated: bool) -> RuntimeConfig {
                 .and_then(|name| name.to_str())
                 .unwrap_or(&program)
                 .to_string();
-            let kind = AudioPlayerKind::from_label(&file_name)
-                .unwrap_or(AudioPlayerKind::Generic);
-            config = config.with_audio_backend(AudioBackendConfig::Command {
-                program,
-                kind,
-            });
+            let kind = AudioPlayerKind::from_label(&file_name).unwrap_or(AudioPlayerKind::Generic);
+            config = config.with_audio_backend(AudioBackendConfig::Command { program, kind });
         } else if let Some(backend) = env_nonempty("KANI_AUDIO_BACKEND") {
             let lower = backend.trim().to_ascii_lowercase();
             match lower.as_str() {
@@ -235,21 +232,24 @@ fn load_runtime(
 ) -> Result<ShellRuntime, String> {
     let config = trace_timed_config(isolated);
     let mut runtime = ShellRuntime::with_screens(config, screens);
-    runtime.load_file(root_file).map_err(|err| err.to_string())?;
+    runtime
+        .load_file(root_file)
+        .map_err(|err| err.to_string())?;
     Ok(runtime)
 }
 
 fn trace_timed_config(isolated: bool) -> RuntimeConfig {
-    qml_runtime::trace::timed(
-        "runtime_config",
-        &format!("isolated={isolated}"),
-        || runtime_config(isolated),
-    )
+    qml_runtime::trace::timed("runtime_config", &format!("isolated={isolated}"), || {
+        runtime_config(isolated)
+    })
     .with_real_processes(!isolated)
 }
 
 fn shell_id_for(config: &Path, pragmas: &launch::Pragmas) -> String {
-    pragmas.shell_id.clone().unwrap_or_else(|| instance::path_id(&config.to_string_lossy()))
+    pragmas
+        .shell_id
+        .clone()
+        .unwrap_or_else(|| instance::path_id(&config.to_string_lossy()))
 }
 
 /// `check`: parse every reachable QML file and load the root leniently with
@@ -259,15 +259,24 @@ fn check_shell(root_file: &Path) -> i32 {
     let scan = match scan::Scan::new(root_file) {
         Ok(scan) => scan,
         Err(e) => {
-            eprintln!("Could not scan config at {:?}: {e}", root_file.display().to_string());
+            eprintln!(
+                "Could not scan config at {:?}: {e}",
+                root_file.display().to_string()
+            );
             return 255;
         }
     };
     let mut errors = Vec::new();
     let mut files = 0usize;
     let mut root_parsed = true;
-    for file in scan.files.iter().filter(|f| f.extension().is_some_and(|e| e == "qml")) {
-        let Ok(rel) = file.strip_prefix(&scan.root) else { continue };
+    for file in scan
+        .files
+        .iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "qml"))
+    {
+        let Ok(rel) = file.strip_prefix(&scan.root) else {
+            continue;
+        };
         let rel = rel.to_string_lossy().replace('\\', "/");
         files += 1;
         if let Err(error) = qml_syntax::parse_file(file) {
@@ -276,7 +285,10 @@ fn check_shell(root_file: &Path) -> i32 {
             }
             match error {
                 qml_syntax::Error::Parse(parse) => {
-                    errors.push(format!("{rel}:{}:{}: {}", parse.line, parse.column, parse.message));
+                    errors.push(format!(
+                        "{rel}:{}:{}: {}",
+                        parse.line, parse.column, parse.message
+                    ));
                 }
                 qml_syntax::Error::Io { message, .. } => {
                     errors.push(format!("{rel}: {message}"));
@@ -301,14 +313,13 @@ fn check_shell(root_file: &Path) -> i32 {
                 let manifest = runtime.manifest();
                 let plan = runtime.session_plan(&screens);
                 if !plan.entries.is_empty() {
-                    let roles = plan
-                        .entries
-                        .iter()
-                        .map(|entry| entry.role)
-                        .fold(BTreeMap::new(), |mut counts, role| {
+                    let roles = plan.entries.iter().map(|entry| entry.role).fold(
+                        BTreeMap::new(),
+                        |mut counts, role| {
                             *counts.entry(role).or_insert(0usize) += 1;
                             counts
-                        });
+                        },
+                    );
                     let summary = roles
                         .iter()
                         .map(|(role, count)| format!("{role:?}={count}"))
@@ -415,8 +426,9 @@ fn headless_shell(
         report.frames_presented
     );
     if report.manifest_windows > 0 {
-        match qml_runtime::trace::timed("offscreen_render", "", || headless.render_offscreen(1, 256))
-        {
+        match qml_runtime::trace::timed("offscreen_render", "", || {
+            headless.render_offscreen(1, 256)
+        }) {
             Ok(summary) => println!("Offscreen render: {} window scene(s)", summary.rendered),
             Err(_) => println!("Offscreen render: skipped (no wgpu adapter)"),
         }
@@ -434,7 +446,10 @@ fn headless_shell(
         log::emit(
             log::Level::Info,
             "kani",
-            format!("Configuration loaded in {} ms", started.elapsed().as_millis()),
+            format!(
+                "Configuration loaded in {} ms",
+                started.elapsed().as_millis()
+            ),
         );
     }
     0
@@ -444,7 +459,9 @@ fn report_engine_env() {
     let requested = launch::kani_env("ENGINE").unwrap_or_default();
     let requested = requested.trim();
     if requested.eq_ignore_ascii_case("qt") {
-        eprintln!("kani: KANI_ENGINE=qt is not available in this pure-Rust build; falling back to rs");
+        eprintln!(
+            "kani: KANI_ENGINE=qt is not available in this pure-Rust build; falling back to rs"
+        );
     } else if !requested.is_empty()
         && !requested.eq_ignore_ascii_case("rs")
         && !requested.eq_ignore_ascii_case("rust")
@@ -574,10 +591,7 @@ fn apply_live_plan(
     Ok(())
 }
 
-fn reattach_live_ipc(
-    runtime: &mut ShellRuntime,
-    ipc_server: Option<&kani_runtime::IpcServer>,
-) {
+fn reattach_live_ipc(runtime: &mut ShellRuntime, ipc_server: Option<&kani_runtime::IpcServer>) {
     if let Some(server) = ipc_server {
         let next_generation = server.generation().saturating_add(1);
         server.set_generation(next_generation);
@@ -620,8 +634,7 @@ fn run_wayland(
     let mut x11_live = qml_runtime::trace::timed("x11_live_init", "", || {
         X11LiveController::from_environment(true)
     });
-    let mut screens: Vec<ScreenInfo> =
-        screens_from_outputs(host.adapter().session().backend());
+    let mut screens: Vec<ScreenInfo> = screens_from_outputs(host.adapter().session().backend());
     if screens.is_empty() {
         screens = screens_from_env();
     }
@@ -684,7 +697,11 @@ fn run_wayland(
     }
     if let Some(path) = env_nonempty("KANI_FRAMES_FILE") {
         if let Err(error) = runtime.start_frame_log(&path) {
-            log::emit(log::Level::Warn, "kani", format!("Could not start frame log: {error}"));
+            log::emit(
+                log::Level::Warn,
+                "kani",
+                format!("Could not start frame log: {error}"),
+            );
         }
     }
 
@@ -737,9 +754,7 @@ fn run_wayland(
                 .map_err(|err| err.to_string())?;
         }
     }
-    host.adapter_mut()
-        .flush()
-        .map_err(|err| err.to_string())?;
+    host.adapter_mut().flush().map_err(|err| err.to_string())?;
     qml_runtime::trace::phase("first_frame_presented", "mode=live");
     runtime.take_frame_dirty();
     runtime.set_flush_hooks(true);
@@ -787,6 +802,50 @@ fn run_wayland(
             let actions = runtime.runtime_mut().wayland_take_actions();
             let _ = host.apply_runtime_protocol_actions(actions);
             host.poll_protocol_to_runtime(runtime.runtime_mut());
+        }
+        // Stage QML lock-scene content (WlSessionLockSurface subtree) for the
+        // CPU rasterizer while locked; the host pushes it into the live
+        // ext-session-lock shm buffers. No-op when no lock surface exists.
+        {
+            let lock_objects: Vec<ObjectId> = runtime
+                .engine()
+                .object_ids()
+                .into_iter()
+                .filter(|id| runtime.engine().type_name(*id) == Some("WlSessionLockSurface"))
+                .collect();
+            if !lock_objects.is_empty() {
+                let revision = runtime.scene_revision();
+                for object in lock_objects {
+                    let engine = runtime.engine();
+                    let width = engine
+                        .get_property(object, "width")
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .filter(|w| *w > 0.0)
+                        .unwrap_or(1920.0) as u32;
+                    let height = engine
+                        .get_property(object, "height")
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .filter(|h| *h > 0.0)
+                        .unwrap_or(1080.0) as u32;
+                    let background = engine
+                        .get_property(object, "color")
+                        .ok()
+                        .and_then(|v| match v {
+                            kani_engine::QmlValue::String(text) => {
+                                kani_render::Color::parse(&text).ok()
+                            }
+                            _ => None,
+                        })
+                        .map(|c| c.to_rgba8());
+                    let (scene, _) = runtime.object_scene(object);
+                    let content = kani_host::lock_raster::scene_to_lock_content(
+                        &scene, width, height, background,
+                    );
+                    host.stage_lock_content(object.0, revision, content);
+                }
+            }
         }
         if let Some(worker) = x11_live.as_mut() {
             let _ = worker.pump(runtime.runtime_mut());
@@ -850,15 +909,11 @@ fn run_wayland(
                                     for popup in popup_ids.drain(..) {
                                         let _ = host.adapter_mut().session_mut().close_popup(popup);
                                     }
-                                    popup_ids =
-                                        open_live_popups(&mut host, &plan, &window_objects);
+                                    popup_ids = open_live_popups(&mut host, &plan, &window_objects);
                                     log::emit(
                                         log::Level::Info,
                                         "kani",
-                                        format!(
-                                            "Configuration reloaded: {}",
-                                            root_file.display()
-                                        ),
+                                        format!("Configuration reloaded: {}", root_file.display()),
                                     );
                                 }
                                 Err(error) => {
@@ -913,9 +968,7 @@ fn run_wayland(
                     .map_err(|err| err.to_string())?;
             }
         }
-        host.adapter_mut()
-            .flush()
-            .map_err(|err| err.to_string())?;
+        host.adapter_mut().flush().map_err(|err| err.to_string())?;
 
         // Block until the next meaningful wakeup instead of busy-looping:
         // Wayland events (input/frame callbacks, also picked up above),
@@ -980,7 +1033,10 @@ pub fn run_shell(cli: &Cli, config: PathBuf, started: Instant) -> i32 {
     let root_file = match std::fs::canonicalize(&config) {
         Ok(real) => real,
         Err(e) => {
-            eprintln!("Could not open config file at {:?}: {e}", config.display().to_string());
+            eprintln!(
+                "Could not open config file at {:?}: {e}",
+                config.display().to_string()
+            );
             return 255;
         }
     };
@@ -1000,8 +1056,15 @@ pub fn run_shell(cli: &Cli, config: PathBuf, started: Instant) -> i32 {
     };
     drop(text);
     // Upstream launch.cpp: QS_APP_ID and QS_ICON_THEME are the defaults the pragmas override.
-    pragmas.app_id = pragmas.app_id.take().or_else(|| std::env::var("QS_APP_ID").ok().filter(|v| !v.is_empty()));
-    pragmas.icon_theme = pragmas.icon_theme.take().or_else(|| std::env::var("QS_ICON_THEME").ok().filter(|v| !v.is_empty()));
+    pragmas.app_id = pragmas
+        .app_id
+        .take()
+        .or_else(|| std::env::var("QS_APP_ID").ok().filter(|v| !v.is_empty()));
+    pragmas.icon_theme = pragmas.icon_theme.take().or_else(|| {
+        std::env::var("QS_ICON_THEME")
+            .ok()
+            .filter(|v| !v.is_empty())
+    });
     launch::apply_env(&pragmas);
     if pragmas.enable_webengine {
         eprintln!("kani: pragma EnableQtWebEngineQuick is ignored (no Qt WebEngine in the pure-Rust engine)");
@@ -1014,9 +1077,17 @@ pub fn run_shell(cli: &Cli, config: PathBuf, started: Instant) -> i32 {
 
     let verbose = cli.verbosity > 0;
     let forced_headless = launch::kani_env("HEADLESS").is_some_and(|v| v.trim() != "0");
-    let has_wayland = std::env::var("WAYLAND_DISPLAY").ok().is_some_and(|v| !v.is_empty());
+    let has_wayland = std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .is_some_and(|v| !v.is_empty());
     if !forced_headless && has_wayland {
-        match run_wayland(&root_file, &config, &shell_id, pragmas.app_id.as_deref(), verbose) {
+        match run_wayland(
+            &root_file,
+            &config,
+            &shell_id,
+            pragmas.app_id.as_deref(),
+            verbose,
+        ) {
             Ok(code) => return code,
             Err(error) => {
                 eprintln!("kani: Wayland window unavailable ({error}); falling back to headless");
@@ -1024,11 +1095,21 @@ pub fn run_shell(cli: &Cli, config: PathBuf, started: Instant) -> i32 {
         }
     }
 
-    let ticks = launch::kani_env("TICKS").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(3);
+    let ticks = launch::kani_env("TICKS")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(3);
     let screens = screens_from_env();
-    headless_shell(&root_file, &config, &shell_id, pragmas.app_id.as_deref(), &screens, ticks, verbose, started)
+    headless_shell(
+        &root_file,
+        &config,
+        &shell_id,
+        pragmas.app_id.as_deref(),
+        &screens,
+        ticks,
+        verbose,
+        started,
+    )
 }
-
 
 #[cfg(test)]
 mod runtime_config_tests {
@@ -1084,8 +1165,14 @@ mod runtime_config_tests {
         ] {
             env.set(key, None);
         }
-        env.set("KANI_SERVICE_BUS_SESSION", Some("unix:path=/tmp/kani-test-session.sock"));
-        env.set("KANI_SERVICE_BUS_SYSTEM", Some("unix:path=/tmp/kani-test-system.sock"));
+        env.set(
+            "KANI_SERVICE_BUS_SESSION",
+            Some("unix:path=/tmp/kani-test-session.sock"),
+        );
+        env.set(
+            "KANI_SERVICE_BUS_SYSTEM",
+            Some("unix:path=/tmp/kani-test-system.sock"),
+        );
         let dir = std::env::temp_dir().join(format!("kani-greetd-config-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let socket = dir.join("greetd.sock");
@@ -1126,7 +1213,10 @@ mod runtime_config_tests {
         ] {
             env.set(key, None);
         }
-        env.set("KANI_SERVICE_BUS_ADDRESS", Some("unix:path=/tmp/kani-test-legacy.sock"));
+        env.set(
+            "KANI_SERVICE_BUS_ADDRESS",
+            Some("unix:path=/tmp/kani-test-legacy.sock"),
+        );
         let production = runtime_config(false);
         assert_eq!(
             production.service_bus_address.as_deref(),

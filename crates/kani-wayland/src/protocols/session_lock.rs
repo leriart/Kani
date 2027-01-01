@@ -78,6 +78,37 @@ impl LockSurfaceSpec {
     }
 }
 
+/// Pixel content staged for a lock surface: the QML `color` plus filled
+/// rectangles of the `WlSessionLockSurface.contentItem` scene (in logical
+/// pixels). The live client rasterizes this into the lock surface shm buffer
+/// instead of presenting a blank host buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LockSurfaceContent {
+    /// Background `color` (`None` = opaque black, matching the QML default).
+    pub color: Option<[u8; 4]>,
+    /// Filled rectangles `(x, y, width, height, rgba)` in painter order.
+    pub rects: Vec<(i32, i32, u32, u32, [u8; 4])>,
+}
+
+impl LockSurfaceContent {
+    pub fn new(color: Option<[u8; 4]>) -> Self {
+        Self {
+            color,
+            rects: Vec::new(),
+        }
+    }
+
+    pub fn push_rect(&mut self, x: i32, y: i32, width: u32, height: u32, color: [u8; 4]) {
+        if width > 0 && height > 0 {
+            self.rects.push((x, y, width, height, color));
+        }
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.rects.is_empty()
+    }
+}
+
 /// State of one lock surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockSurfaceState {
@@ -88,16 +119,30 @@ pub struct LockSurfaceState {
     pub mapped: bool,
     pub last_serial: Option<u32>,
     pub logical_size: (u32, u32),
+    /// Staged QML-rendered content (see [`LockSurfaceContent`]).
+    pub content: LockSurfaceContent,
 }
 
 /// Actions emitted by [`SessionLockState`] for the protocol glue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockAction {
-    Lock { serial: u32 },
-    CreateSurface { surface: LockSurfaceId, spec: LockSurfaceSpec },
-    AckConfigure { surface: LockSurfaceId, serial: u32 },
-    CommitSurface { surface: LockSurfaceId },
-    DestroySurface { surface: LockSurfaceId },
+    Lock {
+        serial: u32,
+    },
+    CreateSurface {
+        surface: LockSurfaceId,
+        spec: LockSurfaceSpec,
+    },
+    AckConfigure {
+        surface: LockSurfaceId,
+        serial: u32,
+    },
+    CommitSurface {
+        surface: LockSurfaceId,
+    },
+    DestroySurface {
+        surface: LockSurfaceId,
+    },
     UnlockAndDestroy,
 }
 
@@ -227,6 +272,7 @@ impl SessionLockState {
                 mapped: false,
                 last_serial: None,
                 logical_size: (0, 0),
+                content: LockSurfaceContent::default(),
             },
         );
         self.actions
@@ -250,12 +296,31 @@ impl SessionLockState {
         surface.last_serial = Some(serial);
         surface.logical_size = (
             if width > 0 { width } else { surface.spec.width },
-            if height > 0 { height } else { surface.spec.height },
+            if height > 0 {
+                height
+            } else {
+                surface.spec.height
+            },
         );
         self.actions.push(LockAction::AckConfigure {
             surface: id,
             serial,
         });
+        Ok(())
+    }
+
+    /// Stage QML-rendered content for the next commit of this surface.
+    /// The live client rasterizes it into the shm buffer on commit.
+    pub fn set_content(
+        &mut self,
+        id: LockSurfaceId,
+        content: LockSurfaceContent,
+    ) -> Result<(), LockError> {
+        let surface = self
+            .surfaces
+            .get_mut(&id)
+            .ok_or(LockError::UnknownSurface(id))?;
+        surface.content = content;
         Ok(())
     }
 

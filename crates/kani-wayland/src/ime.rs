@@ -157,8 +157,12 @@ pub enum TextInputRequest {
 /// Protocol events sent from the compositor to a `zwp_text_input_v3`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextInputEvent {
-    Enter { surface: SurfaceId },
-    Leave { surface: SurfaceId },
+    Enter {
+        surface: SurfaceId,
+    },
+    Leave {
+        surface: SurfaceId,
+    },
     Preedit {
         text: String,
         cursor_begin: u32,
@@ -322,7 +326,8 @@ impl TextInputState {
 
     pub fn set_text_change_cause(&mut self, cause: TextChangeCause) {
         self.cause = cause;
-        self.outbox.push(TextInputRequest::SetTextChangeCause(cause));
+        self.outbox
+            .push(TextInputRequest::SetTextChangeCause(cause));
     }
 
     /// Queue the `zwp_text_input_v3.commit` request flushing state changes.
@@ -451,7 +456,12 @@ pub enum InputMethodRequest {
         serial: u32,
     },
     GrabKeyboard,
-    GetInputPopupSurface,
+    /// Create a popup surface wrapping `surface` (the IME candidate window).
+    /// The model records the requested surface so the live client can call
+    /// `zwp_input_method_v2.get_input_popup_surface` with that `wl_surface`.
+    GetInputPopupSurface {
+        surface: Option<SurfaceId>,
+    },
 }
 
 /// Server/IME-side `zwp_input_method_v2` state machine.
@@ -464,6 +474,15 @@ pub struct InputMethodState {
     cause: TextChangeCause,
     preedit: Option<Preedit>,
     last_done_serial: Option<u32>,
+    /// Running count of `done` events. On the `zwp_input_method_v2` wire
+    /// `done` has no serial argument; the commit serial is this count.
+    done_count: u32,
+    /// `wl_surface` currently wrapped as the IME popup (`None` until the
+    /// host supplies one via [`Self::set_popup_surface`]).
+    popup_surface: Option<SurfaceId>,
+    /// Whether the compositor has granted a keyboard grab
+    /// (`zwp_input_method_keyboard_grab_v2` created).
+    keyboard_grabbed: bool,
     outbox: Vec<InputMethodRequest>,
 }
 
@@ -513,6 +532,7 @@ impl InputMethodState {
             InputMethodEvent::Deactivate => {
                 self.active = false;
                 self.preedit = None;
+                self.keyboard_grabbed = false;
             }
             InputMethodEvent::SurroundingText(surrounding) => {
                 self.surrounding = Some(surrounding);
@@ -524,11 +544,17 @@ impl InputMethodState {
                 self.content_type = content_type;
             }
             InputMethodEvent::Done { serial } => {
-                self.last_done_serial = Some(serial);
+                // `zwp_input_method_v2.done` has no wire serial (the commit
+                // serial is the done count). Callers feeding raw wire events
+                // pass the counted serial; synthetic callers may pass their
+                // own serial, which we adopt while still tracking the count.
+                self.done_count = self.done_count.saturating_add(1);
+                self.last_done_serial = Some(if serial != 0 { serial } else { self.done_count });
             }
             InputMethodEvent::Unavailable => {
                 self.unavailable = true;
                 self.active = false;
+                self.keyboard_grabbed = false;
             }
         }
     }
@@ -596,11 +622,36 @@ impl InputMethodState {
         true
     }
 
+    /// Record the `wl_surface` the IME popup should wrap. The live client
+    /// passes the host's live `wl_surface` for this model surface when it
+    /// handles the resulting `GetInputPopupSurface` request.
+    pub fn set_popup_surface(&mut self, surface: Option<SurfaceId>) {
+        self.popup_surface = surface;
+    }
+
+    pub fn popup_surface(&self) -> Option<SurfaceId> {
+        self.popup_surface
+    }
+
+    pub fn done_count(&self) -> u32 {
+        self.done_count
+    }
+
+    pub fn keyboard_grabbed(&self) -> bool {
+        self.keyboard_grabbed
+    }
+
+    pub fn set_keyboard_grabbed(&mut self, grabbed: bool) {
+        self.keyboard_grabbed = grabbed;
+    }
+
     pub fn get_input_popup_surface(&mut self) -> bool {
         if !self.active {
             return false;
         }
-        self.outbox.push(InputMethodRequest::GetInputPopupSurface);
+        self.outbox.push(InputMethodRequest::GetInputPopupSurface {
+            surface: self.popup_surface,
+        });
         true
     }
 
@@ -618,6 +669,9 @@ impl InputMethodState {
         self.active = false;
         self.preedit = None;
         self.last_done_serial = None;
+        self.done_count = 0;
+        self.popup_surface = None;
+        self.keyboard_grabbed = false;
     }
 }
 
@@ -691,10 +745,7 @@ impl EngineInputAdapter {
 
     /// Apply an [`AppliedTextEdit`] from a text-input/IME update to the
     /// dispatch target (preedit, delete, commit in protocol order).
-    pub fn apply_text_edit<D: KeyTextDispatch + ?Sized>(
-        edit: &AppliedTextEdit,
-        dispatch: &mut D,
-    ) {
+    pub fn apply_text_edit<D: KeyTextDispatch + ?Sized>(edit: &AppliedTextEdit, dispatch: &mut D) {
         if let Some((before, after)) = edit.delete_surrounding {
             dispatch.delete_surrounding(before, after);
         }
@@ -802,16 +853,24 @@ mod tests {
         assert_eq!(client.active_surface(), Some(surface));
         let requests = client.take_requests();
         assert!(requests.contains(&TextInputRequest::Enable));
-        assert!(requests.contains(&TextInputRequest::SetContentType(ContentType::new(
-            content_hint::AUTO_CORRECTION,
-            content_purpose::EMAIL
-        ))));
-        assert!(requests.contains(&TextInputRequest::SetSurroundingText(
-            SurroundingText::new("hello world", 5, 0)
-        )));
-        assert!(requests.contains(&TextInputRequest::SetCursorRectangle(Rect::new(
-            10, 20, 100, 24
-        ))));
+        assert!(
+            requests.contains(&TextInputRequest::SetContentType(ContentType::new(
+                content_hint::AUTO_CORRECTION,
+                content_purpose::EMAIL
+            )))
+        );
+        assert!(
+            requests.contains(&TextInputRequest::SetSurroundingText(SurroundingText::new(
+                "hello world",
+                5,
+                0
+            )))
+        );
+        assert!(
+            requests.contains(&TextInputRequest::SetCursorRectangle(Rect::new(
+                10, 20, 100, 24
+            )))
+        );
         assert!(requests.contains(&TextInputRequest::SetTextChangeCause(
             TextChangeCause::Other
         )));
@@ -955,13 +1014,15 @@ mod tests {
             cursor_begin: 1,
             cursor_end: 1,
         }));
-        assert!(requests.contains(&InputMethodRequest::DeleteSurroundingText {
-            before_length: 1,
-            after_length: 0,
-        }));
+        assert!(
+            requests.contains(&InputMethodRequest::DeleteSurroundingText {
+                before_length: 1,
+                after_length: 0,
+            })
+        );
         assert!(requests.contains(&InputMethodRequest::Commit { serial: 42 }));
         assert!(requests.contains(&InputMethodRequest::GrabKeyboard));
-        assert!(requests.contains(&InputMethodRequest::GetInputPopupSurface));
+        assert!(requests.contains(&InputMethodRequest::GetInputPopupSurface { surface: None }));
 
         // Cancel preedit queues an empty preedit and clears local state.
         let previous = im.cancel_preedit().unwrap();
