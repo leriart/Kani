@@ -34,6 +34,18 @@ pub use session_lock::{
     SessionLockState,
 };
 
+/// Combined action emitted by any of the session/security protocol models.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionProtocolAction {
+    Lock(LockAction),
+    Capture(CaptureAction),
+    IdleInhibit(IdleInhibitAction),
+    IdleMonitor(IdleMonitorAction),
+    ShortcutInhibit(ShortcutInhibitAction),
+    BackgroundEffect(BackgroundEffectAction),
+    GlobalShortcut(GlobalShortcutAction),
+}
+
 use crate::input::InputRegion;
 
 /// Aggregate contract state for the session/security protocols, convenient for
@@ -89,5 +101,86 @@ impl SessionProtocols {
     /// True when any active idle inhibitor or active shortcut inhibitor exists.
     pub fn is_security_active(&self) -> bool {
         self.lock.phase().is_active() || self.idle_inhibit.is_inhibited()
+    }
+
+    /// Actions emitted by all session/security protocol models.
+    pub fn actions(&self) -> Vec<SessionProtocolAction> {
+        let mut out = Vec::new();
+        out.extend(self.lock.actions().iter().cloned().map(SessionProtocolAction::Lock));
+        out.extend(self.capture.actions().iter().cloned().map(SessionProtocolAction::Capture));
+        out.extend(
+            self.idle_inhibit
+                .actions()
+                .iter()
+                .cloned()
+                .map(SessionProtocolAction::IdleInhibit),
+        );
+        out.extend(
+            self.idle_monitor
+                .actions()
+                .iter()
+                .cloned()
+                .map(SessionProtocolAction::IdleMonitor),
+        );
+        out.extend(
+            self.shortcut_inhibit
+                .actions()
+                .iter()
+                .cloned()
+                .map(SessionProtocolAction::ShortcutInhibit),
+        );
+        out.extend(
+            self.background_effect
+                .actions()
+                .iter()
+                .cloned()
+                .map(SessionProtocolAction::BackgroundEffect),
+        );
+        out.extend(
+            self.global_shortcuts
+                .actions()
+                .iter()
+                .cloned()
+                .map(SessionProtocolAction::GlobalShortcut),
+        );
+        out
+    }
+
+    /// Drain every pending session/security protocol action.
+    pub fn take_actions(&mut self) -> Vec<SessionProtocolAction> {
+        let mut out = Vec::new();
+        out.extend(self.lock.take_actions().into_iter().map(SessionProtocolAction::Lock));
+        out.extend(self.capture.take_actions().into_iter().map(SessionProtocolAction::Capture));
+        out.extend(
+            self.idle_inhibit
+                .take_actions()
+                .into_iter()
+                .map(SessionProtocolAction::IdleInhibit),
+        );
+        out.extend(
+            self.idle_monitor
+                .take_actions()
+                .into_iter()
+                .map(SessionProtocolAction::IdleMonitor),
+        );
+        out.extend(
+            self.shortcut_inhibit
+                .take_actions()
+                .into_iter()
+                .map(SessionProtocolAction::ShortcutInhibit),
+        );
+        out.extend(
+            self.background_effect
+                .take_actions()
+                .into_iter()
+                .map(SessionProtocolAction::BackgroundEffect),
+        );
+        out.extend(
+            self.global_shortcuts
+                .take_actions()
+                .into_iter()
+                .map(SessionProtocolAction::GlobalShortcut),
+        );
+        out
     }
 }

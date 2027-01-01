@@ -168,6 +168,16 @@ impl SessionProtocolContract {
     pub fn capture_requests(&self) -> Vec<&CaptureRequest> {
         self.protocols.capture.requests().collect()
     }
+
+    /// All pending session/security protocol actions.
+    pub fn actions(&self) -> Vec<SessionProtocolAction> {
+        self.protocols.actions()
+    }
+
+    /// Drain all pending session/security protocol actions.
+    pub fn take_actions(&mut self) -> Vec<SessionProtocolAction> {
+        self.protocols.take_actions()
+    }
 }
 
 /// Convert background-effect blur regions into input-region-like masks for

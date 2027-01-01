@@ -7,11 +7,18 @@ use std::collections::BTreeMap;
 
 use kani_engine::{ManifestSessionPlan, ObjectId, ShellRuntime};
 use kani_render::{GpuShared, RenderStats, Renderer, Scene};
-use kani_runtime::RuntimeConfig;
+use kani_runtime::{
+    ClipboardSelection, RuntimeConfig, WaylandProtocolAction, WaylandProtocolEvent,
+};
+use kani_session::protocols::{
+    BackgroundEffectCapabilities, CaptureEvent, CaptureId, CaptureProtocol,
+    GlobalShortcutId, IdleInhibitorId, IdleNotificationId, LockSurfaceId,
+    ShortcutInhibitorId, ScreenCorner, ScreenCornerSpec,
+};
 use kani_session::{
     PopupRequest, ScreenInfo, Session, SessionPlan, SessionProtocolContract, WindowId, WindowRole,
 };
-use kani_wayland::{CompositorEvent, EventLoop};
+use kani_wayland::{CompositorEvent, EventLoop, InputRegion, Rect, SurfaceId};
 
 use crate::{resolve_physical_size, window_render_size, HostError};
 
@@ -53,6 +60,18 @@ pub struct HeadlessReport {
     pub frames_presented: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtocolBinding {
+    LockSurface(LockSurfaceId),
+    Capture(CaptureId),
+    IdleInhibitor(IdleInhibitorId),
+    IdleMonitor(IdleNotificationId),
+    ShortcutInhibitor(ShortcutInhibitorId),
+    BackgroundEffect(kani_session::protocols::BackgroundEffectId),
+    GlobalShortcut(GlobalShortcutId),
+    Corner(ScreenCorner),
+}
+
 /// A headless multi-window shell: QML runtime + manifest plan + real
 /// `Session<EventLoop>` (layer surfaces, roles, masks and popups) + isolated
 /// per-window scenes.
@@ -64,6 +83,7 @@ pub struct HeadlessShell {
     window_objects: BTreeMap<WindowId, ObjectId>,
     popup_ids: Vec<kani_wayland::PopupId>,
     protocol_contract: SessionProtocolContract,
+    protocol_bindings: BTreeMap<u64, ProtocolBinding>,
     manifest_windows: usize,
     ticks: u32,
     root_type: String,
@@ -89,6 +109,7 @@ impl HeadlessShell {
             window_objects: BTreeMap::new(),
             popup_ids: Vec::new(),
             protocol_contract: SessionProtocolContract::default(),
+            protocol_bindings: BTreeMap::new(),
             manifest_windows: 0,
             ticks: 0,
             root_type: "?".into(),
@@ -112,6 +133,7 @@ impl HeadlessShell {
             window_objects: BTreeMap::new(),
             popup_ids: Vec::new(),
             protocol_contract: SessionProtocolContract::default(),
+            protocol_bindings: BTreeMap::new(),
             manifest_windows: 0,
             ticks: 0,
             root_type: "?".into(),
@@ -125,22 +147,28 @@ impl HeadlessShell {
 
     /// Load a QML shell file and reconcile the session against its manifest.
     pub fn load_file(&mut self, path: impl AsRef<std::path::Path>) -> Result<(), HostError> {
+        self.release_protocol_bindings()?;
         self.runtime
             .load_file(path)
             .map_err(|err| HostError::Load(err.to_string()))?;
         self.refresh_metadata();
         self.apply_manifest()?;
+        self.runtime.flush();
+        let _ = self.pump_protocol_actions()?;
         self.frame_dirty = true;
         Ok(())
     }
 
     /// Load QML source and reconcile the session against its manifest.
     pub fn load_str(&mut self, source: &str) -> Result<(), HostError> {
+        self.release_protocol_bindings()?;
         self.runtime
             .load_str(source)
             .map_err(|err| HostError::Load(err.to_string()))?;
         self.refresh_metadata();
         self.apply_manifest()?;
+        self.runtime.flush();
+        let _ = self.pump_protocol_actions()?;
         self.frame_dirty = true;
         Ok(())
     }
@@ -321,10 +349,743 @@ impl HeadlessShell {
         contract: SessionProtocolContract,
     ) -> Result<Vec<WindowId>, HostError> {
         self.protocol_contract = contract;
-        let plan: SessionPlan = self.protocol_contract.to_host_plan();
+        self.reconcile_protocol_plan()
+    }
+
+    fn reconcile_protocol_plan(&mut self) -> Result<Vec<WindowId>, HostError> {
+        let mut plan = self.plan.plan.clone();
+        let protocol_plan: SessionPlan = self.protocol_contract.to_host_plan();
+        for window in protocol_plan.windows {
+            if !plan.windows.iter().any(|existing| existing.key() == window.key()) {
+                plan.windows.push(window);
+            }
+        }
         self.session.set_screens(self.screens.clone());
         let ids = self.session.apply_plan(&plan)?;
-        self.window_objects.clear();
+        let live: std::collections::HashSet<WindowId> =
+            self.session.windows().map(|record| record.id).collect();
+        self.window_objects.retain(|id, _| live.contains(id));
+        Ok(ids)
+    }
+
+    fn sync_protocol_window_objects(&mut self) {
+        let bindings: Vec<(u64, ProtocolBinding)> = self
+            .protocol_bindings
+            .iter()
+            .map(|(object, binding)| (*object, *binding))
+            .collect();
+        for (object, binding) in bindings {
+            match binding {
+                ProtocolBinding::Corner(corner) => {
+                    let instance = corner.namespace();
+                    if let Some(record) = self.session.windows().find(|record| {
+                        record.config.role == WindowRole::ScreenCorner
+                            && record.config.instance == instance
+                    }) {
+                        self.window_objects.insert(record.id, ObjectId(object));
+                    }
+                }
+                ProtocolBinding::LockSurface(id) => {
+                    let output = self
+                        .protocol_contract
+                        .lock()
+                        .surface(id)
+                        .and_then(|surface| surface.spec.output.clone());
+                    if let Some(record) = self.session.windows().find(|record| {
+                        record.config.role == WindowRole::SessionLock
+                            && record.config.screen == output
+                    }) {
+                        self.window_objects.insert(record.id, ObjectId(object));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Release every runtime-owned protocol object (inhibitors, captures,
+    /// locks, effects, corners and shortcuts). Used on reload and shutdown.
+    pub fn release_protocol_bindings(&mut self) -> Result<(), HostError> {
+        let bindings: Vec<(u64, ProtocolBinding)> =
+            std::mem::take(&mut self.protocol_bindings).into_iter().collect();
+        let mut plan_changed = false;
+        for (_object, binding) in bindings {
+            match binding {
+                ProtocolBinding::LockSurface(_) => {
+                    plan_changed = true;
+                }
+                ProtocolBinding::Capture(id) => {
+                    let _ = self.protocol_contract.capture_mut().destroy_request(id);
+                }
+                ProtocolBinding::IdleInhibitor(id) => {
+                    self.protocol_contract.protocols.idle_inhibit.destroy(id);
+                }
+                ProtocolBinding::IdleMonitor(id) => {
+                    self.protocol_contract
+                        .protocols
+                        .idle_monitor
+                        .destroy_notification(id);
+                }
+                ProtocolBinding::ShortcutInhibitor(id) => {
+                    self.protocol_contract
+                        .protocols
+                        .shortcut_inhibit
+                        .destroy(id);
+                }
+                ProtocolBinding::BackgroundEffect(id) => {
+                    self.protocol_contract
+                        .protocols
+                        .background_effect
+                        .destroy(id);
+                }
+                ProtocolBinding::GlobalShortcut(id) => {
+                    let _ = self.protocol_contract.protocols.global_shortcuts.unbind(id);
+                }
+                ProtocolBinding::Corner(corner) => {
+                    self.protocol_contract.protocols.screen_corners.remove(corner);
+                    plan_changed = true;
+                }
+            }
+        }
+        if self.protocol_contract.lock().phase().is_active() {
+            if self.protocol_contract.lock_mut().unlock_and_destroy().is_err() {
+                self.protocol_contract.lock_mut().finished();
+            }
+            plan_changed = true;
+        }
+        if plan_changed {
+            let _ = self.reconcile_protocol_plan();
+        }
+        Ok(())
+    }
+
+    /// Route QML protocol actions into the headless session/protocol contract
+    /// and feed protocol events back into QML properties/signals.
+    pub fn pump_protocol_actions(&mut self) -> Result<Vec<WindowId>, HostError> {
+        let actions = self.runtime.runtime_mut().wayland_take_actions();
+        if actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut events: Vec<WaylandProtocolEvent> = Vec::new();
+        let mut plan_changed = false;
+        for action in actions {
+            match action {
+                WaylandProtocolAction::ClipboardCopy { text, selection } => {
+                    let kind = map_selection(selection);
+                    let state = self.session.backend_mut().state_mut();
+                    let _ = match selection {
+                        ClipboardSelection::Clipboard => state.copy_to_clipboard(text, 0),
+                        ClipboardSelection::Primary => state.set_primary_selection(text, 0),
+                    };
+                    let payload = state.clipboard().paste_text(kind).unwrap_or_default();
+                    let mimes = state.clipboard().selection(kind).mime_types().to_vec();
+                    let history: Vec<String> = state
+                        .clipboard()
+                        .history()
+                        .iter()
+                        .rev()
+                        .filter_map(|entry| entry.content.text())
+                        .collect();
+                    events.push(WaylandProtocolEvent::Clipboard {
+                        selection,
+                        text: payload,
+                        mime_types: mimes,
+                        history,
+                    });
+                }
+                WaylandProtocolAction::ClipboardClear { selection } => {
+                    let kind = map_selection(selection);
+                    self.session
+                        .backend_mut()
+                        .state_mut()
+                        .clear_clipboard_selection(kind);
+                    events.push(WaylandProtocolEvent::ClipboardCleared { selection });
+                }
+                WaylandProtocolAction::ClipboardReceive { selection } => {
+                    let kind = map_selection(selection);
+                    let state = self.session.backend_mut().state_mut();
+                    let text = state.clipboard().paste_text(kind).unwrap_or_default();
+                    let mimes = state.clipboard().selection(kind).mime_types().to_vec();
+                    if !text.is_empty() || !mimes.is_empty() {
+                        events.push(WaylandProtocolEvent::Clipboard {
+                            selection,
+                            text,
+                            mime_types: mimes,
+                            history: Vec::new(),
+                        });
+                    }
+                }
+                WaylandProtocolAction::ClipboardHistoryClear => {
+                    self.session
+                        .backend_mut()
+                        .state_mut()
+                        .clipboard_mut()
+                        .clear_history();
+                    events.push(WaylandProtocolEvent::ClipboardHistory {
+                        entries: Vec::new(),
+                    });
+                }
+                WaylandProtocolAction::TextInputEnable {
+                    surrounding,
+                    cursor,
+                    anchor,
+                    cursor_rect,
+                    hint,
+                    purpose,
+                } => {
+                    let surface = self
+                        .session
+                        .windows()
+                        .find_map(|record| record.surface)
+                        .unwrap_or(SurfaceId(1));
+                    let state = self.session.backend_mut().state_mut();
+                    state.enable_text_input(surface);
+                    if let Some(surrounding) = surrounding {
+                        state
+                            .text_input_mut()
+                            .set_surrounding_text(surrounding, cursor, anchor);
+                    }
+                    state.text_input_mut().set_content_type(hint, purpose);
+                    if let Some([x, y, width, height]) = cursor_rect {
+                        state.set_text_input_cursor_rectangle(Rect::new(
+                            x as i32,
+                            y as i32,
+                            width.max(0.0) as i32,
+                            height.max(0.0) as i32,
+                        ));
+                    }
+                    state.drain_text_input_requests();
+                }
+                WaylandProtocolAction::TextInputUpdate {
+                    surrounding,
+                    cursor,
+                    anchor,
+                    cursor_rect,
+                    hint,
+                    purpose,
+                } => {
+                    let state = self.session.backend_mut().state_mut();
+                    if let Some(surrounding) = surrounding {
+                        state
+                            .text_input_mut()
+                            .set_surrounding_text(surrounding, cursor, anchor);
+                    }
+                    state.text_input_mut().set_content_type(hint, purpose);
+                    if let Some([x, y, width, height]) = cursor_rect {
+                        state.text_input_mut().set_cursor_rectangle(Rect::new(
+                            x as i32,
+                            y as i32,
+                            width.max(0.0) as i32,
+                            height.max(0.0) as i32,
+                        ));
+                    }
+                    state.commit_text_input();
+                    state.drain_text_input_requests();
+                }
+                WaylandProtocolAction::TextInputDisable => {
+                    self.session
+                        .backend_mut()
+                        .state_mut()
+                        .disable_text_input();
+                }
+                WaylandProtocolAction::TextInputCommit => {
+                    self.session
+                        .backend_mut()
+                        .state_mut()
+                        .commit_text_input();
+                }
+                WaylandProtocolAction::InputMethodPreedit {
+                    text,
+                    cursor_begin,
+                    cursor_end,
+                } => {
+                    let state = self.session.backend_mut().state_mut();
+                    state
+                        .input_method_mut()
+                        .set_preedit_string(text, cursor_begin, cursor_end);
+                    state.drain_input_method_requests();
+                }
+                WaylandProtocolAction::InputMethodCommit { text } => {
+                    let state = self.session.backend_mut().state_mut();
+                    state.input_method_mut().commit_string(text);
+                    state.drain_input_method_requests();
+                }
+                WaylandProtocolAction::InputMethodDeleteSurrounding { before, after } => {
+                    let state = self.session.backend_mut().state_mut();
+                    state
+                        .input_method_mut()
+                        .delete_surrounding_text(before, after);
+                    state.drain_input_method_requests();
+                }
+                WaylandProtocolAction::SessionLock { locked, outputs } => {
+                    if locked {
+                        if !self.protocol_contract.lock().phase().is_active() {
+                            let _ = self.protocol_contract.lock_mut().lock(1);
+                        }
+                        let outputs = if outputs.is_empty() {
+                            self.screens.iter().map(|screen| screen.name.clone()).collect()
+                        } else {
+                            outputs
+                        };
+                        for output in outputs {
+                            let already = self.protocol_contract.lock().surfaces().any(|surface| {
+                                surface.spec.output.as_deref() == Some(output.as_str())
+                            });
+                            if already {
+                                continue;
+                            }
+                            let (width, height) = self
+                                .screens
+                                .iter()
+                                .find(|screen| screen.name == output)
+                                .map(|screen| (screen.width, screen.height))
+                                .unwrap_or((1920, 1080));
+                            let _ = self.protocol_contract.lock_mut().create_surface(
+                                kani_session::protocols::LockSurfaceSpec::new(
+                                    Some(output),
+                                    width,
+                                    height,
+                                ),
+                            );
+                            plan_changed = true;
+                        }
+                    } else {
+                        if self.protocol_contract.lock().phase().is_active() {
+                            if self.protocol_contract.lock_mut().unlock_and_destroy().is_err() {
+                                self.protocol_contract.lock_mut().finished();
+                            }
+                        }
+                        self.protocol_bindings.retain(|_, binding| {
+                            !matches!(binding, ProtocolBinding::LockSurface(_))
+                        });
+                        plan_changed = true;
+                        events.push(WaylandProtocolEvent::SessionLock {
+                            locked: false,
+                            secure: false,
+                            phase: "Finished".into(),
+                            serial: None,
+                        });
+                    }
+                }
+                WaylandProtocolAction::SessionUnlock => {
+                    if self.protocol_contract.lock().phase().is_active() {
+                        if self.protocol_contract.lock_mut().unlock_and_destroy().is_err() {
+                            self.protocol_contract.lock_mut().finished();
+                        }
+                    }
+                    self.protocol_bindings.retain(|_, binding| {
+                        !matches!(binding, ProtocolBinding::LockSurface(_))
+                    });
+                    plan_changed = true;
+                    events.push(WaylandProtocolEvent::SessionLock {
+                        locked: false,
+                        secure: false,
+                        phase: "Finished".into(),
+                        serial: None,
+                    });
+                }
+                WaylandProtocolAction::SessionLockSurface {
+                    object,
+                    output,
+                    width,
+                    height,
+                    configured,
+                    active,
+                } => {
+                    if !active {
+                        self.protocol_bindings.remove(&object);
+                        continue;
+                    }
+                    let mut lock_surface_id = None;
+                    if let Some(ProtocolBinding::LockSurface(id)) =
+                        self.protocol_bindings.get(&object).copied()
+                    {
+                        lock_surface_id = Some(id);
+                    }
+                    if lock_surface_id.is_none() {
+                        let existing = self
+                            .protocol_contract
+                            .lock()
+                            .surfaces()
+                            .find(|surface| surface.spec.output == output)
+                            .map(|surface| surface.id);
+                        if let Some(id) = existing {
+                            lock_surface_id = Some(id);
+                        } else {
+                            if !self.protocol_contract.lock().phase().is_active() {
+                                let _ = self.protocol_contract.lock_mut().lock(1);
+                            }
+                            if let Ok(id) = self.protocol_contract.lock_mut().create_surface(
+                                kani_session::protocols::LockSurfaceSpec::new(
+                                    output.clone(),
+                                    width,
+                                    height,
+                                ),
+                            ) {
+                                lock_surface_id = Some(id);
+                                plan_changed = true;
+                            }
+                        }
+                    }
+                    if let Some(id) = lock_surface_id {
+                        self.protocol_bindings
+                            .insert(object, ProtocolBinding::LockSurface(id));
+                        if configured {
+                            let _ = self
+                                .protocol_contract
+                                .lock_mut()
+                                .configure(id, 1, width, height);
+                            let _ = self.protocol_contract.lock_mut().commit(id);
+                            events.push(WaylandProtocolEvent::SessionLockSurface {
+                                object,
+                                width,
+                                height,
+                                configured: true,
+                                visible: true,
+                            });
+                        }
+                    }
+                }
+                WaylandProtocolAction::ScreencopyRequest {
+                    object,
+                    target,
+                    live: _,
+                    paint_cursor,
+                    width,
+                    height,
+                } => {
+                    if let Some(ProtocolBinding::Capture(old)) =
+                        self.protocol_bindings.remove(&object)
+                    {
+                        let _ = self.protocol_contract.capture_mut().destroy_request(old);
+                        let _ = self.protocol_contract.capture_mut().remove_request(old);
+                    }
+                    let (screen_w, screen_h, screen_name) = self
+                        .screens
+                        .first()
+                        .map(|screen| (screen.width, screen.height, screen.name.clone()))
+                        .unwrap_or((1920, 1080, "display".into()));
+                    let output = target.unwrap_or(screen_name);
+                    let frame_w = width.filter(|w| *w > 0).unwrap_or(screen_w);
+                    let frame_h = height.filter(|h| *h > 0).unwrap_or(screen_h);
+                    let id = self.protocol_contract.capture_mut().capture_output(
+                        CaptureProtocol::WlrScreencopy,
+                        output,
+                        paint_cursor,
+                        false,
+                    );
+                    let _ = self.protocol_contract.capture_mut().handle_event(CaptureEvent::Buffer {
+                        request: id,
+                        width: frame_w,
+                        height: frame_h,
+                        stride: frame_w.saturating_mul(4),
+                        format: 0,
+                    });
+                    let _ = self.protocol_contract.capture_mut().handle_event(CaptureEvent::Ready {
+                        request: id,
+                        timestamp_mhz: 1,
+                    });
+                    self.protocol_bindings
+                        .insert(object, ProtocolBinding::Capture(id));
+                    events.push(WaylandProtocolEvent::ScreencopyFrame {
+                        object,
+                        width: frame_w,
+                        height: frame_h,
+                        has_content: true,
+                        stopped: false,
+                    });
+                }
+                WaylandProtocolAction::ScreencopyStop { object } => {
+                    if let Some(ProtocolBinding::Capture(id)) =
+                        self.protocol_bindings.remove(&object)
+                    {
+                        let _ = self.protocol_contract.capture_mut().destroy_request(id);
+                        let _ = self.protocol_contract.capture_mut().remove_request(id);
+                    }
+                    events.push(WaylandProtocolEvent::ScreencopyFrame {
+                        object,
+                        width: 0,
+                        height: 0,
+                        has_content: false,
+                        stopped: true,
+                    });
+                }
+                WaylandProtocolAction::IdleInhibit {
+                    object,
+                    surface: _,
+                    active,
+                    reason,
+                } => {
+                    if let Some(ProtocolBinding::IdleInhibitor(id)) =
+                        self.protocol_bindings.remove(&object)
+                    {
+                        self.protocol_contract.protocols.idle_inhibit.destroy(id);
+                    }
+                    if active {
+                        let id = self
+                            .protocol_contract
+                            .protocols
+                            .idle_inhibit
+                            .create(None, reason);
+                        self.protocol_bindings
+                            .insert(object, ProtocolBinding::IdleInhibitor(id));
+                    }
+                }
+                WaylandProtocolAction::IdleMonitor {
+                    object,
+                    timeout_ms,
+                    enabled,
+                } => {
+                    if let Some(ProtocolBinding::IdleMonitor(id)) =
+                        self.protocol_bindings.remove(&object)
+                    {
+                        self.protocol_contract
+                            .protocols
+                            .idle_monitor
+                            .destroy_notification(id);
+                    }
+                    if enabled && timeout_ms > 0 {
+                        let id = self
+                            .protocol_contract
+                            .protocols
+                            .idle_monitor
+                            .create_notification(None, timeout_ms);
+                        self.protocol_bindings
+                            .insert(object, ProtocolBinding::IdleMonitor(id));
+                    }
+                }
+                WaylandProtocolAction::IdleMonitorDestroy { object } => {
+                    if let Some(ProtocolBinding::IdleMonitor(id)) =
+                        self.protocol_bindings.remove(&object)
+                    {
+                        self.protocol_contract
+                            .protocols
+                            .idle_monitor
+                            .destroy_notification(id);
+                    }
+                }
+                WaylandProtocolAction::ShortcutInhibit {
+                    object,
+                    surface,
+                    active,
+                } => {
+                    if let Some(ProtocolBinding::ShortcutInhibitor(id)) =
+                        self.protocol_bindings.remove(&object)
+                    {
+                        self.protocol_contract
+                            .protocols
+                            .shortcut_inhibit
+                            .destroy(id);
+                    }
+                    if active {
+                        let surface_id = SurfaceId(surface.unwrap_or(object).max(1));
+                        if let Ok(id) = self
+                            .protocol_contract
+                            .protocols
+                            .shortcut_inhibit
+                            .inhibit(None, surface_id)
+                        {
+                            self.protocol_bindings
+                                .insert(object, ProtocolBinding::ShortcutInhibitor(id));
+                        }
+                    }
+                }
+                WaylandProtocolAction::BackgroundEffect {
+                    object,
+                    surface,
+                    enabled,
+                    blur_rects,
+                } => {
+                    if let Some(ProtocolBinding::BackgroundEffect(id)) =
+                        self.protocol_bindings.remove(&object)
+                    {
+                        self.protocol_contract
+                            .protocols
+                            .background_effect
+                            .destroy(id);
+                    }
+                    if enabled || !blur_rects.is_empty() {
+                        self.protocol_contract
+                            .protocols
+                            .background_effect
+                            .set_capabilities(BackgroundEffectCapabilities { blur: true });
+                        let surface_id = SurfaceId(surface.unwrap_or(object).max(1));
+                        let id = self
+                            .protocol_contract
+                            .protocols
+                            .background_effect
+                            .create_effect(surface_id);
+                        if !blur_rects.is_empty() {
+                            let rects: Vec<Rect> = blur_rects
+                                .iter()
+                                .map(|[x, y, w, h]| {
+                                    Rect::new(
+                                        *x as i32,
+                                        *y as i32,
+                                        w.max(0.0) as i32,
+                                        h.max(0.0) as i32,
+                                    )
+                                })
+                                .collect();
+                            let _ = self
+                                .protocol_contract
+                                .protocols
+                                .background_effect
+                                .set_blur_region(id, Some(InputRegion::from_rects(rects)));
+                        }
+                        self.protocol_bindings
+                            .insert(object, ProtocolBinding::BackgroundEffect(id));
+                    }
+                }
+                WaylandProtocolAction::BackgroundEffectDestroyed { object } => {
+                    if let Some(ProtocolBinding::BackgroundEffect(id)) =
+                        self.protocol_bindings.remove(&object)
+                    {
+                        self.protocol_contract
+                            .protocols
+                            .background_effect
+                            .destroy(id);
+                    }
+                }
+                WaylandProtocolAction::ScreenCorner {
+                    object,
+                    corner,
+                    size,
+                    radius,
+                    active,
+                } => {
+                    let corner = match corner.as_str() {
+                        "topRight" | "TopRight" => ScreenCorner::TopRight,
+                        "bottomLeft" | "BottomLeft" => ScreenCorner::BottomLeft,
+                        "bottomRight" | "BottomRight" => ScreenCorner::BottomRight,
+                        _ => ScreenCorner::TopLeft,
+                    };
+                    if active {
+                        let mut spec = ScreenCornerSpec::new(
+                            corner,
+                            size.max(1),
+                            size.max(1),
+                            radius,
+                        );
+                        if let Some(screen) = self.screens.first() {
+                            spec = spec.with_output(screen.name.clone());
+                        }
+                        self.protocol_contract.protocols.screen_corners.set(spec);
+                        self.protocol_bindings
+                            .insert(object, ProtocolBinding::Corner(corner));
+                        plan_changed = true;
+                    } else {
+                        self.protocol_contract
+                            .protocols
+                            .screen_corners
+                            .remove(corner);
+                        self.protocol_bindings.remove(&object);
+                        plan_changed = true;
+                    }
+                }
+                WaylandProtocolAction::GlobalShortcutBind {
+                    object,
+                    name,
+                    description,
+                    trigger,
+                } => {
+                    if let Some(ProtocolBinding::GlobalShortcut(id)) =
+                        self.protocol_bindings.remove(&object)
+                    {
+                        let _ = self
+                            .protocol_contract
+                            .protocols
+                            .global_shortcuts
+                            .unbind(id);
+                    }
+                    if let Ok(id) = self.protocol_contract.protocols.global_shortcuts.bind(
+                        name,
+                        description,
+                        trigger,
+                        None,
+                    ) {
+                        let _ = self.protocol_contract.protocols.global_shortcuts.bound(id);
+                        self.protocol_bindings
+                            .insert(object, ProtocolBinding::GlobalShortcut(id));
+                    }
+                }
+                WaylandProtocolAction::GlobalShortcutUnbind { object, name } => {
+                    let binding = self.protocol_bindings.remove(&object).or_else(|| {
+                        self.protocol_contract
+                            .protocols
+                            .global_shortcuts
+                            .shortcut_by_name(&name)
+                            .map(|shortcut| ProtocolBinding::GlobalShortcut(shortcut.id))
+                    });
+                    if let Some(ProtocolBinding::GlobalShortcut(id)) = binding {
+                        let _ = self
+                            .protocol_contract
+                            .protocols
+                            .global_shortcuts
+                            .unbind(id);
+                    }
+                }
+                WaylandProtocolAction::GlobalShortcutState {
+                    object,
+                    name,
+                    pressed,
+                } => {
+                    let id = match self.protocol_bindings.get(&object).copied() {
+                        Some(ProtocolBinding::GlobalShortcut(id)) => Some(id),
+                        _ => self
+                            .protocol_contract
+                            .protocols
+                            .global_shortcuts
+                            .shortcut_by_name(&name)
+                            .map(|shortcut| shortcut.id),
+                    };
+                    if let Some(id) = id {
+                        if pressed {
+                            let _ = self.protocol_contract.protocols.global_shortcuts.pressed(id, 0);
+                        } else {
+                            let _ = self
+                                .protocol_contract
+                                .protocols
+                                .global_shortcuts
+                                .released(id, 0);
+                        }
+                    }
+                }
+                WaylandProtocolAction::ToplevelActivate { .. }
+                | WaylandProtocolAction::ToplevelClose { .. }
+                | WaylandProtocolAction::WindowSetActivate { .. }
+                | WaylandProtocolAction::WindowSetDeactivate { .. } => {}
+            }
+        }
+        // Headless compositor: once every lock surface has been configured
+        // and committed, confirm the lock with its serial.
+        if self.protocol_contract.lock().phase().is_active()
+            && self.protocol_contract.lock().all_surfaces_ready()
+        {
+            let serial = self.protocol_contract.lock().lock_serial().unwrap_or(1);
+            if self.protocol_contract.lock_mut().locked(serial).is_ok() {
+                events.push(WaylandProtocolEvent::SessionLock {
+                    locked: true,
+                    secure: true,
+                    phase: "Locked".into(),
+                    serial: Some(serial),
+                });
+            }
+        }
+        let ids = if plan_changed {
+            let ids = self.reconcile_protocol_plan()?;
+            self.sync_protocol_window_objects();
+            ids
+        } else {
+            Vec::new()
+        };
+        if !events.is_empty() {
+            let runtime = self.runtime.runtime_mut();
+            for event in events {
+                runtime.apply_wayland_protocol_event(event);
+            }
+            self.runtime.flush();
+        }
         Ok(ids)
     }
 
@@ -339,6 +1100,7 @@ impl HeadlessShell {
     pub fn tick(&mut self, dt_ms: f64) {
         self.runtime.tick(dt_ms);
         self.runtime.flush();
+        let _ = self.pump_protocol_actions();
         self.ticks += 1;
         if self.runtime.take_frame_dirty() {
             self.frame_dirty = true;
@@ -351,6 +1113,7 @@ impl HeadlessShell {
     pub fn tick_dirty(&mut self, dt_ms: f64) {
         self.runtime.tick(dt_ms);
         self.runtime.flush();
+        let _ = self.pump_protocol_actions();
         self.ticks += 1;
         if self.runtime.take_frame_dirty() {
             self.frame_dirty = true;
@@ -556,12 +1319,20 @@ impl HeadlessShell {
 
     /// Shut down every surface and popup cleanly.
     pub fn shutdown(&mut self) -> Result<(), HostError> {
+        self.release_protocol_bindings()?;
         self.session.shutdown()?;
         self.renderers.clear();
         if let Some(gpu) = &self.gpu {
             gpu.set_layer_pool_limits(0, 0);
         }
         Ok(())
+    }
+}
+
+fn map_selection(selection: ClipboardSelection) -> kani_wayland::SelectionKind {
+    match selection {
+        ClipboardSelection::Clipboard => kani_wayland::SelectionKind::Clipboard,
+        ClipboardSelection::Primary => kani_wayland::SelectionKind::Primary,
     }
 }
 

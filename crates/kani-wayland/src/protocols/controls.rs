@@ -136,6 +136,14 @@ impl BackgroundEffectState {
         self.effects.values().find(|effect| effect.surface == surface)
     }
 
+    pub fn effects(&self) -> impl Iterator<Item = &BackgroundEffect> {
+        self.effects.values()
+    }
+
+    pub fn effects_count(&self) -> usize {
+        self.effects.len()
+    }
+
     pub fn actions(&self) -> &[BackgroundEffectAction] {
         &self.actions
     }

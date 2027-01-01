@@ -445,6 +445,283 @@ pub(crate) fn default_icon_search_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Clipboard selection targeted by a runtime protocol action/event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClipboardSelection {
+    Clipboard,
+    Primary,
+}
+
+impl ClipboardSelection {
+    pub fn label(self) -> &'static str {
+        match self {
+            ClipboardSelection::Clipboard => "clipboard",
+            ClipboardSelection::Primary => "primary",
+        }
+    }
+}
+
+/// Protocol action emitted by QML runtime hooks and routed by the host into
+/// live `kani-wayland` client objects (or the headless protocol contract).
+#[derive(Debug, Clone, PartialEq)]
+pub enum WaylandProtocolAction {
+    ClipboardCopy {
+        text: String,
+        selection: ClipboardSelection,
+    },
+    ClipboardClear {
+        selection: ClipboardSelection,
+    },
+    ClipboardReceive {
+        selection: ClipboardSelection,
+    },
+    ClipboardHistoryClear,
+    TextInputEnable {
+        surrounding: Option<String>,
+        cursor: u32,
+        anchor: u32,
+        cursor_rect: Option<[f64; 4]>,
+        hint: u32,
+        purpose: u32,
+    },
+    TextInputUpdate {
+        surrounding: Option<String>,
+        cursor: u32,
+        anchor: u32,
+        cursor_rect: Option<[f64; 4]>,
+        hint: u32,
+        purpose: u32,
+    },
+    TextInputDisable,
+    TextInputCommit,
+    InputMethodPreedit {
+        text: String,
+        cursor_begin: u32,
+        cursor_end: u32,
+    },
+    InputMethodCommit {
+        text: String,
+    },
+    InputMethodDeleteSurrounding {
+        before: u32,
+        after: u32,
+    },
+    SessionLock {
+        locked: bool,
+        outputs: Vec<String>,
+    },
+    SessionUnlock,
+    SessionLockSurface {
+        object: u64,
+        output: Option<String>,
+        width: u32,
+        height: u32,
+        configured: bool,
+        active: bool,
+    },
+    ScreencopyRequest {
+        object: u64,
+        target: Option<String>,
+        live: bool,
+        paint_cursor: bool,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
+    ScreencopyStop {
+        object: u64,
+    },
+    IdleInhibit {
+        object: u64,
+        surface: Option<u64>,
+        active: bool,
+        reason: Option<String>,
+    },
+    IdleMonitor {
+        object: u64,
+        timeout_ms: u64,
+        enabled: bool,
+    },
+    IdleMonitorDestroy {
+        object: u64,
+    },
+    ShortcutInhibit {
+        object: u64,
+        surface: Option<u64>,
+        active: bool,
+    },
+    BackgroundEffect {
+        object: u64,
+        surface: Option<u64>,
+        enabled: bool,
+        blur_rects: Vec<[f64; 4]>,
+    },
+    BackgroundEffectDestroyed {
+        object: u64,
+    },
+    ScreenCorner {
+        object: u64,
+        corner: String,
+        size: u32,
+        radius: u32,
+        active: bool,
+    },
+    GlobalShortcutBind {
+        object: u64,
+        name: String,
+        description: String,
+        trigger: String,
+    },
+    GlobalShortcutUnbind {
+        object: u64,
+        name: String,
+    },
+    GlobalShortcutState {
+        object: u64,
+        name: String,
+        pressed: bool,
+    },
+    ToplevelActivate {
+        object: u64,
+        title: String,
+        app_id: String,
+    },
+    ToplevelClose {
+        object: u64,
+        title: String,
+        app_id: String,
+    },
+    WindowSetActivate {
+        object: u64,
+        id: String,
+    },
+    WindowSetDeactivate {
+        object: u64,
+        id: String,
+    },
+}
+
+/// Protocol event delivered from the host/client back into QML runtime
+/// properties and signals. An `object` id of `0` broadcasts to every matching
+/// QML object.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WaylandProtocolEvent {
+    Clipboard {
+        selection: ClipboardSelection,
+        text: String,
+        mime_types: Vec<String>,
+        history: Vec<String>,
+    },
+    ClipboardCleared {
+        selection: ClipboardSelection,
+    },
+    ClipboardHistory {
+        entries: Vec<String>,
+    },
+    TextInput {
+        enabled: bool,
+        preedit: Option<String>,
+        commit: Option<String>,
+        delete: Option<(u32, u32)>,
+        surrounding_text: Option<String>,
+    },
+    InputMethod {
+        active: bool,
+        unavailable: bool,
+        preedit: Option<String>,
+    },
+    SessionLock {
+        locked: bool,
+        secure: bool,
+        phase: String,
+        serial: Option<u32>,
+    },
+    SessionLockSurface {
+        object: u64,
+        width: u32,
+        height: u32,
+        configured: bool,
+        visible: bool,
+    },
+    ScreencopyFrame {
+        object: u64,
+        width: u32,
+        height: u32,
+        has_content: bool,
+        stopped: bool,
+    },
+    IdleMonitor {
+        object: u64,
+        idle: bool,
+    },
+    IdleInhibitor {
+        object: u64,
+        active: bool,
+    },
+    ShortcutInhibitor {
+        object: u64,
+        active: bool,
+    },
+    BackgroundEffect {
+        object: u64,
+        active: bool,
+    },
+    GlobalShortcut {
+        object: u64,
+        name: String,
+        pressed: bool,
+        phase: String,
+    },
+    Toplevel {
+        object: u64,
+        title: String,
+        app_id: String,
+        activated: bool,
+        visible: bool,
+    },
+}
+
+/// Shared runtime state for live Wayland protocol action routing and events.
+#[derive(Debug, Clone, Default)]
+pub struct WaylandProtocolBackend {
+    pub actions: Vec<WaylandProtocolAction>,
+    pub syncing: bool,
+    pub locked: bool,
+    pub secure: bool,
+    pub lock_serial: Option<u32>,
+    pub lock_phase: String,
+    pub text_input_enabled: bool,
+    pub text_input_preedit: Option<String>,
+    pub text_input_committed: Vec<String>,
+    pub input_method_active: bool,
+    pub input_method_unavailable: bool,
+    pub active_idle_inhibitors: Vec<u64>,
+    pub active_shortcut_inhibitors: Vec<u64>,
+    pub active_screencopy: Vec<u64>,
+    pub last_clipboard_text: String,
+    pub last_selection_text: String,
+    pub last_clipboard_action: Option<(String, ClipboardSelection)>,
+    pub last_history_count: usize,
+    pub last_lock_action: Option<bool>,
+    pub last_lock_outputs: Vec<String>,
+    pub last_idle_action: Vec<(u64, bool)>,
+    pub last_shortcut_action: Vec<(u64, bool)>,
+    pub last_corner_actions: std::collections::BTreeMap<u64, (String, u32, u32, bool)>,
+    pub last_global_shortcuts: std::collections::BTreeMap<u64, (String, String, String, bool)>,
+    pub last_effects: std::collections::BTreeMap<u64, (Option<u64>, bool, Vec<[f64; 4]>)>,
+    pub last_monitors: std::collections::BTreeMap<u64, (u64, bool)>,
+    pub last_screencopy: std::collections::BTreeMap<u64, bool>,
+}
+
+impl WaylandProtocolBackend {
+    pub fn push(&mut self, action: WaylandProtocolAction) {
+        self.actions.push(action);
+    }
+
+    pub fn take_actions(&mut self) -> Vec<WaylandProtocolAction> {
+        std::mem::take(&mut self.actions)
+    }
+}
+
 /// Mutable native state shared with QML object hooks.
 pub(crate) struct RuntimeState {
     pub config: RuntimeConfig,
@@ -463,6 +740,7 @@ pub(crate) struct RuntimeState {
     pub media_has_clock: bool,
     pub services: crate::services::ServiceRuntimeState,
     pub dialogs: DialogState,
+    pub wayland_protocol: WaylandProtocolBackend,
 }
 
 #[derive(Debug, Clone)]
@@ -507,6 +785,7 @@ impl RuntimeState {
             media_has_clock: false,
             services: crate::services::ServiceRuntimeState::default(),
             dialogs,
+            wayland_protocol: WaylandProtocolBackend::default(),
         }
     }
 

@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use qml_runtime::{Engine, ObjectId, QmlValue};
 use qml_syntax::PropertyKind;
 
-use crate::state::{Screen, SharedState};
+use crate::state::{Screen, SharedState, WaylandProtocolAction};
 use crate::types::{add_prop, mutate_type, new_type};
 
 type SharedReg<T> = Rc<RefCell<T>>;
@@ -400,7 +400,10 @@ pub(crate) fn install_quickshell_advanced_types(engine: &mut Engine) {
     mutate_type(engine, "BackgroundEffect", |meta| {
         add_prop(meta, "blurRegion", PropertyKind::Var, QmlValue::Null, false);
         add_prop(meta, "enabled", PropertyKind::Bool, QmlValue::Bool(true), false);
+        add_prop(meta, "active", PropertyKind::Bool, QmlValue::Bool(true), true);
         ensure_signal(meta, "blurRegionChanged");
+        ensure_signal(meta, "enabledChanged");
+        ensure_signal(meta, "activeChanged");
         for m in [
             "onBlurRegionDestroyed", "onProxyWindowDestroyed", "onWaylandSurfaceCreated",
             "onWaylandSurfaceDestroyed", "onWaylandWindowDestroyed", "onWindowConnected",
@@ -551,29 +554,56 @@ pub(crate) fn register_quickshell_advanced_hooks(engine: &mut Engine, shared: Sh
 
     {
         let reg_flush = reg.clone();
-        let shared_flush = shared;
+        let shared_flush = shared.clone();
         engine.register_native_flush_hook(move |engine| {
             run_adv_flush(engine, &shared_flush, &reg_flush);
         });
     }
     {
         let reg_destroy = reg.clone();
+        let shared_destroy = shared.clone();
         engine.register_native_global_destroy_hook(move |engine, object| {
-            let mut state = reg_destroy.borrow_mut();
-            state.loader_sync.remove(&object);
-            state.attached_window.remove(&object);
-            state.clocks.remove(&object);
-            state.regions.remove(&object);
-            state.anchors_synced.remove(&object);
-            state.grouped_initialized.remove(&object);
-            state.windows_connected.remove(&object);
-            if state.focused == Some(object) {
-                state.focused = None;
+            let type_name = engine.type_name(object).map(str::to_string);
+            {
+                let mut state = reg_destroy.borrow_mut();
+                state.loader_sync.remove(&object);
+                state.attached_window.remove(&object);
+                state.clocks.remove(&object);
+                state.regions.remove(&object);
+                state.anchors_synced.remove(&object);
+                state.grouped_initialized.remove(&object);
+                state.windows_connected.remove(&object);
+                if state.focused == Some(object) {
+                    state.focused = None;
+                }
+                state.session_locks.remove(&object);
+                state.elapsed.remove(&object);
             }
-            state.session_locks.remove(&object);
-            state.elapsed.remove(&object);
-            drop(state);
-            let _ = engine;
+            let mut backend = shared_destroy.borrow_mut();
+            let proto = &mut backend.wayland_protocol;
+            if let Some((corner, size, radius, _)) = proto.last_corner_actions.remove(&object.0) {
+                proto.push(WaylandProtocolAction::ScreenCorner {
+                    object: object.0,
+                    corner,
+                    size,
+                    radius,
+                    active: false,
+                });
+            }
+            if proto.last_effects.remove(&object.0).is_some() {
+                proto.push(WaylandProtocolAction::BackgroundEffectDestroyed {
+                    object: object.0,
+                });
+            }
+            if type_name.as_deref() == Some("WlSessionLock")
+                && (proto.last_lock_action == Some(true) || proto.locked)
+            {
+                proto.locked = false;
+                proto.secure = false;
+                proto.last_lock_action = Some(false);
+                proto.push(WaylandProtocolAction::SessionUnlock);
+            }
+            drop(backend);
         });
     }
 }
@@ -1288,8 +1318,9 @@ fn register_region_factories(engine: &mut Engine, reg: AdvReg) {
 fn register_attached_group_hooks(_engine: &mut Engine, _reg: AdvReg) {}
 
 fn register_wayland_extra_factories(engine: &mut Engine, _shared: SharedState, _reg: AdvReg) {
+    let shared = _shared.clone();
     // ScreenCorner geometry.
-    engine.register_native_factory("ScreenCorner", |engine, object| {
+    engine.register_native_factory("ScreenCorner", move |engine, object| {
         let _ = engine.set_property(object, "__kani_corner_size", QmlValue::Number(0.0));
         let update = |engine: &mut Engine, object: ObjectId| {
             let size = get_f64(engine, object, "size").unwrap_or(0.0);
@@ -1314,34 +1345,49 @@ fn register_wayland_extra_factories(engine: &mut Engine, _shared: SharedState, _
         engine.register_native_property_listener(object, "size", move |engine, object, _n, _v| {
             update(engine, object);
         });
+        let _ = &shared;
     });
     // WlSessionLock / surface.
     let lock_reg = _reg.clone();
+    let lock_shared = _shared.clone();
     engine.register_native_factory("WlSessionLock", move |engine, object| {
         lock_reg.borrow_mut().session_locks.insert(
             object,
             SessionLockState { surfaces: Vec::new(), syncing: false },
         );
         let lr1 = lock_reg.clone();
+        let ls1 = lock_shared.clone();
         engine.register_native_property_listener(object, "locked", move |engine, object, _n, value| {
-            sync_session_lock(engine, object, value.is_truthy(), &lr1);
+            let locked = value.is_truthy();
+            emit_session_lock_action(engine, object, locked, &ls1);
+            sync_session_lock(engine, object, locked, &lr1, &ls1);
         });
         let lr2 = lock_reg.clone();
+        let ls2 = lock_shared.clone();
         engine.register_native_property_listener(object, "surface", move |engine, object, _n, _v| {
             let locked = bool_prop(engine, object, "locked");
-            sync_session_lock(engine, object, locked, &lr2);
+            sync_session_lock(engine, object, locked, &lr2, &ls2);
         });
         let lr3 = lock_reg.clone();
+        let ls3 = lock_shared.clone();
         engine.register_native_method(object, "unlock", move |engine, object, _args| {
-            let _ = set_if_changed(engine, object, "locked", QmlValue::Bool(false));
-            sync_session_lock(engine, object, false, &lr3);
+            let was_locked = bool_prop(engine, object, "locked");
+            let changed = set_if_changed(engine, object, "locked", QmlValue::Bool(false));
+            if !changed {
+                emit_session_lock_action(engine, object, false, &ls3);
+            } else if was_locked {
+                // The locked property listener above emits the unlock action.
+                let _ = was_locked;
+            }
+            sync_session_lock(engine, object, false, &lr3, &ls3);
             Ok(QmlValue::Undefined)
         });
         let lr4 = lock_reg.clone();
+        let ls4 = lock_shared.clone();
         engine.register_native_method(object, "onScreensChanged", move |engine, object, _args| {
             let locked = bool_prop(engine, object, "locked");
             if locked {
-                sync_session_lock(engine, object, true, &lr4);
+                sync_session_lock(engine, object, true, &lr4, &ls4);
             }
             Ok(QmlValue::Undefined)
         });
@@ -1374,6 +1420,46 @@ fn register_wayland_extra_factories(engine: &mut Engine, _shared: SharedState, _
         }
     });
     // XPanelWindow already in register_window_factories; avoid duplicate work.
+}
+
+fn emit_session_lock_action(engine: &mut Engine, _object: ObjectId, locked: bool, shared: &SharedState) {
+    let mut backend = shared.borrow_mut();
+    if backend.wayland_protocol.syncing {
+        backend.wayland_protocol.last_lock_action = Some(locked);
+        return;
+    }
+    if backend.wayland_protocol.last_lock_action == Some(locked) {
+        return;
+    }
+    let outputs: Vec<String> = current_screens(engine)
+        .into_iter()
+        .filter_map(|(screen, _, _)| screen_name(engine, &screen))
+        .collect();
+    backend.wayland_protocol.last_lock_action = Some(locked);
+    backend.wayland_protocol.last_lock_outputs = outputs.clone();
+    backend.wayland_protocol.locked = locked;
+    if !locked {
+        backend.wayland_protocol.secure = false;
+    }
+    backend
+        .wayland_protocol
+        .push(WaylandProtocolAction::SessionLock { locked, outputs });
+}
+
+fn screen_name(engine: &Engine, screen: &QmlValue) -> Option<String> {
+    match screen {
+        QmlValue::Map(map) => map
+            .get("name")
+            .map(QmlValue::to_js_string)
+            .filter(|name| !name.is_empty()),
+        QmlValue::Object(id) => engine
+            .get_property(*id, "name")
+            .ok()
+            .map(|v| v.to_js_string())
+            .filter(|name| !name.is_empty()),
+        QmlValue::String(text) => (!text.is_empty()).then(|| text.clone()),
+        _ => None,
+    }
 }
 
 fn register_attached_window_hooks(engine: &mut Engine, reg: AdvReg) {
@@ -1892,8 +1978,136 @@ fn run_adv_flush(engine: &mut Engine, shared: &SharedState, reg: &AdvReg) {
         let _ = set_if_changed(engine, surface, "data", QmlValue::Array(children));
     }
 
+    // Emit runtime protocol actions for ScreenCorner and BackgroundEffect
+    // objects whenever their QML properties change.
+    sync_screen_corners_and_effects(engine, shared);
+
     // Keep QuickshellSettings workingDirectory/watchFiles coherent.
     sync_quickshell_settings(engine, shared);
+}
+
+fn sync_screen_corners_and_effects(engine: &mut Engine, shared: &SharedState) {
+    if shared.borrow().wayland_protocol.syncing {
+        return;
+    }
+    let ids = engine.object_ids();
+    for id in ids {
+        match engine.type_name(id) {
+            Some("ScreenCorner") => {
+                let corner = engine
+                    .get_property(id, "corner")
+                    .ok()
+                    .map(|v| v.to_js_string())
+                    .unwrap_or_else(|| "topLeft".into());
+                let size = get_f64(engine, id, "size").unwrap_or(0.0).max(0.0).round() as u32;
+                let radius = get_f64(engine, id, "radius").unwrap_or(0.0).max(0.0).round() as u32;
+                let active = bool_prop(engine, id, "visible");
+                let entry = (corner.clone(), size, radius, active);
+                let changed = {
+                    let backend = shared.borrow();
+                    backend.wayland_protocol.last_corner_actions.get(&id.0) != Some(&entry)
+                };
+                if changed {
+                    shared
+                        .borrow_mut()
+                        .wayland_protocol
+                        .last_corner_actions
+                        .insert(id.0, entry);
+                    shared
+                        .borrow_mut()
+                        .wayland_protocol
+                        .push(WaylandProtocolAction::ScreenCorner {
+                            object: id.0,
+                            corner,
+                            size,
+                            radius,
+                            active,
+                        });
+                }
+            }
+            Some("BackgroundEffect") => {
+                let enabled = bool_prop(engine, id, "enabled");
+                let parent = engine.parent(id).filter(|parent| {
+                    engine.type_name(*parent) != Some("BackgroundEffect")
+                });
+                let surface = parent.map(|parent| parent.0);
+                let blur_rects = read_blur_rects(engine, id);
+                let entry = (surface, enabled, blur_rects.clone());
+                let changed = {
+                    let backend = shared.borrow();
+                    backend.wayland_protocol.last_effects.get(&id.0) != Some(&entry)
+                };
+                if changed && (enabled || !blur_rects.is_empty() || shared.borrow().wayland_protocol.last_effects.contains_key(&id.0)) {
+                    shared
+                        .borrow_mut()
+                        .wayland_protocol
+                        .last_effects
+                        .insert(id.0, entry);
+                    shared
+                        .borrow_mut()
+                        .wayland_protocol
+                        .push(WaylandProtocolAction::BackgroundEffect {
+                            object: id.0,
+                            surface,
+                            enabled,
+                            blur_rects,
+                        });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_blur_rects(engine: &Engine, object: ObjectId) -> Vec<[f64; 4]> {
+    let value = engine.get_property(object, "blurRegion").ok();
+    match value {
+        Some(QmlValue::Object(id)) => {
+            if engine.object(id).is_none() {
+                return Vec::new();
+            }
+            vec![[
+                get_f64(engine, id, "x").unwrap_or(0.0),
+                get_f64(engine, id, "y").unwrap_or(0.0),
+                get_f64(engine, id, "width").unwrap_or(0.0),
+                get_f64(engine, id, "height").unwrap_or(0.0),
+            ]]
+        }
+        Some(QmlValue::Map(map)) => {
+            let x = map.get("x").and_then(QmlValue::as_f64).unwrap_or(0.0);
+            let y = map.get("y").and_then(QmlValue::as_f64).unwrap_or(0.0);
+            let w = map
+                .get("width")
+                .or_else(|| map.get("w"))
+                .and_then(QmlValue::as_f64)
+                .unwrap_or(0.0);
+            let h = map
+                .get("height")
+                .or_else(|| map.get("h"))
+                .and_then(QmlValue::as_f64)
+                .unwrap_or(0.0);
+            vec![[x, y, w, h]]
+        }
+        Some(QmlValue::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                QmlValue::Object(id) => Some(*id),
+                _ => None,
+            })
+            .filter_map(|id| {
+                if engine.object(id).is_none() {
+                    return None;
+                }
+                Some([
+                    get_f64(engine, id, "x").unwrap_or(0.0),
+                    get_f64(engine, id, "y").unwrap_or(0.0),
+                    get_f64(engine, id, "width").unwrap_or(0.0),
+                    get_f64(engine, id, "height").unwrap_or(0.0),
+                ])
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn sync_container_children(engine: &mut Engine, object: ObjectId) -> Vec<ObjectId> {
@@ -2697,7 +2911,13 @@ fn show_window_focus(engine: &mut Engine, window: ObjectId) -> Option<()> {
     Some(())
 }
 
-fn sync_session_lock(engine: &mut Engine, lock: ObjectId, locked: bool, reg: &AdvReg) {
+fn sync_session_lock(
+    engine: &mut Engine,
+    lock: ObjectId,
+    locked: bool,
+    reg: &AdvReg,
+    shared: &SharedState,
+) {
     if reg.borrow().session_locks.get(&lock).is_some_and(|s| s.syncing) {
         return;
     }
@@ -2713,6 +2933,21 @@ fn sync_session_lock(engine: &mut Engine, lock: ObjectId, locked: bool, reg: &Ad
         .unwrap_or_default();
     for surface in old {
         if engine.object(surface).is_some() {
+            let width = get_f64(engine, surface, "width").unwrap_or(0.0).max(0.0) as u32;
+            let height = get_f64(engine, surface, "height").unwrap_or(0.0).max(0.0) as u32;
+            if !shared.borrow().wayland_protocol.syncing {
+                shared
+                    .borrow_mut()
+                    .wayland_protocol
+                    .push(WaylandProtocolAction::SessionLockSurface {
+                        object: surface.0,
+                        output: None,
+                        width,
+                        height,
+                        configured: false,
+                        active: false,
+                    });
+            }
             engine.destroy_object(surface);
         }
     }
@@ -2724,7 +2959,11 @@ fn sync_session_lock(engine: &mut Engine, lock: ObjectId, locked: bool, reg: &Ad
             .and_then(|v| v.as_object())
             .filter(|id| engine.type_name(*id) == Some("Component"));
         let screens = current_screens(engine);
-        for (screen_value, w, h) in screens {
+        let screen_names: Vec<Option<String>> = screens
+            .iter()
+            .map(|(value, _, _)| screen_name(engine, value))
+            .collect();
+        for ((screen_value, w, h), name) in screens.into_iter().zip(screen_names) {
             let surface = engine.create_object("WlSessionLockSurface", Some(lock));
             let _ = engine.set_property(surface, "screen", screen_value);
             let _ = engine.set_property(surface, "width", QmlValue::Number(w));
@@ -2735,6 +2974,19 @@ fn sync_session_lock(engine: &mut Engine, lock: ObjectId, locked: bool, reg: &Ad
                     let _ = engine.set_property(surface, "contentItem", QmlValue::Object(content));
                 }
             }
+            if !shared.borrow().wayland_protocol.syncing {
+                shared
+                    .borrow_mut()
+                    .wayland_protocol
+                    .push(WaylandProtocolAction::SessionLockSurface {
+                        object: surface.0,
+                        output: name,
+                        width: w.max(0.0) as u32,
+                        height: h.max(0.0) as u32,
+                        configured: true,
+                        active: true,
+                    });
+            }
             created.push(surface);
         }
     }
@@ -2743,6 +2995,11 @@ fn sync_session_lock(engine: &mut Engine, lock: ObjectId, locked: bool, reg: &Ad
         st.syncing = false;
     }
     let secure = locked;
+    {
+        let mut backend = shared.borrow_mut();
+        backend.wayland_protocol.secure = secure;
+        backend.wayland_protocol.locked = locked;
+    }
     let _ = set_if_changed(engine, lock, "secure", QmlValue::Bool(secure));
     let _ = engine.emit_signal(lock, "lockStateChanged", Vec::new());
     let _ = engine.emit_signal(lock, "secureStateChanged", Vec::new());

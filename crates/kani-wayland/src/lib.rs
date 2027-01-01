@@ -43,7 +43,10 @@ pub mod state;
 pub mod x11;
 pub mod xkb;
 
-pub use client::{ClientError, FrameInfo, SurfaceCapabilities, WaylandClient};
+pub use client::{
+    ClientError, FrameInfo, SurfaceCapabilities, WaylandClient, WorkspaceGroupInfo, WorkspaceInfo,
+    WorkspaceState,
+};
 pub use clipboard::{
     ClipboardContent, ClipboardError, ClipboardEvent, ClipboardHistoryEntry, ClipboardOffer,
     ClipboardRequest, ClipboardState, ClipboardTransfer, DndAction, DndState, OfferId,
@@ -81,7 +84,7 @@ pub use protocols::{
     IdleInhibitState, IdleInhibitor, IdleInhibitorId, IdleMonitorAction, IdleMonitorState,
     IdleNotification, IdleNotificationId, IdlePhase, LockAction, LockError, LockSurfaceId,
     LockSurfaceSpec, LockSurfaceState, ResizeEdge, ScreenCorner, ScreenCornerSpec,
-    ScreenCornerState, SessionLockPhase, SessionLockState, SessionProtocols,
+    ScreenCornerState, SessionLockPhase, SessionLockState, SessionProtocolAction, SessionProtocols,
     ShortcutInhibitAction, ShortcutInhibitError, ShortcutInhibitState, ShortcutInhibitor,
     ShortcutInhibitorId, ToplevelConfigure, ToplevelState, WindowControlAction,
     WindowControlError, WindowControlState,

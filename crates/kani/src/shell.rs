@@ -612,6 +612,11 @@ fn run_wayland(
         runtime.set_window_size(object, width, height);
     }
     runtime.flush();
+    {
+        let actions = runtime.runtime_mut().wayland_take_actions();
+        let _ = host.apply_runtime_protocol_actions(actions);
+        host.poll_protocol_to_runtime(runtime.runtime_mut());
+    }
     let initial_records: Vec<_> = host.adapter().windows().cloned().collect();
     for record in initial_records {
         if !record.visible || record.surface.is_none() {
@@ -669,6 +674,11 @@ fn run_wayland(
         last = Instant::now();
         runtime.tick(elapsed.as_secs_f64() * 1000.0);
         runtime.flush();
+        {
+            let actions = runtime.runtime_mut().wayland_take_actions();
+            let _ = host.apply_runtime_protocol_actions(actions);
+            host.poll_protocol_to_runtime(runtime.runtime_mut());
+        }
         runtime.runtime_mut().poll_ipc();
 
         if last_reload_check.elapsed() >= Duration::from_millis(250) {
@@ -678,6 +688,7 @@ fn run_wayland(
                 mtimes = current;
                 match load_runtime(root_file, &screens, false) {
                     Ok(new_runtime) => {
+                        let _ = host.release_protocol_objects();
                         let new_plan = new_runtime.session_plan(&screens);
                         match apply_live_plan(
                             &mut host,

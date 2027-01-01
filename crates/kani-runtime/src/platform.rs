@@ -10,7 +10,9 @@ use std::rc::Rc;
 use qml_runtime::{Engine, ObjectId, QmlValue};
 use qml_syntax::PropertyKind;
 
-use crate::state::SharedState;
+use crate::state::{
+    ClipboardSelection, SharedState, WaylandProtocolAction,
+};
 use crate::types::{add_prop, mutate_type};
 
 type PlatformReg = Rc<RefCell<PlatformState>>;
@@ -25,6 +27,14 @@ struct PlatformState {
     projector: HashMap<ObjectId, HashMap<String, ObjectId>>,
     projection_screens: HashMap<ObjectId, Vec<QmlValue>>,
     projection_windowsets: HashMap<ObjectId, Vec<QmlValue>>,
+    bridges_installed: bool,
+    inhibitor_active: HashMap<ObjectId, bool>,
+    shortcut_active: HashMap<ObjectId, bool>,
+    monitor_emitted: HashMap<ObjectId, (u64, bool)>,
+    screencopy_active: HashMap<ObjectId, bool>,
+    shortcut_info: HashMap<ObjectId, (String, String, String)>,
+    text_input_focused: Option<ObjectId>,
+    text_input_state: Option<(String, u32, u32, [f64; 4])>,
 }
 
 #[derive(Default)]
@@ -36,6 +46,7 @@ struct GrabState {
 #[derive(Default)]
 struct IdleMonitorState {
     last_activity_ms: f64,
+    forced_idle: Option<bool>,
 }
 
 #[derive(Default)]
@@ -427,29 +438,69 @@ pub(crate) fn install_platform_types(engine: &mut Engine) {
 pub(crate) fn register_platform_hooks(engine: &mut Engine, shared: SharedState) {
     let reg: PlatformReg = Rc::new(RefCell::new(PlatformState::default()));
     register_hyprland_i3(engine, shared.clone(), reg.clone());
-    register_shortcuts_and_grabs(engine, reg.clone());
-    register_screencopy(engine, reg.clone());
-    register_idle_and_shortcuts_inhibitors(engine, reg.clone());
-    register_toplevel_and_wm(engine, reg.clone());
+    register_shortcuts_and_grabs(engine, shared.clone(), reg.clone());
+    register_screencopy(engine, shared.clone(), reg.clone());
+    register_idle_and_shortcuts_inhibitors(engine, shared.clone(), reg.clone());
+    register_toplevel_and_wm(engine, shared.clone(), reg.clone());
+    ensure_platform_bridges(engine, &shared, &reg);
 
     {
         let reg = reg.clone();
+        let shared = shared.clone();
         engine.register_native_flush_hook(move |engine| {
-            run_platform_flush(engine, &reg);
+            run_platform_flush(engine, &shared, &reg);
         });
     }
     {
         let reg = reg.clone();
+        let shared = shared.clone();
         engine.register_native_global_destroy_hook(move |_engine, object| {
             let mut state = reg.borrow_mut();
+            let mut backend = shared.borrow_mut();
+            let proto = &mut backend.wayland_protocol;
+            if state.inhibitor_active.remove(&object) == Some(true) {
+                proto.push(WaylandProtocolAction::IdleInhibit {
+                    object: object.0,
+                    surface: None,
+                    active: false,
+                    reason: None,
+                });
+            }
+            if state.shortcut_active.remove(&object) == Some(true) {
+                proto.push(WaylandProtocolAction::ShortcutInhibit {
+                    object: object.0,
+                    surface: None,
+                    active: false,
+                });
+            }
+            if state.idle_monitors.remove(&object).is_some() {
+                proto.push(WaylandProtocolAction::IdleMonitorDestroy {
+                    object: object.0,
+                });
+            }
+            if let Some((name, _, _, _)) = proto.last_global_shortcuts.remove(&object.0) {
+                proto.push(WaylandProtocolAction::GlobalShortcutUnbind {
+                    object: object.0,
+                    name,
+                });
+            }
+            state.shortcut_info.remove(&object);
+            if state.screencopy_active.remove(&object).is_some() {
+                proto.push(WaylandProtocolAction::ScreencopyStop {
+                    object: object.0,
+                });
+            }
             state.shorts_pressed.remove(&object);
             state.grabs.remove(&object);
-            state.idle_monitors.remove(&object);
             state.inhibitors.remove(&object);
             state.shortcut_inhibitors.remove(&object);
             state.projector.remove(&object);
             state.projection_screens.remove(&object);
             state.projection_windowsets.remove(&object);
+            if state.text_input_focused == Some(object) {
+                state.text_input_focused = None;
+                proto.push(WaylandProtocolAction::TextInputDisable);
+            }
             for windows in state.grabs.values_mut() {
                 windows.windows.retain(|id| *id != object);
             }
@@ -678,16 +729,25 @@ fn register_hyprland_i3(engine: &mut Engine, shared: SharedState, _reg: Platform
     });
 }
 
-fn register_shortcuts_and_grabs(engine: &mut Engine, reg: PlatformReg) {
+fn register_shortcuts_and_grabs(engine: &mut Engine, shared: SharedState, reg: PlatformReg) {
     let shortcut_reg = reg.clone();
     let shortcut_reg_inner = reg.clone();
+    let shortcut_shared = shared.clone();
     engine.register_native_factory("GlobalShortcut", move |engine, object| {
         shortcut_reg.borrow_mut().shorts_pressed.insert(object, false);
+        for prop in ["name", "description", "triggerDescription", "appid"] {
+            let shared = shortcut_shared.clone();
+            engine.register_native_property_listener(object, prop, move |engine, object, _n, _v| {
+                sync_global_shortcut(engine, object, &shared);
+            });
+        }
         for (method, pressed) in [
             ("onPressed", true), ("press", true), ("onReleased", false), ("release", false),
         ] {
             let reg = shortcut_reg_inner.clone();
+            let shared = shortcut_shared.clone();
             engine.register_native_method(object, method, move |engine, object, _args| {
+                sync_global_shortcut(engine, object, &shared);
                 let previous = {
                     let mut state = reg.borrow_mut();
                     let entry = state.shorts_pressed.entry(object).or_insert(false);
@@ -706,6 +766,24 @@ fn register_shortcuts_and_grabs(engine: &mut Engine, reg: PlatformReg) {
                         let _ = engine.emit_signal_now(object, "pressed", Vec::new());
                     } else {
                         let _ = engine.emit_signal_now(object, "released", Vec::new());
+                    }
+                    let name = engine
+                        .get_property(object, "name")
+                        .ok()
+                        .map(|v| v.to_js_string())
+                        .unwrap_or_default();
+                    let mut backend = shared.borrow_mut();
+                    if !backend.wayland_protocol.syncing {
+                        backend
+                            .wayland_protocol
+                            .push(WaylandProtocolAction::GlobalShortcutState {
+                                object: object.0,
+                                name: name.clone(),
+                                pressed,
+                            });
+                    }
+                    if let Some(info) = backend.wayland_protocol.last_global_shortcuts.get_mut(&object.0) {
+                        info.3 = pressed;
                     }
                 }
                 Ok(QmlValue::Undefined)
@@ -781,16 +859,24 @@ fn register_shortcuts_and_grabs(engine: &mut Engine, reg: PlatformReg) {
     });
 }
 
-fn register_screencopy(engine: &mut Engine, _reg: PlatformReg) {
-    engine.register_native_factory("ScreencopyView", |engine, object| {
+fn register_screencopy(engine: &mut Engine, shared: SharedState, reg: PlatformReg) {
+    engine.register_native_factory("ScreencopyView", move |engine, object| {
+        let reg = reg.clone();
+        let shared = shared.clone();
         let refresh = |engine: &mut Engine, object: ObjectId| {
             let source = engine
                 .get_property(object, "captureSource")
                 .ok()
                 .filter(|v| !v.is_nullish());
-            let src_size = source
-                .as_ref()
-                .and_then(|v| source_size(engine, v));
+            let live_valid = bool_prop(engine, object, "__kani_frame_valid");
+            let src_size = if live_valid {
+                Some((
+                    get_f64(engine, object, "__kani_frame_width").unwrap_or(0.0),
+                    get_f64(engine, object, "__kani_frame_height").unwrap_or(0.0),
+                ))
+            } else {
+                source.as_ref().and_then(|v| source_size(engine, v))
+            };
             let constraint = read_size(engine, object, "constraintSize");
             let (mut w, mut h) = src_size.unwrap_or((0.0, 0.0));
             if let Some((cw, ch)) = constraint {
@@ -810,7 +896,11 @@ fn register_screencopy(engine: &mut Engine, _reg: PlatformReg) {
             }
             let size = size_map(w, h);
             let _ = set_if_changed(engine, object, "sourceSize", size);
-            let has_content = source.is_some() && w > 0.0 && h > 0.0;
+            let has_content = if live_valid {
+                bool_prop(engine, object, "__kani_frame_has_content") && w > 0.0 && h > 0.0
+            } else {
+                source.is_some() && w > 0.0 && h > 0.0
+            };
             let changed = set_if_changed(
                 engine,
                 object,
@@ -822,21 +912,91 @@ fn register_screencopy(engine: &mut Engine, _reg: PlatformReg) {
             }
             let _ = engine.emit_signal(object, "sourceSizeChanged", Vec::new());
         };
+        let emit_request = |engine: &mut Engine, object: ObjectId, reg: &PlatformReg, shared: &SharedState, force: bool| {
+            let source = engine
+                .get_property(object, "captureSource")
+                .ok()
+                .filter(|v| !v.is_nullish());
+            let Some(source) = source else {
+                return;
+            };
+            let live = bool_prop(engine, object, "live");
+            let paint_cursor = bool_prop(engine, object, "paintCursor");
+            let already = reg.borrow().screencopy_active.get(&object).copied().unwrap_or(false);
+            if !force && already {
+                return;
+            }
+            if !force && !live {
+                return;
+            }
+            if shared.borrow().wayland_protocol.syncing {
+                return;
+            }
+            let target = source_name(engine, &source);
+            let constraint = read_size(engine, object, "constraintSize");
+            let (width, height) = constraint
+                .map(|(w, h)| (Some(w.max(0.0) as u32), Some(h.max(0.0) as u32)))
+                .unwrap_or((None, None));
+            reg.borrow_mut().screencopy_active.insert(object, true);
+            shared
+                .borrow_mut()
+                .wayland_protocol
+                .last_screencopy
+                .insert(object.0, true);
+            shared
+                .borrow_mut()
+                .wayland_protocol
+                .push(WaylandProtocolAction::ScreencopyRequest {
+                    object: object.0,
+                    target,
+                    live,
+                    paint_cursor,
+                    width,
+                    height,
+                });
+        };
         for prop in ["captureSource", "constraintSize", "live"] {
             let refresh = refresh;
+            let reg = reg.clone();
+            let shared = shared.clone();
+            let emit_request = emit_request;
             engine.register_native_property_listener(object, prop, move |engine, object, _n, _v| {
                 refresh(engine, object);
                 if prop == "live" {
                     let _ = engine.emit_signal(object, "liveChanged", Vec::new());
+                    if !bool_prop(engine, object, "live") {
+                        let was = reg.borrow_mut().screencopy_active.remove(&object).is_some();
+                        if was {
+                            shared
+                                .borrow_mut()
+                                .wayland_protocol
+                                .last_screencopy
+                                .insert(object.0, false);
+                            shared
+                                .borrow_mut()
+                                .wayland_protocol
+                                .push(WaylandProtocolAction::ScreencopyStop {
+                                    object: object.0,
+                                });
+                        }
+                    }
                 }
+                emit_request(engine, object, &reg, &shared, false);
             });
         }
-        engine.register_native_property_listener(object, "paintCursor", |engine, object, _n, _v| {
-            let _ = engine.emit_signal(object, "paintCursorsChanged", Vec::new());
-        });
-        engine.register_native_method(object, "captureFrame", {
+        {
+            let shared = shared.clone();
+            engine.register_native_property_listener(object, "paintCursor", move |engine, object, _n, _v| {
+                let _ = engine.emit_signal(object, "paintCursorsChanged", Vec::new());
+                let _ = shared;
+            });
+        }
+        {
             let refresh = refresh;
-            move |engine, object, _args| {
+            let reg = reg.clone();
+            let shared = shared.clone();
+            let emit_request = emit_request;
+            engine.register_native_method(object, "captureFrame", move |engine, object, _args| {
                 let source = engine
                     .get_property(object, "captureSource")
                     .ok()
@@ -845,25 +1005,35 @@ fn register_screencopy(engine: &mut Engine, _reg: PlatformReg) {
                     return Ok(QmlValue::Undefined);
                 }
                 refresh(engine, object);
-                let live = engine
-                    .get_property(object, "live")
-                    .ok()
-                    .map(|v| v.is_truthy())
-                    .unwrap_or(false);
+                emit_request(engine, object, &reg, &shared, true);
+                let live = bool_prop(engine, object, "live");
                 if !live {
                     let _ = engine.emit_signal(object, "stopped", Vec::new());
                 }
                 Ok(QmlValue::Undefined)
-            }
-        });
-        engine.register_native_method(object, "destroyContextWithUpdate", |engine, object, _args| {
-            let _ = set_if_changed(engine, object, "hasContent", QmlValue::Bool(false));
-            let _ = set_if_changed(engine, object, "sourceSize", size_map(0.0, 0.0));
-            let _ = engine.emit_signal(object, "hasContentChanged", Vec::new());
-            let _ = engine.emit_signal(object, "sourceSizeChanged", Vec::new());
-            let _ = engine.emit_signal(object, "stopped", Vec::new());
-            Ok(QmlValue::Undefined)
-        });
+            });
+        }
+        {
+            let reg = reg.clone();
+            let shared = shared.clone();
+            engine.register_native_method(object, "destroyContextWithUpdate", move |engine, object, _args| {
+                let _ = set_if_changed(engine, object, "__kani_frame_valid", QmlValue::Bool(false));
+                let _ = set_if_changed(engine, object, "__kani_frame_has_content", QmlValue::Bool(false));
+                let _ = set_if_changed(engine, object, "hasContent", QmlValue::Bool(false));
+                let _ = set_if_changed(engine, object, "sourceSize", size_map(0.0, 0.0));
+                let _ = engine.emit_signal(object, "hasContentChanged", Vec::new());
+                let _ = engine.emit_signal(object, "sourceSizeChanged", Vec::new());
+                let _ = engine.emit_signal(object, "stopped", Vec::new());
+                let was = reg.borrow_mut().screencopy_active.remove(&object).is_some();
+                if was || shared.borrow().wayland_protocol.last_screencopy.get(&object.0).copied().unwrap_or(false) {
+                    shared.borrow_mut().wayland_protocol.last_screencopy.insert(object.0, false);
+                    shared.borrow_mut().wayland_protocol.push(WaylandProtocolAction::ScreencopyStop {
+                        object: object.0,
+                    });
+                }
+                Ok(QmlValue::Undefined)
+            });
+        }
         for m in ["onBuffersReady", "onCaptureSourceDestroyed", "onFrameCaptured"] {
             engine.register_native_method(object, m, |_e, _o, _a| Ok(QmlValue::Undefined));
         }
@@ -871,67 +1041,120 @@ fn register_screencopy(engine: &mut Engine, _reg: PlatformReg) {
     });
 }
 
-fn register_idle_and_shortcuts_inhibitors(engine: &mut Engine, reg: PlatformReg) {
+fn register_idle_and_shortcuts_inhibitors(engine: &mut Engine, shared: SharedState, reg: PlatformReg) {
     let idle_reg = reg.clone();
-    let inhibitor_reg = reg.clone();
+    let idle_shared = shared.clone();
     engine.register_native_factory("IdleInhibitor", move |engine, object| {
         idle_reg.borrow_mut().inhibitors.insert(object, InhibitorState::default());
-        engine.register_native_method(object, "onWindowDestroyed", |engine, object, _args| {
+        let reg_for_destroy = idle_reg.clone();
+        let shared_for_destroy = idle_shared.clone();
+        engine.register_native_method(object, "onWindowDestroyed", move |engine, object, _args| {
             let _ = set_if_changed(engine, object, "window", QmlValue::Null);
             let _ = set_if_changed(engine, object, "inhibiting", QmlValue::Bool(false));
+            let was = reg_for_destroy
+                .borrow_mut()
+                .inhibitor_active
+                .remove(&object)
+                .unwrap_or(false);
+            if was {
+                shared_for_destroy
+                    .borrow_mut()
+                    .wayland_protocol
+                    .push(WaylandProtocolAction::IdleInhibit {
+                        object: object.0,
+                        surface: None,
+                        active: false,
+                        reason: None,
+                    });
+            }
             Ok(QmlValue::Undefined)
         });
         for m in [
             "onWaylandSurfaceCreated", "onWaylandSurfaceDestroyed",
             "onWaylandWindowDestroyed", "onWindowVisibilityChanged",
         ] {
-            engine.register_native_method(object, m, |engine, object, _args| {
-                recompute_idle_inhibitor(engine, object);
+            let reg = idle_reg.clone();
+            let shared = idle_shared.clone();
+            engine.register_native_method(object, m, move |engine, object, _args| {
+                recompute_idle_inhibitor(engine, object, &shared, &reg);
                 Ok(QmlValue::Undefined)
+            });
+        }
+        for prop in ["enabled", "window"] {
+            let reg = idle_reg.clone();
+            let shared = idle_shared.clone();
+            engine.register_native_property_listener(object, prop, move |engine, object, _n, _v| {
+                let _ = set_if_changed(engine, object, "__kani_forced_inhibiting", QmlValue::Undefined);
+                recompute_idle_inhibitor(engine, object, &shared, &reg);
             });
         }
     });
 
-    let monitor_reg = inhibitor_reg.clone();
-    let monitor_inner = inhibitor_reg.clone();
+    let monitor_reg = reg.clone();
+    let monitor_shared = shared.clone();
     engine.register_native_factory("IdleMonitor", move |engine, object| {
         let wall = wall_ms();
         monitor_reg.borrow_mut().idle_monitors.insert(
             object,
             IdleMonitorState {
                 last_activity_ms: engine.clock_ms(),
+                forced_idle: None,
             },
         );
         let _ = engine.set_property(object, "__last_activity", QmlValue::Number(engine.clock_ms()));
         let _ = engine.set_property(object, "__last_activity_wall", QmlValue::Number(wall));
-        engine.register_native_method(object, "reset", {
-            let reg = monitor_inner.clone();
-            move |engine, object, _args| {
+        {
+            let reg = monitor_reg.clone();
+            let shared = monitor_shared.clone();
+            engine.register_native_method(object, "reset", move |engine, object, _args| {
                 if let Some(st) = reg.borrow_mut().idle_monitors.get_mut(&object) {
                     st.last_activity_ms = engine.clock_ms();
+                    st.forced_idle = None;
                 }
+                let _ = set_if_changed(engine, object, "__kani_forced_idle", QmlValue::Undefined);
                 let _ = engine.set_property(object, "__last_activity", QmlValue::Number(engine.clock_ms()));
                 let _ = engine.set_property(object, "__last_activity_wall", QmlValue::Number(wall_ms()));
                 let _ = set_if_changed(engine, object, "isIdle", QmlValue::Bool(false));
+                let _ = recompute_idle_monitor(engine, object, &shared, &reg);
                 Ok(QmlValue::Undefined)
-            }
-        });
+            });
+        }
         for prop in ["enabled", "timeout", "respectInhibitors"] {
-            engine.register_native_property_listener(object, prop, |engine, object, _n, _v| {
-                let _ = recompute_idle_monitor(engine, object);
+            let reg = monitor_reg.clone();
+            let shared = monitor_shared.clone();
+            engine.register_native_property_listener(object, prop, move |engine, object, _n, _v| {
+                let _ = recompute_idle_monitor(engine, object, &shared, &reg);
             });
         }
     });
 
-    let shortcut_reg = inhibitor_reg.clone();
+    let shortcut_reg = reg.clone();
+    let shortcut_shared = shared.clone();
     engine.register_native_factory("ShortcutInhibitor", move |engine, object| {
         shortcut_reg
             .borrow_mut()
             .shortcut_inhibitors
             .insert(object, InhibitorState::default());
-        engine.register_native_method(object, "onWindowDestroyed", |engine, object, _args| {
+        let reg_for_destroy = shortcut_reg.clone();
+        let shared_for_destroy = shortcut_shared.clone();
+        engine.register_native_method(object, "onWindowDestroyed", move |engine, object, _args| {
             let _ = set_if_changed(engine, object, "window", QmlValue::Null);
             let _ = set_if_changed(engine, object, "active", QmlValue::Bool(false));
+            let was = reg_for_destroy
+                .borrow_mut()
+                .shortcut_active
+                .remove(&object)
+                .unwrap_or(false);
+            if was {
+                shared_for_destroy
+                    .borrow_mut()
+                    .wayland_protocol
+                    .push(WaylandProtocolAction::ShortcutInhibit {
+                        object: object.0,
+                        surface: None,
+                        active: false,
+                    });
+            }
             Ok(QmlValue::Undefined)
         });
         for m in [
@@ -939,23 +1162,60 @@ fn register_idle_and_shortcuts_inhibitors(engine: &mut Engine, reg: PlatformReg)
             "onWaylandSurfaceCreated", "onWaylandSurfaceDestroyed",
             "onInhibitorActiveChanged",
         ] {
-            engine.register_native_method(object, m, |engine, object, _args| {
-                recompute_shortcut_inhibitor(engine, object);
+            let reg = shortcut_reg.clone();
+            let shared = shortcut_shared.clone();
+            engine.register_native_method(object, m, move |engine, object, _args| {
+                recompute_shortcut_inhibitor(engine, object, &shared, &reg);
                 Ok(QmlValue::Undefined)
+            });
+        }
+        for prop in ["enabled", "window"] {
+            let reg = shortcut_reg.clone();
+            let shared = shortcut_shared.clone();
+            engine.register_native_property_listener(object, prop, move |engine, object, _n, _v| {
+                let _ = set_if_changed(engine, object, "__kani_forced_active", QmlValue::Undefined);
+                recompute_shortcut_inhibitor(engine, object, &shared, &reg);
             });
         }
     });
 }
 
-fn register_toplevel_and_wm(engine: &mut Engine, reg: PlatformReg) {
-    engine.register_native_factory("Toplevel", |engine, object| {
-        engine.register_native_method(object, "activate", |engine, object, _args| {
+fn register_toplevel_and_wm(engine: &mut Engine, shared: SharedState, reg: PlatformReg) {
+    let toplevel_shared = shared.clone();
+    engine.register_native_factory("Toplevel", move |engine, object| {
+        let shared_activate = toplevel_shared.clone();
+        engine.register_native_method(object, "activate", move |engine, object, _args| {
             let _ = set_if_changed(engine, object, "activated", QmlValue::Bool(true));
+            let title = text_prop(engine, object, "title");
+            let app_id = text_prop(engine, object, "appId");
+            if !shared_activate.borrow().wayland_protocol.syncing {
+                shared_activate
+                    .borrow_mut()
+                    .wayland_protocol
+                    .push(WaylandProtocolAction::ToplevelActivate {
+                        object: object.0,
+                        title,
+                        app_id,
+                    });
+            }
             Ok(QmlValue::Undefined)
         });
-        engine.register_native_method(object, "close", |engine, object, _args| {
+        let shared_close = toplevel_shared.clone();
+        engine.register_native_method(object, "close", move |engine, object, _args| {
             let _ = set_if_changed(engine, object, "visible", QmlValue::Bool(false));
             let _ = engine.emit_signal(object, "closed", Vec::new());
+            let title = text_prop(engine, object, "title");
+            let app_id = text_prop(engine, object, "appId");
+            if !shared_close.borrow().wayland_protocol.syncing {
+                shared_close
+                    .borrow_mut()
+                    .wayland_protocol
+                    .push(WaylandProtocolAction::ToplevelClose {
+                        object: object.0,
+                        title,
+                        app_id,
+                    });
+            }
             Ok(QmlValue::Undefined)
         });
         engine.register_native_method(object, "onClosed", |_e, _o, _a| Ok(QmlValue::Undefined));
@@ -972,18 +1232,41 @@ fn register_toplevel_and_wm(engine: &mut Engine, reg: PlatformReg) {
             engine.register_native_method(object, m, |_e, _o, _a| Ok(QmlValue::Undefined));
         }
     });
-    engine.register_native_factory("Windowset", |engine, object| {
-        engine.register_native_method(object, "activate", |engine, object, _args| {
+    let windowset_shared = shared.clone();
+    engine.register_native_factory("Windowset", move |engine, object| {
+        let shared_activate = windowset_shared.clone();
+        engine.register_native_method(object, "activate", move |engine, object, _args| {
             let can = bool_prop(engine, object, "canActivate");
             if can {
                 let _ = set_if_changed(engine, object, "active", QmlValue::Bool(true));
+                let id = text_prop(engine, object, "id");
+                if !shared_activate.borrow().wayland_protocol.syncing {
+                    shared_activate
+                        .borrow_mut()
+                        .wayland_protocol
+                        .push(WaylandProtocolAction::WindowSetActivate {
+                            object: object.0,
+                            id,
+                        });
+                }
             }
             Ok(QmlValue::Undefined)
         });
-        engine.register_native_method(object, "deactivate", |engine, object, _args| {
+        let shared_deactivate = windowset_shared.clone();
+        engine.register_native_method(object, "deactivate", move |engine, object, _args| {
             let can = bool_prop(engine, object, "canDeactivate");
             if can {
                 let _ = set_if_changed(engine, object, "active", QmlValue::Bool(false));
+                let id = text_prop(engine, object, "id");
+                if !shared_deactivate.borrow().wayland_protocol.syncing {
+                    shared_deactivate
+                        .borrow_mut()
+                        .wayland_protocol
+                        .push(WaylandProtocolAction::WindowSetDeactivate {
+                            object: object.0,
+                            id,
+                        });
+                }
             }
             Ok(QmlValue::Undefined)
         });
@@ -1100,15 +1383,16 @@ fn register_wm_projection_sync(engine: &mut Engine, reg: PlatformReg, wm: Object
     });
 }
 
-fn run_platform_flush(engine: &mut Engine, reg: &PlatformReg) {
-    // Idle inhibitors.
+fn run_platform_flush(engine: &mut Engine, shared: &SharedState, reg: &PlatformReg) {
+    ensure_platform_bridges(engine, shared, reg);
+    // Idle inhibitors, monitors, shortcut inhibitors and screencopy views.
     let ids = engine.object_ids();
     for id in &ids {
         match engine.type_name(*id) {
-            Some("IdleInhibitor") => { let _ = recompute_idle_inhibitor(engine, *id); }
-            Some("ShortcutInhibitor") => { let _ = recompute_shortcut_inhibitor(engine, *id); }
+            Some("IdleInhibitor") => { let _ = recompute_idle_inhibitor(engine, *id, shared, reg); }
+            Some("ShortcutInhibitor") => { let _ = recompute_shortcut_inhibitor(engine, *id, shared, reg); }
             Some("IdleMonitor") => {
-                let _ = recompute_idle_monitor(engine, *id);
+                let _ = recompute_idle_monitor(engine, *id, shared, reg);
             }
             Some("ScreencopyView") => {
                 // Keep hasContent/sourceSize accurate when source object geometry changes.
@@ -1128,9 +1412,13 @@ fn run_platform_flush(engine: &mut Engine, reg: &PlatformReg) {
                     }
                 }
             }
+            Some("GlobalShortcut") => {
+                sync_global_shortcut(engine, *id, shared);
+            }
             _ => {}
         }
     }
+    sync_text_input_focus(engine, shared, reg);
     // Focus grab windows destroyed cleanup.
     let mut state = reg.borrow_mut();
     for grab in state.grabs.values_mut() {
@@ -1141,7 +1429,237 @@ fn run_platform_flush(engine: &mut Engine, reg: &PlatformReg) {
     // wall time passed, leave to explicit tick/reset for deterministic tests.
 }
 
-fn recompute_idle_inhibitor(engine: &mut Engine, object: ObjectId) -> bool {
+fn ensure_platform_bridges(engine: &mut Engine, shared: &SharedState, reg: &PlatformReg) {
+    if reg.borrow().bridges_installed {
+        return;
+    }
+    let Some(QmlValue::Object(clipboard)) = engine.global_value("Clipboard") else {
+        return;
+    };
+    reg.borrow_mut().bridges_installed = true;
+    {
+        let shared = shared.clone();
+        engine.register_native_property_listener(clipboard, "text", move |engine, object, _n, value| {
+            if shared.borrow().wayland_protocol.syncing {
+                return;
+            }
+            let text = value.to_js_string();
+            let duplicate = {
+                let backend = shared.borrow();
+                backend.wayland_protocol.last_clipboard_action
+                    == Some((text.clone(), ClipboardSelection::Clipboard))
+            };
+            if duplicate {
+                return;
+            }
+            let mut backend = shared.borrow_mut();
+            backend.wayland_protocol.last_clipboard_action =
+                Some((text.clone(), ClipboardSelection::Clipboard));
+            backend.wayland_protocol.last_clipboard_text = text.clone();
+            let action = if text.is_empty() {
+                WaylandProtocolAction::ClipboardClear {
+                    selection: ClipboardSelection::Clipboard,
+                }
+            } else {
+                WaylandProtocolAction::ClipboardCopy {
+                    text: text.clone(),
+                    selection: ClipboardSelection::Clipboard,
+                }
+            };
+            backend.wayland_protocol.push(action);
+            let _ = (engine, object);
+        });
+    }
+    for prop in ["selectionText", "selection"] {
+        let shared = shared.clone();
+        engine.register_native_property_listener(clipboard, prop, move |engine, _object, name, value| {
+            if prop != "selectionText" && name != "selectionText" {
+                return;
+            }
+            if shared.borrow().wayland_protocol.syncing {
+                return;
+            }
+            let text = value.to_js_string();
+            let duplicate = {
+                let backend = shared.borrow();
+                backend.wayland_protocol.last_clipboard_action
+                    == Some((text.clone(), ClipboardSelection::Primary))
+            };
+            if duplicate {
+                return;
+            }
+            let mut backend = shared.borrow_mut();
+            backend.wayland_protocol.last_clipboard_action =
+                Some((text.clone(), ClipboardSelection::Primary));
+            backend.wayland_protocol.last_selection_text = text.clone();
+            let action = if text.is_empty() {
+                WaylandProtocolAction::ClipboardClear {
+                    selection: ClipboardSelection::Primary,
+                }
+            } else {
+                WaylandProtocolAction::ClipboardCopy {
+                    text: text.clone(),
+                    selection: ClipboardSelection::Primary,
+                }
+            };
+            backend.wayland_protocol.push(action);
+            let _ = engine;
+        });
+    }
+    if let Some(QmlValue::Object(history)) = engine.global_value("ClipboardHistory") {
+        let shared = shared.clone();
+        engine.register_native_property_listener(history, "count", move |_engine, _object, _n, value| {
+            if shared.borrow().wayland_protocol.syncing {
+                return;
+            }
+            let count = value.as_f64().unwrap_or(0.0).max(0.0) as usize;
+            let mut backend = shared.borrow_mut();
+            let previous = backend.wayland_protocol.last_history_count;
+            backend.wayland_protocol.last_history_count = count;
+            if count == 0 && previous > 0 {
+                backend
+                    .wayland_protocol
+                    .push(WaylandProtocolAction::ClipboardHistoryClear);
+            }
+        });
+    }
+}
+
+fn sync_text_input_focus(engine: &mut Engine, shared: &SharedState, reg: &PlatformReg) {
+    if shared.borrow().wayland_protocol.syncing {
+        return;
+    }
+    let focused = engine.object_ids().into_iter().find(|id| {
+        engine.type_name(*id) == Some("TextInput") && {
+            let active = bool_prop(engine, *id, "activeFocus");
+            let focus = bool_prop(engine, *id, "focus");
+            active || focus
+        }
+    });
+    let previous = reg.borrow().text_input_focused;
+    if focused == previous {
+        if let Some(id) = focused {
+            let text = text_prop(engine, id, "text");
+            let cursor = get_f64(engine, id, "cursorPosition").unwrap_or(0.0).max(0.0) as u32;
+            let anchor = get_f64(engine, id, "selectionStart").unwrap_or(cursor as f64).max(0.0) as u32;
+            let rect = [
+                get_f64(engine, id, "x").unwrap_or(0.0),
+                get_f64(engine, id, "y").unwrap_or(0.0),
+                get_f64(engine, id, "width").unwrap_or(0.0),
+                get_f64(engine, id, "height").unwrap_or(0.0),
+            ];
+            let current = (text.clone(), cursor, anchor, rect);
+            let changed = reg.borrow().text_input_state.as_ref() != Some(&current);
+            if changed {
+                reg.borrow_mut().text_input_state = Some(current);
+                shared
+                    .borrow_mut()
+                    .wayland_protocol
+                    .push(WaylandProtocolAction::TextInputUpdate {
+                        surrounding: Some(text),
+                        cursor,
+                        anchor,
+                        cursor_rect: Some(rect),
+                        hint: 0,
+                        purpose: 0,
+                    });
+            }
+        }
+        return;
+    }
+    if previous.is_some() {
+        shared
+            .borrow_mut()
+            .wayland_protocol
+            .push(WaylandProtocolAction::TextInputDisable);
+    }
+    if let Some(id) = focused {
+        let text = text_prop(engine, id, "text");
+        let cursor = get_f64(engine, id, "cursorPosition").unwrap_or(0.0).max(0.0) as u32;
+        let anchor = get_f64(engine, id, "selectionStart").unwrap_or(cursor as f64).max(0.0) as u32;
+        let rect = [
+            get_f64(engine, id, "x").unwrap_or(0.0),
+            get_f64(engine, id, "y").unwrap_or(0.0),
+            get_f64(engine, id, "width").unwrap_or(0.0),
+            get_f64(engine, id, "height").unwrap_or(0.0),
+        ];
+        reg.borrow_mut().text_input_state = Some((text.clone(), cursor, anchor, rect));
+        shared
+            .borrow_mut()
+            .wayland_protocol
+            .push(WaylandProtocolAction::TextInputEnable {
+                surrounding: Some(text),
+                cursor,
+                anchor,
+                cursor_rect: Some(rect),
+                hint: 0,
+                purpose: 0,
+            });
+    } else {
+        reg.borrow_mut().text_input_state = None;
+    }
+    reg.borrow_mut().text_input_focused = focused;
+}
+
+fn sync_global_shortcut(engine: &Engine, object: ObjectId, shared: &SharedState) {
+    let name = text_prop(engine, object, "name");
+    if name.is_empty() {
+        return;
+    }
+    let description = text_prop(engine, object, "description");
+    let trigger = text_prop(engine, object, "triggerDescription");
+    let pressed = bool_prop(engine, object, "pressed");
+    let appid = text_prop(engine, object, "appid");
+    let trigger = if trigger.is_empty() { appid } else { trigger };
+    let mut backend = shared.borrow_mut();
+    if backend.wayland_protocol.syncing {
+        backend
+            .wayland_protocol
+            .last_global_shortcuts
+            .insert(object.0, (name, description, trigger, pressed));
+        return;
+    }
+    let previous = backend
+        .wayland_protocol
+        .last_global_shortcuts
+        .get(&object.0)
+        .cloned();
+    let same = previous
+        .as_ref()
+        .is_some_and(|p| p.0 == name && p.1 == description && p.2 == trigger);
+    if same {
+        return;
+    }
+    if let Some((old_name, _, _, _)) = previous {
+        if old_name != name {
+            backend
+                .wayland_protocol
+                .push(WaylandProtocolAction::GlobalShortcutUnbind {
+                    object: object.0,
+                    name: old_name,
+                });
+        }
+    }
+    backend
+        .wayland_protocol
+        .last_global_shortcuts
+        .insert(object.0, (name.clone(), description.clone(), trigger.clone(), pressed));
+    backend
+        .wayland_protocol
+        .push(WaylandProtocolAction::GlobalShortcutBind {
+            object: object.0,
+            name,
+            description,
+            trigger,
+        });
+}
+
+fn recompute_idle_inhibitor(
+    engine: &mut Engine,
+    object: ObjectId,
+    shared: &SharedState,
+    reg: &PlatformReg,
+) -> bool {
     let enabled = bool_prop(engine, object, "enabled");
     let window = engine
         .get_property(object, "window")
@@ -1157,8 +1675,37 @@ fn recompute_idle_inhibitor(engine: &mut Engine, object: ObjectId) -> bool {
                 .unwrap_or(true)
         })
         .unwrap_or(false);
-    let active = enabled && window.is_some() && window_visible;
+    let base = enabled && window.is_some() && window_visible;
+    let forced = engine
+        .get_property(object, "__kani_forced_inhibiting")
+        .ok()
+        .and_then(|value| match value {
+            QmlValue::Bool(value) => Some(value),
+            _ => None,
+        });
+    let active = forced.map(|forced| forced && base).unwrap_or(base);
     let _ = set_if_changed(engine, object, "inhibiting", QmlValue::Bool(active));
+    let previous = reg.borrow().inhibitor_active.get(&object).copied();
+    if previous != Some(active) && (active || previous == Some(true)) {
+        reg.borrow_mut().inhibitor_active.insert(object, active);
+        if !shared.borrow().wayland_protocol.syncing {
+            let reason = engine
+                .get_property(object, "__kani_reason")
+                .ok()
+                .filter(|v| !v.is_nullish())
+                .map(|v| v.to_js_string())
+                .filter(|s| !s.is_empty());
+            shared
+                .borrow_mut()
+                .wayland_protocol
+                .push(WaylandProtocolAction::IdleInhibit {
+                    object: object.0,
+                    surface: window.map(|w| w.0),
+                    active,
+                    reason,
+                });
+        }
+    }
     active
 }
 
@@ -1173,16 +1720,46 @@ fn any_idle_inhibited(engine: &Engine) -> bool {
     })
 }
 
-fn recompute_idle_monitor(engine: &mut Engine, object: ObjectId) -> bool {
+fn recompute_idle_monitor(
+    engine: &mut Engine,
+    object: ObjectId,
+    shared: &SharedState,
+    reg: &PlatformReg,
+) -> bool {
     let enabled = bool_prop(engine, object, "enabled");
     let timeout = get_f64(engine, object, "timeout").unwrap_or(0.0);
+    let timeout_ms = timeout.max(0.0).round() as u64;
+    let desired = (timeout_ms, enabled);
+    let previous = reg.borrow().monitor_emitted.get(&object).copied();
+    if previous != Some(desired) && (enabled || timeout_ms > 0 || previous.is_some()) {
+        reg.borrow_mut().monitor_emitted.insert(object, desired);
+        if !shared.borrow().wayland_protocol.syncing {
+            shared
+                .borrow_mut()
+                .wayland_protocol
+                .push(WaylandProtocolAction::IdleMonitor {
+                    object: object.0,
+                    timeout_ms,
+                    enabled,
+                });
+        }
+    }
     let respect = engine
         .get_property(object, "respectInhibitors")
         .ok()
         .map(|v| v.is_truthy())
         .unwrap_or(true);
+    let forced = engine
+        .get_property(object, "__kani_forced_idle")
+        .ok()
+        .and_then(|value| match value {
+            QmlValue::Bool(value) => Some(value),
+            _ => None,
+        });
     let idle = if !enabled || timeout <= 0.0 {
         false
+    } else if let Some(forced) = forced {
+        forced
     } else if respect && any_idle_inhibited(engine) {
         false
     } else {
@@ -1207,7 +1784,12 @@ fn recompute_idle_monitor(engine: &mut Engine, object: ObjectId) -> bool {
     idle
 }
 
-fn recompute_shortcut_inhibitor(engine: &mut Engine, object: ObjectId) -> bool {
+fn recompute_shortcut_inhibitor(
+    engine: &mut Engine,
+    object: ObjectId,
+    shared: &SharedState,
+    reg: &PlatformReg,
+) -> bool {
     let enabled = bool_prop(engine, object, "enabled");
     let window = engine
         .get_property(object, "window")
@@ -1223,16 +1805,62 @@ fn recompute_shortcut_inhibitor(engine: &mut Engine, object: ObjectId) -> bool {
                 .unwrap_or(true)
         })
         .unwrap_or(false);
-    let active = enabled && window.is_some() && visible;
-    let previous = bool_prop(engine, object, "active");
+    let base = enabled && window.is_some() && visible;
+    let forced = engine
+        .get_property(object, "__kani_forced_active")
+        .ok()
+        .and_then(|value| match value {
+            QmlValue::Bool(value) => Some(value),
+            _ => None,
+        });
+    let active = forced.map(|forced| forced && base).unwrap_or(base);
+    let previous_prop = bool_prop(engine, object, "active");
     let changed = set_if_changed(engine, object, "active", QmlValue::Bool(active));
     if changed {
         let _ = engine.emit_signal(object, "activeChanged", Vec::new());
-        if previous && !active {
+        if previous_prop && !active {
             let _ = engine.emit_signal(object, "cancelled", Vec::new());
         }
     }
+    let previous = reg.borrow().shortcut_active.get(&object).copied();
+    if previous != Some(active) && (active || previous == Some(true)) {
+        reg.borrow_mut().shortcut_active.insert(object, active);
+        if !shared.borrow().wayland_protocol.syncing {
+            shared
+                .borrow_mut()
+                .wayland_protocol
+                .push(WaylandProtocolAction::ShortcutInhibit {
+                    object: object.0,
+                    surface: window.map(|w| w.0),
+                    active,
+                });
+        }
+    }
     active
+}
+
+fn text_prop(engine: &Engine, object: ObjectId, name: &str) -> String {
+    engine
+        .get_property(object, name)
+        .ok()
+        .map(|v| v.to_js_string())
+        .unwrap_or_default()
+}
+
+fn source_name(engine: &Engine, source: &QmlValue) -> Option<String> {
+    match source {
+        QmlValue::Map(map) => map
+            .get("name")
+            .map(QmlValue::to_js_string)
+            .filter(|name| !name.is_empty()),
+        QmlValue::Object(id) => engine
+            .get_property(*id, "name")
+            .ok()
+            .map(|v| v.to_js_string())
+            .filter(|name| !name.is_empty()),
+        QmlValue::String(text) => (!text.is_empty()).then(|| text.clone()),
+        _ => None,
+    }
 }
 
 fn source_size(engine: &Engine, source: &QmlValue) -> Option<(f64, f64)> {
