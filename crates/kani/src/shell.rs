@@ -17,10 +17,10 @@ use crate::instance;
 use crate::launch;
 use crate::log;
 use crate::scan;
-use kani_engine::{screens_from_env, ManifestSessionPlan, ObjectId, ShellRuntime};
+use kani_engine::{ManifestSessionPlan, ObjectId, ShellRuntime, screens_from_env};
 use kani_host::{
-    fallback_window_config, screens_from_outputs, HeadlessReport, HeadlessShell, ShellHost,
-    X11LiveController,
+    HeadlessReport, HeadlessShell, ShellHost, X11LiveController, fallback_window_config,
+    screens_from_outputs,
 };
 use kani_runtime::{AudioBackendConfig, AudioPlayerKind, QmlCacheConfig, RuntimeConfig};
 use kani_session::{PopupRequest, ScreenInfo, SessionPlan, WindowId};
@@ -765,7 +765,11 @@ fn run_wayland(
     let idle_cap = Duration::from_millis(100);
     let mut mtimes = shell_files_mtimes(root_file);
     let mut last_reload_check = Instant::now();
+    let mut frame_stats = kani_host::frame_stats::FrameStats::new();
+    let mut last_wait_outcome = String::new();
     loop {
+        frame_stats.on_tick();
+        let loop_start = Instant::now();
         if let Some(worker) = x11_live.as_mut() {
             let _ = worker.pump(runtime.runtime_mut());
         }
@@ -796,8 +800,10 @@ fn run_wayland(
         }
         let elapsed = last_tick.elapsed();
         last_tick = Instant::now();
+        let tick_start = Instant::now();
         runtime.tick(elapsed.as_secs_f64() * 1000.0);
         runtime.flush();
+        frame_stats.on_flush(tick_start.elapsed());
         {
             let actions = runtime.runtime_mut().wayland_take_actions();
             let _ = host.apply_runtime_protocol_actions(actions);
@@ -937,22 +943,25 @@ fn run_wayland(
             }
         }
 
-        // Present only windows whose presented revision/size is stale. The
-        // per-window check (not a global gate) also handles windows that
-        // became visible since the last change.
+        // Present only windows whose own revision/size is stale. A
+        // per-window revision means an animation/video update in one
+        // window no longer rebuilds or re-presents every other window.
+        // `window_scene` itself is cached per window, so a stale window
+        // whose visuals did not move still skips the bridge build.
         let _ = runtime.take_frame_dirty();
-        let revision = runtime.scene_revision();
         let records: Vec<_> = host.adapter().windows().cloned().collect();
         for record in records {
             if !record.visible || record.surface.is_none() {
                 continue;
             }
-            if host.is_scene_current(record.id, revision) {
-                continue;
-            }
             let Some(object) = window_objects.get(&record.id).copied() else {
                 continue;
             };
+            let window_revision = runtime.window_revision(object);
+            if host.is_scene_current(record.id, window_revision) {
+                frame_stats.on_present_skip();
+                continue;
+            }
             let (width, height) = host
                 .renderers()
                 .get(&record.id)
@@ -961,20 +970,40 @@ fn run_wayland(
                     let (width, height, _) = kani_host::window_render_size(&record, &screens);
                     (width, height)
                 });
-            let (scene, _diagnostics) =
-                runtime.window_scene(object, Some(width as f32), Some(height as f32));
+            let build_start = Instant::now();
+            let (built, reused) = {
+                let before = runtime.scene_cache_stats();
+                let (scene, _diagnostics) =
+                    runtime.window_scene(object, Some(width as f32), Some(height as f32));
+                let after = runtime.scene_cache_stats();
+                (scene, after.1 > before.1)
+            };
+            if reused {
+                frame_stats.on_scene_reuse();
+            } else {
+                frame_stats.on_scene_build(build_start.elapsed());
+            }
             if host.renderers().contains_key(&record.id) {
-                host.render_window_keyed(record.id, &scene, revision)
+                let render_start = Instant::now();
+                let presented = host
+                    .render_window_keyed(record.id, &built, window_revision)
                     .map_err(|err| err.to_string())?;
+                if presented {
+                    frame_stats.on_present(render_start.elapsed());
+                } else {
+                    frame_stats.on_present_skip();
+                }
             }
         }
         host.adapter_mut().flush().map_err(|err| err.to_string())?;
 
         // Block until the next meaningful wakeup instead of busy-looping:
         // Wayland events (input/frame callbacks, also picked up above),
-        // IPC wakeups, the earliest timer deadline, or the frame interval
-        // while animations are running. Idle shells sleep here.
-        let wait_timeout = match runtime.next_wakeup_deadline_ms() {
+        // IPC wakeups, the earliest timer/animation deadline, or the frame
+        // interval while animations are running. Idle shells sleep here.
+        // The engine deadline paces infinite animations at their natural
+        // cadence rather than forcing a 16ms tick for every window.
+        let wait_timeout = match runtime.next_frame_deadline_ms() {
             Some(0.0) => frame.saturating_sub(last_tick.elapsed()),
             Some(ms) => Duration::from_secs_f64(ms / 1000.0).min(idle_cap),
             None => idle_cap,
@@ -982,8 +1011,22 @@ fn run_wayland(
         if live_escape_or_closed(&host) {
             break;
         }
-        host.wait(Some(wait_timeout))
+        let wait_start = Instant::now();
+        let outcome = host
+            .wait(Some(wait_timeout))
             .map_err(|err| err.to_string())?;
+        let outcome_name = match outcome {
+            kani_host::HostWait::WaylandReady => "wayland",
+            kani_host::HostWait::Wakeup => "wakeup",
+            kani_host::HostWait::Timeout => "timeout",
+        };
+        if outcome_name != last_wait_outcome {
+            last_wait_outcome = outcome_name.to_string();
+        }
+        frame_stats.on_wait(outcome_name);
+        let _ = wait_start;
+        frame_stats.log_if_due();
+        let _ = loop_start;
     }
     for popup in popup_ids {
         let _ = host.adapter_mut().session_mut().close_popup(popup);
@@ -1067,7 +1110,9 @@ pub fn run_shell(cli: &Cli, config: PathBuf, started: Instant) -> i32 {
     });
     launch::apply_env(&pragmas);
     if pragmas.enable_webengine {
-        eprintln!("kani: pragma EnableQtWebEngineQuick is ignored (no Qt WebEngine in the pure-Rust engine)");
+        eprintln!(
+            "kani: pragma EnableQtWebEngineQuick is ignored (no Qt WebEngine in the pure-Rust engine)"
+        );
     }
     let shell_id = shell_id_for(&config, &pragmas);
 

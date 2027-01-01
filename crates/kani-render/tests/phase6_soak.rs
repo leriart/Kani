@@ -24,8 +24,11 @@ fn png_tile(index: usize) -> Vec<u8> {
         ])
     });
     let mut bytes = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
-        .expect("png encode");
+    img.write_to(
+        &mut std::io::Cursor::new(&mut bytes),
+        image::ImageFormat::Png,
+    )
+    .expect("png encode");
     bytes
 }
 
@@ -39,14 +42,15 @@ fn video_frame(cycle: usize) -> ImageData {
             rgba.push(255);
         }
     }
-    ImageData {
-        width: 16,
-        height: 16,
-        rgba,
-    }
+    ImageData::new(16, 16, rgba)
 }
 
-fn soak_scene() -> (Scene, kani_render::NodeId, kani_render::NodeId, kani_render::NodeId) {
+fn soak_scene() -> (
+    Scene,
+    kani_render::NodeId,
+    kani_render::NodeId,
+    kani_render::NodeId,
+) {
     let mut scene = Scene::new();
     let bg = scene.push_node(
         None,
@@ -97,13 +101,15 @@ fn soak_scene() -> (Scene, kani_render::NodeId, kani_render::NodeId, kani_render
     let shape = scene.push_node(
         None,
         NodeKind::Shape {
-            paths: vec![ShapePath::new([44.0, 10.0])
-                .line_to([72.0, 16.0])
-                .line_to([62.0, 30.0])
-                .close()
-                .fill(Color::rgb(244, 114, 182))
-                .stroke(Stroke::new(2.0, Color::rgb(251, 191, 36)))
-                .fill_rule(FillRule::NonZero)],
+            paths: vec![
+                ShapePath::new([44.0, 10.0])
+                    .line_to([72.0, 16.0])
+                    .line_to([62.0, 30.0])
+                    .close()
+                    .fill(Color::rgb(244, 114, 182))
+                    .stroke(Stroke::new(2.0, Color::rgb(251, 191, 36)))
+                    .fill_rule(FillRule::NonZero),
+            ],
         },
     );
     scene.set_translation(shape, 0.0, 0.0);
@@ -148,10 +154,7 @@ fn renderer_churn_soak_keeps_textures_vram_fds_and_layers_bounded() {
     let mut max_vram = 0u64;
     for cycle in 0..24usize {
         scene.set_video_frame(video, Some(video_frame(cycle)), cycle as u64 + 2);
-        let source = ImageSource::from_bytes(
-            format!("soak-tile-{cycle}"),
-            png_tile(cycle),
-        );
+        let source = ImageSource::from_bytes(format!("soak-tile-{cycle}"), png_tile(cycle));
         scene.set_image_source(churn, source);
         scene.set_translation(shape, (cycle % 3) as f32, 0.0);
         let stats = renderer.render(&scene).expect("soak render");
@@ -159,7 +162,11 @@ fn renderer_churn_soak_keeps_textures_vram_fds_and_layers_bounded() {
         assert!(stats.layers_recycled > 0 || cycle == 0);
         let stats = renderer.stats().clone();
         if cycle == 1 {
-            baseline = Some((stats.textures, stats.texture_bytes, stats.vram_estimate_bytes));
+            baseline = Some((
+                stats.textures,
+                stats.texture_bytes,
+                stats.vram_estimate_bytes,
+            ));
         }
         max_textures = max_textures.max(stats.textures);
         max_texture_bytes = max_texture_bytes.max(stats.texture_bytes);
@@ -187,10 +194,13 @@ fn renderer_churn_soak_keeps_textures_vram_fds_and_layers_bounded() {
     let stats = renderer.stats().clone();
     assert!(stats.video_frames_uploaded >= 24);
     assert!(stats.video_frames_skipped == 0);
-    assert!(renderer.cached_bytes() <= kani_render::gpu::DEFAULT_LAYER_POOL_MAX_BYTES
-        + kani_render::image::CacheBudget::default().max_bytes as u64
-        + 16 * 1024 * 1024
-        + 4 * 1024 * 1024);
+    assert!(
+        renderer.cached_bytes()
+            <= kani_render::gpu::DEFAULT_LAYER_POOL_MAX_BYTES
+                + kani_render::image::CacheBudget::default().max_bytes as u64
+                + 16 * 1024 * 1024
+                + 4 * 1024 * 1024
+    );
     // Hidden reclaim releases all GPU textures and pooled layers.
     renderer.on_hidden();
     let _ = renderer.render(&Scene::new());

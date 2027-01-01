@@ -15,7 +15,7 @@
 
 use crate::color::Color;
 use crate::scene::ImageSource;
-use crate::shape::{parse_svg_path, tessellate, LineCap, LineJoin, PathCommand, ShapePath, Stroke};
+use crate::shape::{LineCap, LineJoin, PathCommand, ShapePath, Stroke, parse_svg_path, tessellate};
 use image::AnimationDecoder;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -29,7 +29,42 @@ pub struct ImageData {
     pub width: u32,
     pub height: u32,
     /// Tightly packed RGBA8 pixels, `width * height * 4` bytes.
-    pub rgba: Vec<u8>,
+    ///
+    /// `Arc`-shared so scene builders can pass a decoded frame by
+    /// reference-count bump instead of copying megabytes of pixels on
+    /// every frame (a 1080p frame is ~8MB). Construct via
+    /// [`ImageData::new`] or `into()` from `Vec<u8>`; direct `Arc::new`
+    /// works too. Derefs to `[u8]` for reads.
+    pub rgba: Arc<[u8]>,
+}
+
+impl ImageData {
+    /// Wrap an owned pixel buffer without copying.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            rgba: Arc::from(rgba.into_boxed_slice()),
+        }
+    }
+
+    /// Shared pixel buffer (cheap clone — no pixel copy).
+    pub fn pixels(&self) -> Arc<[u8]> {
+        self.rgba.clone()
+    }
+}
+
+impl From<Vec<u8>> for ImageData {
+    /// Square/unknown-dimension convenience: use [`ImageData::new`] in
+    /// production paths; this exists so `rgba: vec![...].into()` in
+    /// literals keeps working with 0x0 dimensions overridden by callers.
+    fn from(rgba: Vec<u8>) -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            rgba: Arc::from(rgba.into_boxed_slice()),
+        }
+    }
 }
 
 impl fmt::Debug for ImageData {
@@ -146,8 +181,8 @@ pub fn decode_image_bytes_with_limits(
     if is_svg_bytes(bytes) {
         return decode_svg_bytes_with_limits(bytes, limits);
     }
-    let format = image::guess_format(bytes)
-        .map_err(|e| ImageError::new(format!("decode failed: {e}")))?;
+    let format =
+        image::guess_format(bytes).map_err(|e| ImageError::new(format!("decode failed: {e}")))?;
     let reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     let (width, height) = reader
         .into_dimensions()
@@ -155,9 +190,7 @@ pub fn decode_image_bytes_with_limits(
     if width == 0 || height == 0 {
         return Err(ImageError::new("decode failed: empty image dimensions"));
     }
-    if limits.max_dimension > 0
-        && (width > limits.max_dimension || height > limits.max_dimension)
-    {
+    if limits.max_dimension > 0 && (width > limits.max_dimension || height > limits.max_dimension) {
         return Err(ImageError::new(format!(
             "image dimensions {}x{} exceed max dimension {}",
             width, height, limits.max_dimension
@@ -176,27 +209,23 @@ pub fn decode_image_bytes_with_limits(
     if let Some((max_w, max_h)) = limits.downscale_max {
         let (max_w, max_h) = (max_w.max(1), max_h.max(1));
         if rgba.width() > max_w || rgba.height() > max_h {
-            let scale = (max_w as f64 / rgba.width() as f64)
-                .min(max_h as f64 / rgba.height() as f64);
+            let scale =
+                (max_w as f64 / rgba.width() as f64).min(max_h as f64 / rgba.height() as f64);
             let new_w = ((rgba.width() as f64 * scale).round() as u32).max(1);
             let new_h = ((rgba.height() as f64 * scale).round() as u32).max(1);
-            let resized = image::imageops::resize(
-                &rgba,
-                new_w,
-                new_h,
-                image::imageops::FilterType::Triangle,
-            );
+            let resized =
+                image::imageops::resize(&rgba, new_w, new_h, image::imageops::FilterType::Triangle);
             return Ok(ImageData {
                 width: new_w,
                 height: new_h,
-                rgba: resized.into_raw(),
+                rgba: Arc::from(resized.into_raw().into_boxed_slice()),
             });
         }
     }
     Ok(ImageData {
         width: rgba.width(),
         height: rgba.height(),
-        rgba: rgba.into_raw(),
+        rgba: Arc::from(rgba.into_raw().into_boxed_slice()),
     })
 }
 
@@ -455,7 +484,10 @@ impl ImageCache {
 
     /// Returns cached data for `source` or loads/decodes it and inserts it.
     /// The second tuple element is `true` on a cache hit.
-    pub fn load_source(&mut self, source: &ImageSource) -> Result<(Arc<ImageData>, bool), ImageError> {
+    pub fn load_source(
+        &mut self,
+        source: &ImageSource,
+    ) -> Result<(Arc<ImageData>, bool), ImageError> {
         let key = source.cache_key();
         if let Some(data) = self.get(&key) {
             return Ok((data, true));
@@ -640,8 +672,8 @@ pub fn decode_animation_bytes(
             h,
         ));
     }
-    let format = image::guess_format(bytes)
-        .map_err(|e| ImageError::new(format!("decode failed: {e}")))?;
+    let format =
+        image::guess_format(bytes).map_err(|e| ImageError::new(format!("decode failed: {e}")))?;
     let is_animated_format = matches!(
         format,
         image::ImageFormat::Gif | image::ImageFormat::Png | image::ImageFormat::WebP
@@ -706,9 +738,7 @@ fn check_svg_or_image_limits(
     if width == 0 || height == 0 {
         return Err(ImageError::new("decode failed: empty image dimensions"));
     }
-    if limits.max_dimension > 0
-        && (width > limits.max_dimension || height > limits.max_dimension)
-    {
+    if limits.max_dimension > 0 && (width > limits.max_dimension || height > limits.max_dimension) {
         return Err(ImageError::new(format!(
             "image dimensions {}x{} exceed max dimension {}",
             width, height, limits.max_dimension
@@ -756,13 +786,13 @@ fn decode_frame_iterator(
         let mut image = ImageData {
             width: w,
             height: h,
-            rgba: buffer.into_raw(),
+            rgba: Arc::from(buffer.into_raw().into_boxed_slice()),
         };
         if let Some((max_w, max_h)) = limits.downscale_max {
             let (max_w, max_h) = (max_w.max(1), max_h.max(1));
             if image.width > max_w || image.height > max_h {
-                let scale = (max_w as f64 / image.width as f64)
-                    .min(max_h as f64 / image.height as f64);
+                let scale =
+                    (max_w as f64 / image.width as f64).min(max_h as f64 / image.height as f64);
                 let nw = ((image.width as f64 * scale).round() as u32).max(1);
                 let nh = ((image.height as f64 * scale).round() as u32).max(1);
                 image = resize_rgba(&image, nw, nh)?;
@@ -801,18 +831,14 @@ pub fn resize_rgba(data: &ImageData, width: u32, height: u32) -> Result<ImageDat
     if width == data.width && height == data.height {
         return Ok(data.clone());
     }
-    let src = image::RgbaImage::from_raw(data.width, data.height, data.rgba.clone())
+    let src = image::RgbaImage::from_raw(data.width, data.height, data.rgba.to_vec())
         .ok_or_else(|| ImageError::new("invalid source RGBA buffer"))?;
-    let resized = image::imageops::resize(
-        &src,
-        width,
-        height,
-        image::imageops::FilterType::Triangle,
-    );
+    let resized =
+        image::imageops::resize(&src, width, height, image::imageops::FilterType::Triangle);
     Ok(ImageData {
         width,
         height,
-        rgba: resized.into_raw(),
+        rgba: Arc::from(resized.into_raw().into_boxed_slice()),
     })
 }
 
@@ -854,7 +880,7 @@ fn downsample_half(data: &ImageData) -> ImageData {
     ImageData {
         width: nw,
         height: nh,
-        rgba: out,
+        rgba: Arc::from(out.into_boxed_slice()),
     }
 }
 
@@ -874,8 +900,7 @@ pub fn decode_svg_bytes_with_limits(
     bytes: &[u8],
     limits: &ImageDecodeLimits,
 ) -> Result<ImageData, ImageError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| ImageError::new("SVG is not valid UTF-8"))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| ImageError::new("SVG is not valid UTF-8"))?;
     decode_svg_text(text, None, None, limits)
 }
 
@@ -885,8 +910,7 @@ pub fn decode_svg_bytes_with_size(
     width: u32,
     height: u32,
 ) -> Result<ImageData, ImageError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| ImageError::new("SVG is not valid UTF-8"))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| ImageError::new("SVG is not valid UTF-8"))?;
     let limits = ImageDecodeLimits {
         max_dimension: 0,
         max_pixels: 0,
@@ -959,7 +983,10 @@ fn parse_svg_attrs(body: &str) -> (String, HashMap<String, String>) {
 #[allow(dead_code)]
 fn svg_color(value: Option<&str>, fallback: Option<Color>) -> Option<Color> {
     let value = value?.trim();
-    if value.is_empty() || value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("transparent") {
+    if value.is_empty()
+        || value.eq_ignore_ascii_case("none")
+        || value.eq_ignore_ascii_case("transparent")
+    {
         return None;
     }
     if let Some(rest) = value.strip_prefix('#') {
@@ -1149,9 +1176,7 @@ fn parse_svg_mat(list: &str) -> SvgMat {
             "translate" if !nums.is_empty() => {
                 SvgMat::translate(nums[0], *nums.get(1).unwrap_or(&0.0))
             }
-            "scale" if !nums.is_empty() => {
-                SvgMat::scale(nums[0], *nums.get(1).unwrap_or(&nums[0]))
-            }
+            "scale" if !nums.is_empty() => SvgMat::scale(nums[0], *nums.get(1).unwrap_or(&nums[0])),
             "rotate" if !nums.is_empty() => {
                 let r = SvgMat::rotate(nums[0]);
                 if nums.len() >= 3 {
@@ -1211,7 +1236,11 @@ fn parse_svg_xml(text: &str) -> Result<SvgNode, ImageError> {
         if start > pos {
             let text_chunk = &text[pos..start];
             if !text_chunk.is_empty() {
-                push_child(&mut stack, &mut root, SvgChild::Text(text_chunk.to_string()));
+                push_child(
+                    &mut stack,
+                    &mut root,
+                    SvgChild::Text(text_chunk.to_string()),
+                );
             }
         }
         if text[start..].starts_with("<!--") {
@@ -1386,7 +1415,12 @@ fn parse_simple_selector(text: &str) -> Option<SimpleSelector> {
         if i == bytes.len() || matches!(bytes[i], b'#' | b'.' | b':') {
             let token = &s[token_start..i];
             if !token.is_empty() {
-                if first && !universal && sel.tag.is_none() && sel.id.is_none() && sel.classes.is_empty() {
+                if first
+                    && !universal
+                    && sel.tag.is_none()
+                    && sel.id.is_none()
+                    && sel.classes.is_empty()
+                {
                     sel.tag = Some(token.to_ascii_lowercase());
                 } else if !token.is_empty() {
                     // Additional bare token is not valid; ignore.
@@ -1632,13 +1666,17 @@ fn parse_svg_paint(value: &str, current_color: Color) -> SvgPaint {
             return SvgPaint::Ref(id.to_string());
         }
     }
-    parse_svg_color_attr(v).map(SvgPaint::Color).unwrap_or(SvgPaint::None)
+    parse_svg_color_attr(v)
+        .map(SvgPaint::Color)
+        .unwrap_or(SvgPaint::None)
 }
 
 fn parse_svg_color_attr(value: &str) -> Option<Color> {
     let v = value.trim();
     if v.starts_with('#') {
-        return Color::parse_css_hex(v).ok().or_else(|| Color::parse(v).ok());
+        return Color::parse_css_hex(v)
+            .ok()
+            .or_else(|| Color::parse(v).ok());
     }
     Color::parse(v).ok()
 }
@@ -1807,7 +1845,11 @@ fn apply_svg_decls(
                 } else if let Some(id) = value
                     .find("url(")
                     .and_then(|s| value[s + 4..].find(')').map(|e| &value[s + 4..s + 4 + e]))
-                    .and_then(|t| t.trim().trim_matches(|c| c == '\'' || c == '"').strip_prefix('#'))
+                    .and_then(|t| {
+                        t.trim()
+                            .trim_matches(|c| c == '\'' || c == '"')
+                            .strip_prefix('#')
+                    })
                 {
                     clip_path = Some(id.to_string());
                 }
@@ -1837,7 +1879,9 @@ fn apply_svg_decls(
             _ => {}
         }
     }
-    (opacity, display, visible, transform, clip_path, filter, mask)
+    (
+        opacity, display, visible, transform, clip_path, filter, mask,
+    )
 }
 
 fn compute_svg_style<'a>(
@@ -1847,7 +1891,15 @@ fn compute_svg_style<'a>(
     rules: &[CssRule],
     diagnostics: &mut Vec<String>,
     errors: &mut Vec<String>,
-) -> (SvgStyle, f32, bool, Option<SvgMat>, Option<String>, Option<String>, Option<String>) {
+) -> (
+    SvgStyle,
+    f32,
+    bool,
+    Option<SvgMat>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     let mut decls: Vec<(String, String)> = Vec::new();
     // Presentation attributes act like lowest-specificity declarations.
     for (key, value) in &node.attrs {
@@ -1878,7 +1930,6 @@ fn compute_svg_style<'a>(
                 | "color-interpolation-filters"
                 | "color"
         ) {
-            
             decls.push((key.clone(), value.clone()));
         }
     }
@@ -2037,7 +2088,9 @@ fn transform_gradient(g: &crate::color::Gradient, m: SvgMat) -> crate::color::Gr
                 n01 * n01 + n11 * n11,
             );
             let tr = aa + bb;
-            let disc = ((tr * 0.5) * (tr * 0.5) - (aa * bb - ab * ab)).max(0.0).sqrt();
+            let disc = ((tr * 0.5) * (tr * 0.5) - (aa * bb - ab * ab))
+                .max(0.0)
+                .sqrt();
             let maj = (tr * 0.5 + disc).max(1e-10).sqrt();
             let min = (tr * 0.5 - disc).max(1e-10).sqrt();
             let angle_deg = if ab.abs() > 1e-12 || (aa - bb).abs() > 1e-12 {
@@ -2059,7 +2112,7 @@ fn transform_gradient(g: &crate::color::Gradient, m: SvgMat) -> crate::color::Gr
                 ellipse: dev_ellipse,
                 focal_radius: min * focal_radius.abs(),
             }
-        },
+        }
     }
 }
 
@@ -2091,7 +2144,9 @@ fn parse_gradient_stops(
 ) -> Vec<crate::color::GradientStop> {
     let mut stops = Vec::new();
     for child in &node.children {
-        let SvgChild::Element(el) = child else { continue };
+        let SvgChild::Element(el) = child else {
+            continue;
+        };
         if el.name != "stop" {
             continue;
         }
@@ -2141,14 +2196,12 @@ fn parse_gradient_stops(
             .get("offset")
             .and_then(|v| parse_svg_length(v, 1.0))
             .or_else(|| {
-                el.attrs
-                    .get("style")
-                    .and_then(|s| {
-                        parse_decl_list(s)
-                            .into_iter()
-                            .find(|(k, _)| k == "offset")
-                            .and_then(|(_, v)| parse_svg_length(&v, 1.0))
-                    })
+                el.attrs.get("style").and_then(|s| {
+                    parse_decl_list(s)
+                        .into_iter()
+                        .find(|(k, _)| k == "offset")
+                        .and_then(|(_, v)| parse_svg_length(&v, 1.0))
+                })
             })
             .unwrap_or(0.0)
             .clamp(0.0, 1.0);
@@ -2200,12 +2253,26 @@ fn resolve_gradient<'a>(
     let object_bbox = !units.eq_ignore_ascii_case("userSpaceOnUse");
     let len = |val: Option<&String>, default: f32, bbox_ref: f32| -> f32 {
         match val {
-            Some(v) => parse_svg_length(v, if object_bbox { 1.0 } else { bbox_ref }).unwrap_or(default),
+            Some(v) => {
+                parse_svg_length(v, if object_bbox { 1.0 } else { bbox_ref }).unwrap_or(default)
+            }
             None => default,
         }
     };
-    let map_x = |x: f32| if object_bbox { bbox[0] + x * bbox[2] } else { x };
-    let map_y = |y: f32| if object_bbox { bbox[1] + y * bbox[3] } else { y };
+    let map_x = |x: f32| {
+        if object_bbox {
+            bbox[0] + x * bbox[2]
+        } else {
+            x
+        }
+    };
+    let map_y = |y: f32| {
+        if object_bbox {
+            bbox[1] + y * bbox[3]
+        } else {
+            y
+        }
+    };
     let grad_mat = attrs
         .get("gradienttransform")
         .map(|v| parse_svg_mat(v))
@@ -2220,7 +2287,11 @@ fn resolve_gradient<'a>(
         let center0 = [map_x(cx), map_y(cy)];
         let focal0 = [map_x(fx), map_y(fy)];
         let radius0 = if object_bbox { r * bbox[2] } else { r };
-        let fr0 = if object_bbox { fr_raw * bbox[2] } else { fr_raw };
+        let fr0 = if object_bbox {
+            fr_raw * bbox[2]
+        } else {
+            fr_raw
+        };
         let fr = fr0.min(radius0.abs());
         let focal_clamped = {
             let dx = focal0[0] - center0[0];
@@ -2242,7 +2313,9 @@ fn resolve_gradient<'a>(
                 grad_mat.c * grad_mat.c + grad_mat.d * grad_mat.d,
             );
             let tr = aa + bb;
-            let disc = ((tr * 0.5) * (tr * 0.5) - (aa * bb - ab * ab)).max(0.0).sqrt();
+            let disc = ((tr * 0.5) * (tr * 0.5) - (aa * bb - ab * ab))
+                .max(0.0)
+                .sqrt();
             let maj = (tr * 0.5 + disc).max(1e-10).sqrt();
             let min = (tr * 0.5 - disc).max(1e-10).sqrt();
             let angle = if ab.abs() > 1e-12 || (aa - bb).abs() > 1e-12 {
@@ -2556,10 +2629,23 @@ fn clip_contours(
     if depth > 8 {
         return contours;
     }
-    let Some(node) = ids.get(id) else { return contours };
+    let Some(node) = ids.get(id) else {
+        return contours;
+    };
     let mut style = SvgStyle::default();
     let mut stack: Vec<SvgStyle> = Vec::new();
-    collect_clip_node(node, ctm, ids, rules, &mut style, &mut contours, &mut stack, diagnostics, errors, depth);
+    collect_clip_node(
+        node,
+        ctm,
+        ids,
+        rules,
+        &mut style,
+        &mut contours,
+        &mut stack,
+        diagnostics,
+        errors,
+        depth,
+    );
     contours
 }
 
@@ -2579,7 +2665,11 @@ fn collect_clip_node(
     if depth > 16 {
         return;
     }
-    let mut decls: Vec<(String, String)> = node.attrs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut decls: Vec<(String, String)> = node
+        .attrs
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let mut matched: Vec<&CssRule> = rules
         .iter()
         .filter(|r| r.parts.len() == 1 && simple_selector_matches(node, &r.parts[0]))
@@ -2603,21 +2693,49 @@ fn collect_clip_node(
             for child in &node.children {
                 if let SvgChild::Element(el) = child {
                     let mut st = child_parent.clone();
-                    collect_clip_node(el, ctm, ids, rules, &mut st, contours, style_stack, diagnostics, errors, depth + 1);
+                    collect_clip_node(
+                        el,
+                        ctm,
+                        ids,
+                        rules,
+                        &mut st,
+                        contours,
+                        style_stack,
+                        diagnostics,
+                        errors,
+                        depth + 1,
+                    );
                 }
             }
             let _ = &mut child_parent;
             style_stack.pop();
         }
         "use" => {
-            if let Some(href) = node.attrs.get("href").or_else(|| node.attrs.get("xlink:href")) {
+            if let Some(href) = node
+                .attrs
+                .get("href")
+                .or_else(|| node.attrs.get("xlink:href"))
+            {
                 if let Some(id) = href.trim().strip_prefix('#') {
                     if let Some(target) = ids.get(id) {
-                        let x = parse_svg_number(node.attrs.get("x").map(String::as_str)).unwrap_or(0.0);
-                        let y = parse_svg_number(node.attrs.get("y").map(String::as_str)).unwrap_or(0.0);
+                        let x = parse_svg_number(node.attrs.get("x").map(String::as_str))
+                            .unwrap_or(0.0);
+                        let y = parse_svg_number(node.attrs.get("y").map(String::as_str))
+                            .unwrap_or(0.0);
                         let ctm = ctm.pre_concat(SvgMat::translate(x, y));
                         let mut st = style.clone();
-                        collect_clip_node(target, ctm, ids, rules, &mut st, contours, style_stack, diagnostics, errors, depth + 1);
+                        collect_clip_node(
+                            target,
+                            ctm,
+                            ids,
+                            rules,
+                            &mut st,
+                            contours,
+                            style_stack,
+                            diagnostics,
+                            errors,
+                            depth + 1,
+                        );
                     }
                 }
             }
@@ -2636,7 +2754,18 @@ fn collect_clip_node(
             for child in &node.children {
                 if let SvgChild::Element(el) = child {
                     let mut st = style.clone();
-                    collect_clip_node(el, ctm, ids, rules, &mut st, contours, style_stack, diagnostics, errors, depth + 1);
+                    collect_clip_node(
+                        el,
+                        ctm,
+                        ids,
+                        rules,
+                        &mut st,
+                        contours,
+                        style_stack,
+                        diagnostics,
+                        errors,
+                        depth + 1,
+                    );
                 }
             }
         }
@@ -2792,7 +2921,10 @@ fn render_svg_text(
         "end" => -layout.width,
         _ => 0.0,
     };
-    let ascent = layout.metrics.map(|m| m.ascent).unwrap_or(style.font_size * 0.8);
+    let ascent = layout
+        .metrics
+        .map(|m| m.ascent)
+        .unwrap_or(style.font_size * 0.8);
     let paint = resolve_paint(
         fill_paint,
         bbox,
@@ -2927,7 +3059,10 @@ fn render_svg_text(
                 let v00 = g(ix, iy);
                 let v10 = g((ix + 1).min(bitmap.width - 1), iy);
                 let v01 = g(ix, (iy + 1).min(bitmap.height - 1));
-                let v11 = g((ix + 1).min(bitmap.width - 1), (iy + 1).min(bitmap.height - 1));
+                let v11 = g(
+                    (ix + 1).min(bitmap.width - 1),
+                    (iy + 1).min(bitmap.height - 1),
+                );
                 v00 * (1.0 - fx) * (1.0 - fy)
                     + v10 * fx * (1.0 - fy)
                     + v01 * (1.0 - fx) * fy
@@ -3145,9 +3280,8 @@ fn rasterize_triangle_clipped(
                     }
                     inside += 1;
                     for i in 0..4 {
-                        color[i] += tri[0].color[i] * w0
-                            + tri[1].color[i] * w1
-                            + tri[2].color[i] * w2;
+                        color[i] +=
+                            tri[0].color[i] * w0 + tri[1].color[i] * w1 + tri[2].color[i] * w2;
                     }
                 }
             }
@@ -3256,16 +3390,14 @@ fn decode_svg_text_internal(
         root_mask,
     ) = compute_svg_style(&root, &defaults, &[], &rules, &mut diagnostics, &mut errors);
     if root_filter.is_some() || root_mask.is_some() {
-        diagnostics.push(
-            "SVG filter/mask on the root <svg> element is not applied".to_string(),
-        );
+        diagnostics.push("SVG filter/mask on the root <svg> element is not applied".to_string());
     }
     if root_hidden {
         return Ok((
             ImageData {
                 width: out_w,
                 height: out_h,
-                rgba,
+                rgba: Arc::from(rgba.into_boxed_slice()),
             },
             diagnostics,
             errors,
@@ -3274,7 +3406,15 @@ fn decode_svg_text_internal(
     let root_ctm = root_ctm.pre_concat(root_transform.unwrap_or(SvgMat::IDENTITY));
     let mut clip = ClipMask::full(out_w, out_h);
     if let Some(clip_id) = root_clip_path {
-        let contours = clip_contours(&clip_id, root_ctm, &ids, &rules, &mut diagnostics, &mut errors, 0);
+        let contours = clip_contours(
+            &clip_id,
+            root_ctm,
+            &ids,
+            &rules,
+            &mut diagnostics,
+            &mut errors,
+            0,
+        );
         clip = build_clip_mask(out_w, out_h, &contours, Some(&clip));
     }
     let mut ancestors: Vec<&SvgNode> = vec![&root];
@@ -3309,7 +3449,7 @@ fn decode_svg_text_internal(
         ImageData {
             width: out_w,
             height: out_h,
-            rgba,
+            rgba: Arc::from(rgba.into_boxed_slice()),
         },
         diagnostics,
         errors,
@@ -3432,7 +3572,19 @@ fn render_svg_node_inner<'a>(
     if depth > 64 {
         return;
     }
-    if matches!(node.name.as_str(), "defs" | "style" | "title" | "desc" | "metadata" | "linearGradient" | "radialGradient" | "clipPath" | "filter" | "script") {
+    if matches!(
+        node.name.as_str(),
+        "defs"
+            | "style"
+            | "title"
+            | "desc"
+            | "metadata"
+            | "linearGradient"
+            | "radialGradient"
+            | "clipPath"
+            | "filter"
+            | "script"
+    ) {
         return;
     }
     if node.name == "svg" && depth > 0 {
@@ -3486,9 +3638,8 @@ fn render_svg_node_inner<'a>(
         let (new_style, local_op, hidden, transform, clip_path, nested_filter, nested_mask) =
             compute_svg_style(node, &style, ancestors, rules, diagnostics, errors);
         if nested_filter.is_some() || nested_mask.is_some() {
-            diagnostics.push(
-                "SVG filter/mask on a nested <svg> element is not applied".to_string(),
-            );
+            diagnostics
+                .push("SVG filter/mask on a nested <svg> element is not applied".to_string());
         }
         style = new_style;
         if hidden {
@@ -3596,7 +3747,11 @@ fn render_svg_node_inner<'a>(
             ancestors.pop();
         }
         "use" => {
-            let Some(href) = node.attrs.get("href").or_else(|| node.attrs.get("xlink:href")) else {
+            let Some(href) = node
+                .attrs
+                .get("href")
+                .or_else(|| node.attrs.get("xlink:href"))
+            else {
                 return;
             };
             let Some(id) = href.trim().strip_prefix('#') else {
@@ -3613,11 +3768,7 @@ fn render_svg_node_inner<'a>(
             if target.name == "symbol" {
                 let uw = parse_svg_number(node.attrs.get("width").map(String::as_str));
                 let uh = parse_svg_number(node.attrs.get("height").map(String::as_str));
-                if let (Some(vb), Some(uw), Some(uh)) = (
-                    target.attrs.get("viewbox"),
-                    uw,
-                    uh,
-                ) {
+                if let (Some(vb), Some(uw), Some(uh)) = (target.attrs.get("viewbox"), uw, uh) {
                     let nums: Vec<f32> = vb
                         .split(|c: char| c.is_whitespace() || c == ',')
                         .filter_map(|s| s.parse::<f32>().ok())
@@ -3723,7 +3874,9 @@ fn render_svg_node_inner<'a>(
             );
         }
         "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "path" => {
-            let Some(path) = node_shape_path(node) else { return };
+            let Some(path) = node_shape_path(node) else {
+                return;
+            };
             let local_bbox = shape_bbox(&path).unwrap_or([0.0, 0.0, 1.0, 1.0]);
             let transformed = transform_shape_path_full(&path, node_ctm);
             let transformed = {
@@ -3751,15 +3904,7 @@ fn render_svg_node_inner<'a>(
                 .into_iter()
                 .map(|c| c.points)
                 .collect();
-            rasterize_svg_fill(
-                rgba,
-                width,
-                height,
-                &contours,
-                style.fill_rule,
-                &fill,
-                clip,
-            );
+            rasterize_svg_fill(rgba, width, height, &contours, style.fill_rule, &fill, clip);
             let stroke = resolve_paint(
                 &style.stroke,
                 local_bbox,
@@ -3777,10 +3922,8 @@ fn render_svg_node_inner<'a>(
                     ResolvedPaint::Gradient(g) => g.sample(0.0),
                     ResolvedPaint::None => Color::TRANSPARENT,
                 };
-                let mut st = Stroke::new(
-                    style.stroke_width * node_ctm.scale_factor(),
-                    stroke_color,
-                );
+                let mut st =
+                    Stroke::new(style.stroke_width * node_ctm.scale_factor(), stroke_color);
                 st.cap = style.linecap;
                 st.join = style.linejoin;
                 let mut stroke_path = transformed;
@@ -3832,7 +3975,6 @@ fn render_svg_node_inner<'a>(
     }
 }
 
-
 /// Renders `node` (its own filter/mask already resolved by the caller)
 /// into a full-canvas transparent buffer, applies the filter chain and
 /// mask, then composites the result over `rgba` with the node clip +
@@ -3883,13 +4025,20 @@ fn render_svg_node_offscreen<'a>(
     let mut src = ImageData {
         width,
         height,
-        rgba: off,
+        rgba: Arc::from(off.into_boxed_slice()),
     };
     // Filter region (device space).
     let mut region_clip: Option<ClipMask> = None;
     if let Some(fid) = filter_id {
         match apply_svg_filter(
-            fid, &mut src, node, eff_style, eff_ctm, ids, diagnostics, errors,
+            fid,
+            &mut src,
+            node,
+            eff_style,
+            eff_ctm,
+            ids,
+            diagnostics,
+            errors,
         ) {
             Some(region) => region_clip = Some(region),
             None => return, // unsupported: element renders nothing
@@ -3909,7 +4058,11 @@ fn render_svg_node_offscreen<'a>(
             diagnostics,
             errors,
         );
-        scale_alpha(&mut src.rgba, &cov.coverage);
+        {
+            let mut px = src.rgba.to_vec();
+            scale_alpha(&mut px, &cov.coverage);
+            src.rgba = Arc::from(px.into_boxed_slice());
+        }
     }
     let _ = bbox;
     let full = ClipMask::full(width, height);
@@ -4050,14 +4203,8 @@ fn build_mask_coverage(
     // The mask content uses the mask element's own presentation style as
     // base, inheriting from the masked node's style is not per spec; use
     // defaults plus mask node's computed style.
-    let (mask_style, _, _, _, _, _, _) = compute_svg_style(
-        mnode,
-        &base_style,
-        &anc,
-        rules,
-        diagnostics,
-        errors,
-    );
+    let (mask_style, _, _, _, _, _, _) =
+        compute_svg_style(mnode, &base_style, &anc, rules, diagnostics, errors);
     anc.push(mnode);
     for child in &mnode.children {
         if let SvgChild::Element(el) = child {
@@ -4084,10 +4231,18 @@ fn build_mask_coverage(
     let mut cov = ClipMask::from_alpha(width, height, &off, luminance);
     // Tile (mask region) clipping: outside => 0.
     let (tx, ty, tw, th) = if mask_units.eq_ignore_ascii_case("userSpaceOnUse") {
-        let x = attr("x").and_then(|v| parse_svg_number(Some(v))).unwrap_or(-10.0);
-        let y = attr("y").and_then(|v| parse_svg_number(Some(v))).unwrap_or(-10.0);
-        let w = attr("width").and_then(|v| parse_svg_length(v, 1.0)).unwrap_or(12.0);
-        let h = attr("height").and_then(|v| parse_svg_length(v, 1.0)).unwrap_or(12.0);
+        let x = attr("x")
+            .and_then(|v| parse_svg_number(Some(v)))
+            .unwrap_or(-10.0);
+        let y = attr("y")
+            .and_then(|v| parse_svg_number(Some(v)))
+            .unwrap_or(-10.0);
+        let w = attr("width")
+            .and_then(|v| parse_svg_length(v, 1.0))
+            .unwrap_or(12.0);
+        let h = attr("height")
+            .and_then(|v| parse_svg_length(v, 1.0))
+            .unwrap_or(12.0);
         // Values may be percentages handled by parse_svg_length with ref 1;
         // recompute properly below.
         let _ = (x, y, w, h);
@@ -4103,7 +4258,12 @@ fn build_mask_coverage(
         node_ctm.point([tx + tw, ty + th]),
         node_ctm.point([tx, ty + th]),
     ];
-    let (mut minx, mut miny, mut maxx, mut maxy) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let (mut minx, mut miny, mut maxx, mut maxy) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
     for c in corners {
         minx = minx.min(c[0]);
         miny = miny.min(c[1]);
@@ -4135,7 +4295,11 @@ fn parse_mask_rect(
         match get(k) {
             Some(v) => {
                 if let Some(p) = v.trim().strip_suffix('%') {
-                    p.trim().parse::<f32>().ok().map(|n| n / 100.0).unwrap_or(def)
+                    p.trim()
+                        .parse::<f32>()
+                        .ok()
+                        .map(|n| n / 100.0)
+                        .unwrap_or(def)
                 } else {
                     v.trim().parse::<f32>().unwrap_or(def)
                 }
@@ -4158,16 +4322,17 @@ fn parse_mask_rect(
                 .and_then(|s| parse_svg_number(Some(s)))
                 .unwrap_or(def)
         };
-        (v("x", -10.0), v("y", -10.0), v("width", 12.0).max(0.0), v("height", 12.0).max(0.0))
+        (
+            v("x", -10.0),
+            v("y", -10.0),
+            v("width", 12.0).max(0.0),
+            v("height", 12.0).max(0.0),
+        )
     }
 }
 
 fn mask_bbox(node: &SvgNode, _node_ctm: SvgMat) -> [f32; 4] {
-    fn accum(
-        node: &SvgNode,
-        acc: &mut Option<[f32; 4]>,
-        depth: usize,
-    ) {
+    fn accum(node: &SvgNode, acc: &mut Option<[f32; 4]>, depth: usize) {
         if depth > 16 {
             return;
         }
@@ -4281,7 +4446,12 @@ fn apply_svg_filter(
         node_ctm.point([rx + rw, ry + rh]),
         node_ctm.point([rx, ry + rh]),
     ];
-    let (mut minx, mut miny, mut maxx, mut maxy) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let (mut minx, mut miny, mut maxx, mut maxy) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
     for c in corners {
         minx = minx.min(c[0]);
         miny = miny.min(c[1]);
@@ -4313,7 +4483,9 @@ fn apply_svg_filter(
     let mut last: Vec<[f32; 4]> = source.clone();
     let mut unsupported = false;
     for child in &fnode.children {
-        let SvgChild::Element(prim) = child else { continue };
+        let SvgChild::Element(prim) = child else {
+            continue;
+        };
         let name = prim.name.to_ascii_lowercase();
         let in_ref = prim.attrs.get("in").cloned();
         let in2_ref = prim.attrs.get("in2").cloned();
@@ -4345,7 +4517,14 @@ fn apply_svg_filter(
                     .get("edgemode")
                     .map(|s| s.to_ascii_lowercase())
                     .unwrap_or_else(|| "duplicate".to_string());
-                gaussian_blur(&input, width, height, sx * prim_scale, sy * prim_scale, &edge)
+                gaussian_blur(
+                    &input,
+                    width,
+                    height,
+                    sx * prim_scale,
+                    sy * prim_scale,
+                    &edge,
+                )
             }
             "feoffset" => {
                 let dx = prim
@@ -4358,7 +4537,13 @@ fn apply_svg_filter(
                     .get("dy")
                     .and_then(|v| parse_svg_number(Some(v)))
                     .unwrap_or(0.0);
-                fe_offset(&input, width, height, (dx * prim_scale).round() as i64, (dy * prim_scale).round() as i64)
+                fe_offset(
+                    &input,
+                    width,
+                    height,
+                    (dx * prim_scale).round() as i64,
+                    (dy * prim_scale).round() as i64,
+                )
             }
             "feflood" => {
                 let color = prim
@@ -4375,9 +4560,7 @@ fn apply_svg_filter(
                 let c = color.with_alpha(opacity);
                 vec![premult(c); npix]
             }
-            "fecolormatrix" => {
-                fe_color_matrix(&input, &prim.attrs, interp)
-            }
+            "fecolormatrix" => fe_color_matrix(&input, &prim.attrs, interp),
             "fecomponenttransfer" => fe_component_transfer(&input, prim, interp),
             "fecomposite" => {
                 let input2 = match get_in(&results, &in2_ref, &last) {
@@ -4430,15 +4613,22 @@ fn apply_svg_filter(
                     .map(|s| s.to_ascii_lowercase())
                     .unwrap_or_else(|| "dilate".to_string());
                 let (rx2, ry2) = parse_radius(&prim.attrs);
-                fe_morphology(&input, width, height, rx2 * prim_scale, ry2 * prim_scale, &op)
+                fe_morphology(
+                    &input,
+                    width,
+                    height,
+                    rx2 * prim_scale,
+                    ry2 * prim_scale,
+                    &op,
+                )
             }
             "feimage" => {
                 diagnostics.push("SVG feImage is not supported".to_string());
                 unsupported = true;
                 blank.clone()
             }
-            "feturbulence" | "fedisplacementmap" | "fediffuselighting"
-            | "fespecularlighting" | "feconvolvematrix" | "feforeignobject" => {
+            "feturbulence" | "fedisplacementmap" | "fediffuselighting" | "fespecularlighting"
+            | "feconvolvematrix" | "feforeignobject" => {
                 let msg = format!("SVG filter primitive <{name}> is not supported");
                 diagnostics.push(msg.clone());
                 errors.push(msg);
@@ -4460,32 +4650,36 @@ fn apply_svg_filter(
         return None;
     }
     // Encode back, clip to region.
-    encode_premult(&last, &mut src.rgba);
+    {
+        let mut px = src.rgba.to_vec();
+        encode_premult(&last, &mut px);
+        src.rgba = Arc::from(px.into_boxed_slice());
+    }
     let mut region = ClipMask::empty(width, height);
     for y in 0..height {
         for x in 0..width {
-            let in_region = (x as i64) >= dx0
-                && (x as i64) < dx1
-                && (y as i64) >= dy0
-                && (y as i64) < dy1;
+            let in_region =
+                (x as i64) >= dx0 && (x as i64) < dx1 && (y as i64) >= dy0 && (y as i64) < dy1;
             region.coverage[(y * width + x) as usize] = if in_region { 1.0 } else { 0.0 };
         }
     }
     // Zero pixels outside the region in src (composite step also clips).
-    for y in 0..height {
-        for x in 0..width {
-            let in_region = (x as i64) >= dx0
-                && (x as i64) < dx1
-                && (y as i64) >= dy0
-                && (y as i64) < dy1;
-            if !in_region {
-                let i = ((y * width + x) * 4) as usize;
-                src.rgba[i] = 0;
-                src.rgba[i + 1] = 0;
-                src.rgba[i + 2] = 0;
-                src.rgba[i + 3] = 0;
+    {
+        let mut px = src.rgba.to_vec();
+        for y in 0..height {
+            for x in 0..width {
+                let in_region =
+                    (x as i64) >= dx0 && (x as i64) < dx1 && (y as i64) >= dy0 && (y as i64) < dy1;
+                if !in_region {
+                    let i = ((y * width + x) * 4) as usize;
+                    px[i] = 0;
+                    px[i + 1] = 0;
+                    px[i + 2] = 0;
+                    px[i + 3] = 0;
+                }
             }
         }
+        src.rgba = Arc::from(px.into_boxed_slice());
     }
     let _ = &source;
     Some(region)
@@ -4519,7 +4713,12 @@ fn filter_region(fnode: &SvgNode, node: &SvgNode) -> (f32, f32, f32, f32) {
         )
     } else {
         let bb = mask_bbox(node, SvgMat::IDENTITY);
-        let (x, y, w, h) = (get("x", -0.1), get("y", -0.1), get("width", 1.2), get("height", 1.2));
+        let (x, y, w, h) = (
+            get("x", -0.1),
+            get("y", -0.1),
+            get("width", 1.2),
+            get("height", 1.2),
+        );
         (
             bb[0] + x * bb[2],
             bb[1] + y * bb[3],
@@ -4599,7 +4798,12 @@ fn encode_premult(src: &[Px], dst: &mut [u8]) {
 fn premult_over(s: Px, d: Px) -> Px {
     let sa = s[3];
     let inv = 1.0 - sa;
-    [s[0] + d[0] * inv, s[1] + d[1] * inv, s[2] + d[2] * inv, sa + d[3] * inv]
+    [
+        s[0] + d[0] * inv,
+        s[1] + d[1] * inv,
+        s[2] + d[2] * inv,
+        sa + d[3] * inv,
+    ]
 }
 
 fn gaussian_blur(src: &[Px], w: u32, h: u32, sx: f32, sy: f32, edge: &str) -> Vec<Px> {
@@ -4657,7 +4861,11 @@ fn blur_axis(src: &[Px], w: u32, h: u32, sigma: f32, horizontal: bool, edge: &st
             let mut acc = [0.0f32; 4];
             for (ki, k) in kern.iter().enumerate() {
                 let off = ki as i64 - radius;
-                let (sx, sy) = if horizontal { (x + off, y) } else { (x, y + off) };
+                let (sx, sy) = if horizontal {
+                    (x + off, y)
+                } else {
+                    (x, y + off)
+                };
                 let p = sample(sx, sy, src);
                 for c in 0..4 {
                     acc[c] += p[c] * k;
@@ -4733,7 +4941,10 @@ fn mat20(m: &[f32]) -> [f32; 20] {
 }
 
 fn fe_color_matrix(src: &[Px], attrs: &HashMap<String, String>, interp: FilterInterp) -> Vec<Px> {
-    let ty = attrs.get("type").map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "matrix".to_string());
+    let ty = attrs
+        .get("type")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "matrix".to_string());
     let vals: Vec<f32> = attrs
         .get("values")
         .map(|v| {
@@ -4750,28 +4961,58 @@ fn fe_color_matrix(src: &[Px], attrs: &HashMap<String, String>, interp: FilterIn
         "saturate" => {
             let s = vals.first().copied().unwrap_or(1.0);
             m = [
-                0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0,
-                0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0,
-                0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0,
-                0.0, 0.0, 0.0, 1.0, 0.0,
+                0.213 + 0.787 * s,
+                0.715 - 0.715 * s,
+                0.072 - 0.072 * s,
+                0.0,
+                0.0,
+                0.213 - 0.213 * s,
+                0.715 + 0.285 * s,
+                0.072 - 0.072 * s,
+                0.0,
+                0.0,
+                0.213 - 0.213 * s,
+                0.715 - 0.715 * s,
+                0.072 + 0.928 * s,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
             ];
         }
         "huerotate" => {
             let a = vals.first().copied().unwrap_or(0.0).to_radians();
             let (sin, cos) = a.sin_cos();
             m = [
-                0.213 + cos * 0.787 - sin * 0.213, 0.715 - cos * 0.715 - sin * 0.715, 0.072 - cos * 0.072 + sin * 0.928, 0.0, 0.0,
-                0.213 - cos * 0.213 + sin * 0.143, 0.715 + cos * 0.285 + sin * 0.140, 0.072 - cos * 0.072 - sin * 0.283, 0.0, 0.0,
-                0.213 - cos * 0.213 - sin * 0.787, 0.715 - cos * 0.715 + sin * 0.715, 0.072 + cos * 0.928 + sin * 0.072, 0.0, 0.0,
-                0.0, 0.0, 0.0, 1.0, 0.0,
+                0.213 + cos * 0.787 - sin * 0.213,
+                0.715 - cos * 0.715 - sin * 0.715,
+                0.072 - cos * 0.072 + sin * 0.928,
+                0.0,
+                0.0,
+                0.213 - cos * 0.213 + sin * 0.143,
+                0.715 + cos * 0.285 + sin * 0.140,
+                0.072 - cos * 0.072 - sin * 0.283,
+                0.0,
+                0.0,
+                0.213 - cos * 0.213 - sin * 0.787,
+                0.715 - cos * 0.715 + sin * 0.715,
+                0.072 + cos * 0.928 + sin * 0.072,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
             ];
         }
         "luminancetoalpha" => {
             m = [
-                0.0, 0.0, 0.0, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0, 0.0,
-                0.2125, 0.7154, 0.0721, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2125,
+                0.7154, 0.0721, 0.0, 0.0,
             ];
         }
         _ => {
@@ -4822,10 +5063,16 @@ fn fe_component_transfer(src: &[Px], prim: &SvgNode, interp: FilterInterp) -> Ve
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
         let getf = |k: &str, def: f32| -> f32 {
-            node.attrs.get(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(def)
+            node.attrs
+                .get(k)
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(def)
         };
         match name.as_str() {
-            "linear" => Fn::Linear { slope: getf("slope", 1.0), intercept: getf("intercept", 0.0) },
+            "linear" => Fn::Linear {
+                slope: getf("slope", 1.0),
+                intercept: getf("intercept", 0.0),
+            },
             "table" => {
                 let vals: Vec<f32> = node
                     .attrs
@@ -4838,7 +5085,11 @@ fn fe_component_transfer(src: &[Px], prim: &SvgNode, interp: FilterInterp) -> Ve
                     .unwrap_or_default();
                 Fn::Table(vals)
             }
-            "gamma" => Fn::Gamma { amp: getf("amplitude", 1.0), exp: getf("exponent", 1.0), offset: getf("offset", 0.0) },
+            "gamma" => Fn::Gamma {
+                amp: getf("amplitude", 1.0),
+                exp: getf("exponent", 1.0),
+                offset: getf("offset", 0.0),
+            },
             "discrete" => {
                 let vals: Vec<f32> = node
                     .attrs
@@ -4925,13 +5176,21 @@ fn fe_composite(src: &[Px], dst: &[Px], attrs: &HashMap<String, String>) -> Vec<
     //   out:   Fs=1-ab,     Fd=0
     //   atop:  Fs=ab,       Fd=1-as
     //   xor:   Fs=1-ab,     Fd=1-as
-    let op = attrs.get("operator").map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "over".to_string());
+    let op = attrs
+        .get("operator")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "over".to_string());
     let mut out = Vec::with_capacity(src.len());
     for i in 0..src.len() {
         let s = src[i];
         let d = dst[i];
         if op == "arithmetic" {
-            let getf = |k: &str| attrs.get(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
+            let getf = |k: &str| {
+                attrs
+                    .get(k)
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .unwrap_or(0.0)
+            };
             let (k1, k2, k3, k4) = (getf("k1"), getf("k2"), getf("k3"), getf("k4"));
             let mut r = [0.0f32; 4];
             for c in 0..4 {
@@ -5062,9 +5321,19 @@ fn fe_morphology(src: &[Px], w: u32, h: u32, rx: f32, ry: f32, op: &str) -> Vec<
                         best = p;
                         first = false;
                     } else if dilate {
-                        best = [best[0].max(p[0]), best[1].max(p[1]), best[2].max(p[2]), best[3].max(p[3])];
+                        best = [
+                            best[0].max(p[0]),
+                            best[1].max(p[1]),
+                            best[2].max(p[2]),
+                            best[3].max(p[3]),
+                        ];
                     } else {
-                        best = [best[0].min(p[0]), best[1].min(p[1]), best[2].min(p[2]), best[3].min(p[3])];
+                        best = [
+                            best[0].min(p[0]),
+                            best[1].min(p[1]),
+                            best[2].min(p[2]),
+                            best[3].min(p[3]),
+                        ];
                     }
                 }
             }
@@ -5101,27 +5370,20 @@ pub fn decode_svg_bytes_with_diagnostics(
     width: Option<u32>,
     height: Option<u32>,
 ) -> Result<(ImageData, Vec<String>), ImageError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| ImageError::new("SVG is not valid UTF-8"))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| ImageError::new("SVG is not valid UTF-8"))?;
     let limits = ImageDecodeLimits {
         max_dimension: 0,
         max_pixels: 0,
         downscale_max: None,
     };
-    let (image, diagnostics, errors) =
-        decode_svg_text_internal(text, width, height, &limits)?;
+    let (image, diagnostics, errors) = decode_svg_text_internal(text, width, height, &limits)?;
     let mut all = diagnostics;
     all.extend(errors);
     Ok((image, all))
 }
 
 #[allow(dead_code)]
-fn rasterize_triangle(
-    dst: &mut [u8],
-    width: u32,
-    height: u32,
-    tri: &[crate::shape::TriVertex],
-) {
+fn rasterize_triangle(dst: &mut [u8], width: u32, height: u32, tri: &[crate::shape::TriVertex]) {
     if tri.len() < 3 {
         return;
     }
@@ -5220,9 +5482,9 @@ mod tests {
     #[test]
     fn cache_evicts_oldest_entry() {
         let mut cache = ImageCache::new(2);
-        cache.insert("a", ImageData { width: 1, height: 1, rgba: vec![0; 4] });
-        cache.insert("b", ImageData { width: 1, height: 1, rgba: vec![0; 4] });
-        cache.insert("c", ImageData { width: 1, height: 1, rgba: vec![0; 4] });
+        cache.insert("a", ImageData::new(1, 1, vec![0; 4]));
+        cache.insert("b", ImageData::new(1, 1, vec![0; 4]));
+        cache.insert("c", ImageData::new(1, 1, vec![0; 4]));
         assert_eq!(cache.len(), 2);
         assert!(cache.peek("a").is_none());
         assert!(cache.peek("b").is_some());
@@ -5238,17 +5500,17 @@ mod tests {
             max_entries: 8,
             max_texture_bytes: 12,
         });
-        cache.insert("a", ImageData { width: 1, height: 1, rgba: vec![0; 4] });
-        cache.insert("b", ImageData { width: 1, height: 1, rgba: vec![0; 4] });
+        cache.insert("a", ImageData::new(1, 1, vec![0; 4]));
+        cache.insert("b", ImageData::new(1, 1, vec![0; 4]));
         // Touch `a` so `b` becomes the LRU victim.
         assert!(cache.get("a").is_some());
-        cache.insert("c", ImageData { width: 2, height: 1, rgba: vec![0; 8] });
+        cache.insert("c", ImageData::new(2, 1, vec![0; 8]));
         assert!(cache.peek("b").is_none());
         assert!(cache.peek("a").is_some());
         assert!(cache.peek("c").is_some());
         assert!(cache.cached_bytes() <= 12);
         // Oversized entries are returned but not cached.
-        let big = ImageData { width: 8, height: 8, rgba: vec![0; 256] };
+        let big = ImageData::new(8, 8, vec![0; 256]);
         let returned = cache.insert("big", big);
         assert_eq!(returned.width, 8);
         assert!(cache.peek("big").is_none());
@@ -5317,7 +5579,7 @@ mod tests {
                 ImageSource::Url(url) if url.starts_with("mem://") => Ok(ImageData {
                     width: 1,
                     height: 1,
-                    rgba: vec![1, 2, 3, 4],
+                    rgba: Arc::from(vec![1, 2, 3, 4].into_boxed_slice()),
                 }),
                 ImageSource::Url(url) => Err(ImageError::new(format!("unknown url {url}"))),
                 _ => Err(ImageError::new("fake loader only handles urls")),
@@ -5375,7 +5637,7 @@ mod simd_kernel_tests {
                 }
             }
         }
-        ImageData { width: nw, height: nh, rgba: out }
+        ImageData::new(nw, nh, out)
     }
 
     #[test]
@@ -5388,7 +5650,7 @@ mod simd_kernel_tests {
                     (seed >> 33) as u8
                 })
                 .collect();
-            let img = ImageData { width: w, height: h, rgba };
+            let img = ImageData::new(w, h, rgba);
             assert_eq!(downsample_half(&img), ref_downsample_half(&img), "{w}x{h}");
         }
     }
@@ -5421,11 +5683,13 @@ mod simd_kernel_tests {
         let mut seed = 7u64;
         let rgba: Vec<u8> = (0..(w * h * 4) as usize)
             .map(|_| {
-                seed = seed.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+                seed = seed
+                    .wrapping_mul(2862933555777941757)
+                    .wrapping_add(3037000493);
                 (seed >> 33) as u8
             })
             .collect();
-        let img = ImageData { width: w, height: h, rgba: rgba.clone() };
+        let img = ImageData::new(w, h, rgba.clone());
         let t0 = std::time::Instant::now();
         let chain = generate_mip_chain(&img);
         let us = t0.elapsed().as_micros();

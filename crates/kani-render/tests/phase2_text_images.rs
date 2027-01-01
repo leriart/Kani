@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use kani_render::image::{
-    decode_animation_bytes, decode_image_bytes, decode_image_bytes_with_limits,
-    generate_mip_chain, is_svg_bytes, AnimationFrame, FrameAnimation, ImageData,
+    AnimationFrame, FrameAnimation, ImageData, decode_animation_bytes, decode_image_bytes,
+    decode_image_bytes_with_limits, generate_mip_chain, is_svg_bytes,
 };
 use kani_render::text::{
-    parse_rich_text, rasterize_color_glyph, ColorGlyphBitmap, ColorGlyphCache, FontStore,
-    GlyphAtlas, GlyphCacheKey, TextElideMode, TextFormat, TextStyle, TextWrapMode,
+    ColorGlyphBitmap, ColorGlyphCache, FontStore, GlyphAtlas, GlyphCacheKey, TextElideMode,
+    TextFormat, TextStyle, TextWrapMode, parse_rich_text, rasterize_color_glyph,
 };
 use kani_render::{Color, ImageDecodeLimits};
 
@@ -85,7 +87,10 @@ fn complex_scripts_and_grapheme_clusters_shape() {
         assert!(layout.glyphs.iter().any(|g| g.glyph_id != 0), "{label}");
         // Cluster byte offsets are within the UTF-8 source text.
         for glyph in &layout.glyphs {
-            assert!((glyph.cluster as usize) < text.len(), "{label} cluster out of range");
+            assert!(
+                (glyph.cluster as usize) < text.len(),
+                "{label} cluster out of range"
+            );
             assert!(text.is_char_boundary(glyph.cluster as usize));
         }
     }
@@ -145,7 +150,11 @@ fn rich_text_parses_spans_and_lays_out_styled_glyphs() {
         "<b>Bold</b> <i>it</i> <u>under</u> <font color=\"#ff0000\" size=\"30\">Red</font><br>&amp; done",
     );
     assert_eq!(
-        spans.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(""),
+        spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(""),
         "Bold it under Red\n& done"
     );
     let bold = spans.iter().find(|s| s.text == "Bold").unwrap();
@@ -189,12 +198,22 @@ fn rich_text_parses_spans_and_lays_out_styled_glyphs() {
     let rich_wrap = TextStyle::new(16.0)
         .rich_text(true)
         .wrap(TextWrapMode::WordWrap);
-    let wrapped = store.layout_with_options(&rich_wrap, "<b>alpha beta</b> <i>gamma delta</i>", Some(70.0), Some(2));
+    let wrapped = store.layout_with_options(
+        &rich_wrap,
+        "<b>alpha beta</b> <i>gamma delta</i>",
+        Some(70.0),
+        Some(2),
+    );
     assert!(wrapped.lines >= 2 && wrapped.lines <= 2);
     let rich_elide = TextStyle::new(16.0)
         .rich_text(true)
         .elide(TextElideMode::ElideRight);
-    let elided = store.layout_with_options(&rich_elide, "<b>A very long rich label</b>", Some(70.0), None);
+    let elided = store.layout_with_options(
+        &rich_elide,
+        "<b>A very long rich label</b>",
+        Some(70.0),
+        None,
+    );
     assert!(elided.width <= 71.0);
 }
 
@@ -264,10 +283,16 @@ fn color_glyph_cache_and_atlas_are_bounded() {
         advance: 5.0,
         rgba: vec![id as u8; 100],
     };
-    cache.get_or_insert_with(key(1), || Some(bitmap(1))).unwrap();
-    cache.get_or_insert_with(key(2), || Some(bitmap(2))).unwrap();
+    cache
+        .get_or_insert_with(key(1), || Some(bitmap(1)))
+        .unwrap();
+    cache
+        .get_or_insert_with(key(2), || Some(bitmap(2)))
+        .unwrap();
     assert!(cache.get(&key(1)).is_some());
-    cache.get_or_insert_with(key(3), || Some(bitmap(3))).unwrap();
+    cache
+        .get_or_insert_with(key(3), || Some(bitmap(3)))
+        .unwrap();
     assert_eq!(cache.len(), 2);
     assert!(cache.get(&key(2)).is_none());
     assert!(cache.cached_bytes() <= 200);
@@ -285,7 +310,8 @@ fn color_glyph_cache_and_atlas_are_bounded() {
 
 #[test]
 fn svg_scaling_mipmaps_and_frame_animation_work() {
-    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+    let svg =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
         <rect x="0" y="0" width="16" height="16" fill="#ff0000"/>
         <circle cx="8" cy="8" r="4" fill="#00ff00"/>
     </svg>"##;
@@ -294,7 +320,10 @@ fn svg_scaling_mipmaps_and_frame_animation_work() {
     assert_eq!((image.width, image.height), (16, 16));
     assert_eq!(image.pixel(1, 1), Some([255, 0, 0, 255]));
     let center = image.pixel(8, 8).unwrap();
-    assert!(center[1] > 200 && center[0] < 30, "circle pixel: {center:?}");
+    assert!(
+        center[1] > 200 && center[0] < 30,
+        "circle pixel: {center:?}"
+    );
 
     let mut limits = ImageDecodeLimits::default();
     limits.downscale_max = Some((8, 8));
@@ -306,18 +335,21 @@ fn svg_scaling_mipmaps_and_frame_animation_work() {
     let chain = generate_mip_chain(&image);
     assert!(!chain.is_empty());
     assert_eq!((chain[0].width, chain[0].height), (8, 8));
-    assert_eq!((chain.last().unwrap().width, chain.last().unwrap().height), (1, 1));
+    assert_eq!(
+        (chain.last().unwrap().width, chain.last().unwrap().height),
+        (1, 1)
+    );
 
     // Animation playback helpers work on decoded frames.
     let frame0 = ImageData {
         width: 1,
         height: 1,
-        rgba: vec![255, 0, 0, 255],
+        rgba: Arc::from(vec![255, 0, 0, 255].into_boxed_slice()),
     };
     let frame1 = ImageData {
         width: 1,
         height: 1,
-        rgba: vec![0, 255, 0, 255],
+        rgba: Arc::from(vec![0, 255, 0, 255].into_boxed_slice()),
     };
     let mut anim = FrameAnimation::from_frames(
         vec![
@@ -335,8 +367,14 @@ fn svg_scaling_mipmaps_and_frame_animation_work() {
     );
     assert!(anim.is_animated());
     assert_eq!(anim.total_duration_ms(), 300);
-    assert_eq!(anim.frame_at(0).unwrap().pixel(0, 0), Some([255, 0, 0, 255]));
-    assert_eq!(anim.frame_at(150).unwrap().pixel(0, 0), Some([0, 255, 0, 255]));
+    assert_eq!(
+        anim.frame_at(0).unwrap().pixel(0, 0),
+        Some([255, 0, 0, 255])
+    );
+    assert_eq!(
+        anim.frame_at(150).unwrap().pixel(0, 0),
+        Some([0, 255, 0, 255])
+    );
     assert_eq!(anim.advance(100), 1);
     assert_eq!(anim.advance(200), 0);
     let _ = decode_animation_bytes; // exercised by image tests when animated input is present
@@ -348,11 +386,19 @@ fn gif_animation_decode_produces_frames() {
     let mut bytes = Vec::new();
     {
         let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
-        encoder.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+        encoder
+            .set_repeat(image::codecs::gif::Repeat::Infinite)
+            .unwrap();
         let mut frames = Vec::new();
         for (color, delay) in [
-            ([255u8, 0, 0, 255], image::Delay::from_numer_denom_ms(100, 1)),
-            ([0u8, 255, 0, 255], image::Delay::from_numer_denom_ms(200, 1)),
+            (
+                [255u8, 0, 0, 255],
+                image::Delay::from_numer_denom_ms(100, 1),
+            ),
+            (
+                [0u8, 255, 0, 255],
+                image::Delay::from_numer_denom_ms(200, 1),
+            ),
         ] {
             let buffer = RgbaImage::from_pixel(2, 2, Rgba(color));
             frames.push(Frame::from_parts(buffer, 0, 0, delay));
@@ -362,8 +408,14 @@ fn gif_animation_decode_produces_frames() {
     let anim = decode_animation_bytes(&bytes, &ImageDecodeLimits::default()).unwrap();
     assert_eq!(anim.frame_count(), 2);
     assert_eq!(anim.delays_ms(), vec![100, 200]);
-    assert_eq!(anim.frame_at(0).unwrap().pixel(0, 0), Some([255, 0, 0, 255]));
-    assert_eq!(anim.frame_at(100).unwrap().pixel(0, 0), Some([0, 255, 0, 255]));
+    assert_eq!(
+        anim.frame_at(0).unwrap().pixel(0, 0),
+        Some([255, 0, 0, 255])
+    );
+    assert_eq!(
+        anim.frame_at(100).unwrap().pixel(0, 0),
+        Some([0, 255, 0, 255])
+    );
 }
 
 #[test]
@@ -387,7 +439,8 @@ fn headless_render_rich_text_and_color_emoji_smoke() {
     let rich = scene.push_node(
         None,
         NodeKind::Text {
-            text: "<b>Bold</b> <u>under</u> <font color=\"#ff0000\">Red</font> <i>it</i>".to_string(),
+            text: "<b>Bold</b> <u>under</u> <font color=\"#ff0000\">Red</font> <i>it</i>"
+                .to_string(),
             style: TextStyle::new(20.0).rich_text(true),
             color: Color::WHITE,
         },

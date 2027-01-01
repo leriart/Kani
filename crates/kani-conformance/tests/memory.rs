@@ -7,12 +7,12 @@ use kani_render::hot::{ShaderClock, ShaderFileSystem};
 use kani_render::image::{ImageCache, ImageDecodeLimits, ImageLoader};
 use kani_render::shader::USER_SHADER_TEMPLATE;
 use kani_render::text::{
-    FontStore, GlyphAtlas, GlyphBitmap, GlyphCache, GlyphCacheKey, TextStyle,
-    DEFAULT_GLYPH_ATLAS_BYTES, DEFAULT_GLYPH_CACHE_BYTES,
+    DEFAULT_GLYPH_ATLAS_BYTES, DEFAULT_GLYPH_CACHE_BYTES, FontStore, GlyphAtlas, GlyphBitmap,
+    GlyphCache, GlyphCacheKey, TextStyle,
 };
 use kani_render::{
-    CacheBudget, Color, ImageData, ImageError, ImageFit, ImageSource, NodeKind,
-    ReclaimMode, RenderError, Renderer, Scene, ShaderRegistry,
+    CacheBudget, Color, ImageData, ImageError, ImageFit, ImageSource, NodeKind, ReclaimMode,
+    RenderError, Renderer, Scene, ShaderRegistry,
 };
 
 fn bitmap(width: u32, height: u32, byte: u8) -> GlyphBitmap {
@@ -143,7 +143,7 @@ impl ImageLoader for MemoryLoader {
             ImageSource::Url(url) if url.starts_with("mem://") => Ok(ImageData {
                 width: 2,
                 height: 2,
-                rgba: vec![1, 2, 3, 4].repeat(4),
+                rgba: Arc::from(vec![1, 2, 3, 4].repeat(4).into_boxed_slice()),
             }),
             ImageSource::Url(url) => Err(ImageError::new(format!("unknown url {url}"))),
             _ => Err(ImageError::new("memory loader only handles urls")),
@@ -155,7 +155,7 @@ fn image_data(width: u32, height: u32) -> ImageData {
     ImageData {
         width,
         height,
-        rgba: vec![0u8; (width * height * 4) as usize],
+        rgba: Arc::from(vec![0u8; (width * height * 4) as usize].into_boxed_slice()),
     }
 }
 
@@ -255,10 +255,10 @@ struct FakeFs {
 
 impl FakeFs {
     fn write(&self, path: &str, mtime: u64, contents: &str) {
-        self.files.lock().unwrap().insert(
-            PathBuf::from(path),
-            (mtime, contents.as_bytes().to_vec()),
-        );
+        self.files
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(path), (mtime, contents.as_bytes().to_vec()));
     }
 }
 
@@ -344,7 +344,10 @@ fn shader_registry_bounds_cache_and_keeps_last_good() {
         assert!(!outcome.accepted);
         assert_eq!(registry.source(path), Some(valid_edit.as_str()));
     }
-    assert_eq!(registry.diagnostics().len(), ShaderRegistry::MAX_DIAGNOSTICS);
+    assert_eq!(
+        registry.diagnostics().len(),
+        ShaderRegistry::MAX_DIAGNOSTICS
+    );
     assert!(registry.len() <= 4);
     assert!(registry.validation_cache_len() <= 4);
 
@@ -362,7 +365,7 @@ impl ImageLoader for GpuImageLoader {
             ImageSource::Url(url) if url.starts_with("mem://") => Ok(ImageData {
                 width: 4,
                 height: 4,
-                rgba: vec![200, 100, 50, 255].repeat(16),
+                rgba: Arc::from(vec![200, 100, 50, 255].repeat(16).into_boxed_slice()),
             }),
             ImageSource::Url(url) => Err(ImageError::new(format!("unknown url {url}"))),
             _ => Err(ImageError::new("gpu test loader only handles urls")),
@@ -400,16 +403,34 @@ fn renderer_caches_layers_and_reclaim_when_adapter_available() {
     renderer.configure_caches(config.clone());
     let effective = renderer.cache_config();
     assert_eq!(effective.image_budget, config.image_budget);
-    assert_eq!(effective.glyph_cache_max_entries, config.glyph_cache_max_entries);
-    assert_eq!(effective.glyph_cache_max_bytes, config.glyph_cache_max_bytes);
+    assert_eq!(
+        effective.glyph_cache_max_entries,
+        config.glyph_cache_max_entries
+    );
+    assert_eq!(
+        effective.glyph_cache_max_bytes,
+        config.glyph_cache_max_bytes
+    );
     assert_eq!(effective.atlas_size, config.atlas_size);
-    assert_eq!(effective.font_resolve_cache_limit, config.font_resolve_cache_limit);
-    assert_eq!(effective.user_pipeline_cache_max, config.user_pipeline_cache_max);
+    assert_eq!(
+        effective.font_resolve_cache_limit,
+        config.font_resolve_cache_limit
+    );
+    assert_eq!(
+        effective.user_pipeline_cache_max,
+        config.user_pipeline_cache_max
+    );
     assert_eq!(effective.video_texture_max, config.video_texture_max);
-    assert_eq!(effective.layer_pool_max_layers, config.layer_pool_max_layers);
+    assert_eq!(
+        effective.layer_pool_max_layers,
+        config.layer_pool_max_layers
+    );
     assert_eq!(effective.layer_pool_max_bytes, config.layer_pool_max_bytes);
     assert_eq!(effective.max_layer_dimension, config.max_layer_dimension);
-    assert_eq!(effective.shader_poll_interval_ms, config.shader_poll_interval_ms);
+    assert_eq!(
+        effective.shader_poll_interval_ms,
+        config.shader_poll_interval_ms
+    );
     if effective.atlas_max_bytes != config.atlas_max_bytes {
         eprintln!(
             "known kani-render limitation: configure_caches kept atlas_max_bytes={} (requested {})",

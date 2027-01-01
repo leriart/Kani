@@ -3,15 +3,17 @@
 //! snapshot tests.
 
 use kani_render::{
-    Border, ClipRect, Color, Effect, Gradient, GpuShared, ImageData, ImageFit, MaskDef, NodeKind,
+    Border, ClipRect, Color, Effect, GpuShared, Gradient, ImageData, ImageFit, MaskDef, NodeKind,
     Renderer, Scene, Transform,
 };
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 static GPU_LOCK: Mutex<()> = Mutex::new(());
 
 fn gpu_guard() -> std::sync::MutexGuard<'static, ()> {
-    GPU_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    GPU_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn pixel(px: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
@@ -47,16 +49,16 @@ fn rounded_clip_and_rounded_mask_snapshot() {
     let mut scene = Scene::new();
     let group = scene.push_group(None);
     scene.set_size(group, 40.0, 40.0);
-    assert!(scene.set_rounded_clip(
-        group,
-        Some(ClipRect::full(40.0, 40.0)),
-        16.0
-    ));
+    assert!(scene.set_rounded_clip(group, Some(ClipRect::full(40.0, 40.0)), 16.0));
     let red = scene.push_node(Some(group), solid_rect(Color::rgb(255, 0, 0), 0.0));
     scene.set_size(red, 60.0, 60.0);
 
     let px = renderer.render_to_rgba(&scene).unwrap();
-    assert!(renderer.diagnostics().is_empty(), "{:?}", renderer.diagnostics());
+    assert!(
+        renderer.diagnostics().is_empty(),
+        "{:?}",
+        renderer.diagnostics()
+    );
     let center = pixel(&px, 80, 20, 20);
     assert!(center[0] > 240 && center[3] > 240, "center red: {center:?}");
     let corner = pixel(&px, 80, 1, 1);
@@ -65,9 +67,16 @@ fn rounded_clip_and_rounded_mask_snapshot() {
         "rounded clip top-left corner must be transparent: {corner:?}"
     );
     let inside_top = pixel(&px, 80, 20, 2);
-    assert!(inside_top[0] > 200 && inside_top[3] > 200, "top edge red: {inside_top:?}");
+    assert!(
+        inside_top[0] > 200 && inside_top[3] > 200,
+        "top edge red: {inside_top:?}"
+    );
     let outside = pixel(&px, 80, 50, 20);
-    assert_eq!(outside, [0, 0, 0, 0], "outside clip AABB must be transparent");
+    assert_eq!(
+        outside,
+        [0, 0, 0, 0],
+        "outside clip AABB must be transparent"
+    );
 
     // Rounded alpha mask on a node.
     let mut masked_scene = Scene::new();
@@ -87,14 +96,20 @@ fn rounded_clip_and_rounded_mask_snapshot() {
     ));
     let mpx = renderer.render_to_rgba(&masked_scene).unwrap();
     let mcenter = pixel(&mpx, 80, 58, 58);
-    assert!(mcenter[1] > 230 && mcenter[3] > 230, "mask center green: {mcenter:?}");
+    assert!(
+        mcenter[1] > 230 && mcenter[3] > 230,
+        "mask center green: {mcenter:?}"
+    );
     let mcorner = pixel(&mpx, 80, 41, 41);
     assert!(
         mcorner[3] < 24,
         "rounded mask corner should be clipped: {mcorner:?}"
     );
     let medge = pixel(&mpx, 80, 58, 41);
-    assert!(medge[1] > 200 && medge[3] > 200, "mask top middle green: {medge:?}");
+    assert!(
+        medge[1] > 200 && medge[3] > 200,
+        "mask top middle green: {medge:?}"
+    );
     assert!(renderer.stats().layers_acquired >= 2);
 }
 
@@ -118,7 +133,10 @@ fn opacity_group_compositing_snapshot() {
     // The transparent offscreen target stores premultiplied RGB, so a 0.5
     // opacity red rect has R=128, A=128.
     let left = pixel(&px, 60, 4, 20);
-    assert!(left[0] > 118 && left[0] < 140 && left[2] < 12, "left red: {left:?}");
+    assert!(
+        left[0] > 118 && left[0] < 140 && left[2] < 12,
+        "left red: {left:?}"
+    );
     assert!(
         (left[3] as i32 - 128).abs() <= 4,
         "group opacity should give alpha ~128, got {left:?}"
@@ -160,9 +178,15 @@ fn z_order_and_nested_transforms_snapshot() {
 
     let px = renderer.render_to_rgba(&scene).unwrap();
     let overlap = pixel(&px, 80, 21, 21);
-    assert!(overlap[1] > 220 && overlap[0] < 20, "higher z should win: {overlap:?}");
+    assert!(
+        overlap[1] > 220 && overlap[0] < 20,
+        "higher z should win: {overlap:?}"
+    );
     let low_only = pixel(&px, 80, 35, 35);
-    assert!(low_only[0] > 220 && low_only[1] < 20, "lower z visible outside: {low_only:?}");
+    assert!(
+        low_only[0] > 220 && low_only[1] < 20,
+        "lower z visible outside: {low_only:?}"
+    );
 
     // Nested transforms: root T(5,5)S(2), child T(5,5)S(1.5) => world
     // origin (15,15), scale 3; leaf 4x4 covers 15..27 on both axes.
@@ -177,11 +201,22 @@ fn z_order_and_nested_transforms_snapshot() {
     nested.set_size(leaf, 4.0, 4.0);
     let npx = renderer.render_to_rgba(&nested).unwrap();
     let inside = pixel(&npx, 80, 20, 20);
-    assert!(inside[1] > 150 && inside[2] > 200 && inside[3] > 230, "nested inside: {inside:?}");
+    assert!(
+        inside[1] > 150 && inside[2] > 200 && inside[3] > 230,
+        "nested inside: {inside:?}"
+    );
     let before = pixel(&npx, 80, 13, 13);
-    assert_eq!(before, [0, 0, 0, 0], "before nested transform must be transparent");
+    assert_eq!(
+        before,
+        [0, 0, 0, 0],
+        "before nested transform must be transparent"
+    );
     let after = pixel(&npx, 80, 29, 29);
-    assert_eq!(after, [0, 0, 0, 0], "after nested transform must be transparent");
+    assert_eq!(
+        after,
+        [0, 0, 0, 0],
+        "after nested transform must be transparent"
+    );
 }
 
 #[test]
@@ -203,7 +238,10 @@ fn fractional_scale_scene_snapshot_dpr_125_150() {
 
         let px = renderer.render_to_rgba(&scaled).unwrap();
         let center = pixel(&px, target, target / 2, target / 2);
-        assert!(center[1] > 230 && center[3] > 230, "scale {scale} center: {center:?}");
+        assert!(
+            center[1] > 230 && center[3] > 230,
+            "scale {scale} center: {center:?}"
+        );
         let left = (10.0 * scale).floor() as u32;
         let top = (10.0 * scale).floor() as u32;
         let outside_left = pixel(&px, target, left.saturating_sub(2), target / 2);
@@ -212,7 +250,10 @@ fn fractional_scale_scene_snapshot_dpr_125_150() {
         let outside_right = pixel(&px, target, right, target / 2);
         assert_eq!(outside_right, [0, 0, 0, 0], "scale {scale} right outside");
         let inside_corner = pixel(&px, target, left + 2, top + 2);
-        assert!(inside_corner[1] > 200 && inside_corner[3] > 200, "scale {scale} inside corner: {inside_corner:?}");
+        assert!(
+            inside_corner[1] > 200 && inside_corner[3] > 200,
+            "scale {scale} inside corner: {inside_corner:?}"
+        );
     }
 }
 
@@ -255,9 +296,16 @@ fn shared_gpu_layers_pool_is_bounded_and_reused_across_windows() {
         let target = if frame % 2 == 0 { &mut a } else { &mut b };
         let stats = target.render(&scene).unwrap();
         assert!(stats.layer_pool_bytes <= 2 * 48 * 48 * 4, "{stats:?}");
-        assert!(shared.layer_pool_len() <= 2, "shared pool {}", shared.layer_pool_len());
+        assert!(
+            shared.layer_pool_len() <= 2,
+            "shared pool {}",
+            shared.layer_pool_len()
+        );
         if frame >= 4 {
-            assert_eq!(stats.textures, last_textures, "texture count grew: {stats:?}");
+            assert_eq!(
+                stats.textures, last_textures,
+                "texture count grew: {stats:?}"
+            );
         }
         last_textures = stats.textures;
     }
@@ -265,7 +313,10 @@ fn shared_gpu_layers_pool_is_bounded_and_reused_across_windows() {
     let sb = b.stats().clone();
     assert!(sa.layers_acquired >= 3);
     assert!(sb.layers_acquired >= 3);
-    assert!(sa.layers_recycled + sb.layers_recycled >= 4, "{sa:?} {sb:?}");
+    assert!(
+        sa.layers_recycled + sb.layers_recycled >= 4,
+        "{sa:?} {sb:?}"
+    );
     assert_eq!(shared.layer_pool_bytes(), sa.layer_pool_bytes);
     assert_eq!(shared.layer_pool_bytes(), sb.layer_pool_bytes);
 
@@ -339,7 +390,7 @@ fn frame_dirty_gating_and_video_unchanged_frame_skips_upload() {
     let frame_pixels = |r: u8, g: u8, b: u8| ImageData {
         width: 4,
         height: 4,
-        rgba: vec![r, g, b, 255].repeat(16),
+        rgba: Arc::from(vec![r, g, b, 255].repeat(16).into_boxed_slice()),
     };
     let mut scene = Scene::new();
     let video = scene.push_node(
@@ -354,7 +405,10 @@ fn frame_dirty_gating_and_video_unchanged_frame_skips_upload() {
     scene.set_size(video, 32.0, 32.0);
 
     assert!(renderer.is_frame_dirty());
-    let first = renderer.render_if_dirty(&scene).unwrap().expect("first frame");
+    let first = renderer
+        .render_if_dirty(&scene)
+        .unwrap()
+        .expect("first frame");
     assert_eq!(first.video_frames_uploaded, 1);
     assert!(!renderer.is_frame_dirty());
     // Clean renderer skips uploads entirely.
@@ -366,7 +420,10 @@ fn frame_dirty_gating_and_video_unchanged_frame_skips_upload() {
     // the full-frame GPU upload.
     scene.set_video_frame(video, Some(frame_pixels(255, 0, 0)), 2);
     renderer.mark_frame_dirty();
-    let second = renderer.render_if_dirty(&scene).unwrap().expect("second frame");
+    let second = renderer
+        .render_if_dirty(&scene)
+        .unwrap()
+        .expect("second frame");
     assert_eq!(second.video_frames_uploaded, 1);
     assert_eq!(second.video_frames_skipped, 1);
 
@@ -374,7 +431,10 @@ fn frame_dirty_gating_and_video_unchanged_frame_skips_upload() {
     scene.set_video_frame(video, Some(frame_pixels(0, 0, 255)), 3);
     renderer.mark_frame_dirty();
     let textures_before = renderer.stats().textures;
-    let third = renderer.render_if_dirty(&scene).unwrap().expect("third frame");
+    let third = renderer
+        .render_if_dirty(&scene)
+        .unwrap()
+        .expect("third frame");
     assert_eq!(third.video_frames_uploaded, 2);
     assert_eq!(third.textures, textures_before);
     let pixels = renderer.render_to_rgba(&scene).unwrap();
@@ -407,7 +467,11 @@ fn repeated_video_texture_create_destroy_does_not_leak_fds() {
                 frame: Some(ImageData {
                     width: w,
                     height: h,
-                    rgba: vec![(i as u8).wrapping_mul(3), 40, 200, 255].repeat((w * h) as usize),
+                    rgba: Arc::from(
+                        vec![(i as u8).wrapping_mul(3), 40, 200, 255]
+                            .repeat((w * h) as usize)
+                            .into_boxed_slice(),
+                    ),
                 }),
                 sequence: i + 1,
                 fit: ImageFit::Fill,
@@ -434,12 +498,11 @@ fn gradient_border_and_clip_transform_composition_snapshot() {
     };
     let mut scene = Scene::new();
     let root = scene.push_group(None);
-    scene.set_transform(root, Transform::identity().translation(8.0, 8.0).scale(2.0, 2.0));
-    assert!(scene.set_rounded_clip(
+    scene.set_transform(
         root,
-        Some(ClipRect::full(20.0, 20.0)),
-        4.0
-    ));
+        Transform::identity().translation(8.0, 8.0).scale(2.0, 2.0),
+    );
+    assert!(scene.set_rounded_clip(root, Some(ClipRect::full(20.0, 20.0)), 4.0));
     let rect = scene.push_node(
         Some(root),
         NodeKind::Rect {
@@ -460,8 +523,18 @@ fn gradient_border_and_clip_transform_composition_snapshot() {
     let px = renderer.render_to_rgba(&scene).unwrap();
     let left = pixel(&px, 80, 12, 24);
     let right = pixel(&px, 80, 42, 24);
-    assert!(left[0] > right[0], "gradient left redder: {left:?} {right:?}");
-    assert!(right[2] > left[2], "gradient right bluer: {left:?} {right:?}");
+    assert!(
+        left[0] > right[0],
+        "gradient left redder: {left:?} {right:?}"
+    );
+    assert!(
+        right[2] > left[2],
+        "gradient right bluer: {left:?} {right:?}"
+    );
     let outside = pixel(&px, 80, 50, 50);
-    assert_eq!(outside, [0, 0, 0, 0], "scaled rounded clip outside transparent");
+    assert_eq!(
+        outside,
+        [0, 0, 0, 0],
+        "scaled rounded clip outside transparent"
+    );
 }

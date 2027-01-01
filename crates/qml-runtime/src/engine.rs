@@ -24,8 +24,7 @@ pub type NativeMethod =
     Rc<RefCell<dyn FnMut(&mut Engine, ObjectId, &[QmlValue]) -> Result<QmlValue, JsError>>>;
 
 /// Native listener invoked after one of an object's properties changes.
-pub type NativePropertyListener =
-    Rc<RefCell<dyn FnMut(&mut Engine, ObjectId, &str, &QmlValue)>>;
+pub type NativePropertyListener = Rc<RefCell<dyn FnMut(&mut Engine, ObjectId, &str, &QmlValue)>>;
 
 /// Native factory run for every object of a registered type when created.
 pub type NativeFactory = Rc<dyn Fn(&mut Engine, ObjectId)>;
@@ -41,8 +40,7 @@ pub type NativeDestroyHook = Rc<RefCell<dyn FnMut(&mut Engine, ObjectId)>>;
 pub type NativeGlobalDestroyHook = Rc<RefCell<dyn FnMut(&mut Engine, ObjectId)>>;
 
 /// Native hook invoked when a signal is dispatched (queued signal delivery).
-pub type NativeSignalHook =
-    Rc<RefCell<dyn FnMut(&mut Engine, ObjectId, &str, &[QmlValue])>>;
+pub type NativeSignalHook = Rc<RefCell<dyn FnMut(&mut Engine, ObjectId, &str, &[QmlValue])>>;
 
 /// Native hook invoked at the end of every `flush()`.
 pub type NativeFlushHook = Rc<RefCell<dyn FnMut(&mut Engine)>>;
@@ -132,7 +130,10 @@ impl SyntheticProperty {
 pub(crate) enum AliasTarget {
     Property(PropertyId),
     Object(ObjectId),
-    Synthetic { object: ObjectId, property: SyntheticProperty },
+    Synthetic {
+        object: ObjectId,
+        property: SyntheticProperty,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -241,8 +242,7 @@ impl EasingSpec {
                 } else if t >= 1.0 {
                     1.0
                 } else if t < 0.5 {
-                    -0.5
-                        * self.amplitude
+                    -0.5 * self.amplitude
                         * (2.0f64).powf(20.0 * t - 10.0)
                         * ((20.0 * t - 11.125) * std::f64::consts::TAU / (period * 2.0 / 3.0)).sin()
                 } else {
@@ -270,8 +270,7 @@ impl EasingSpec {
                 if t < 0.5 {
                     0.5 * ((2.0 * t).powi(3) * (c3 * 2.0 * t - c1))
                 } else {
-                    0.5
-                        * ((2.0 * t - 2.0).powi(3) * (c3 * (2.0 * t - 2.0) + c1) + 2.0)
+                    0.5 * ((2.0 * t - 2.0).powi(3) * (c3 * (2.0 * t - 2.0) + c1) + 2.0)
                 }
             }
             _ => t,
@@ -339,6 +338,24 @@ pub(crate) struct TimelineNode {
     pub finished: bool,
 }
 
+/// Milliseconds until `node` next completes a step (loop boundary or
+/// finish), or `None` for an unbounded/infinite timeline. Zero-duration
+/// nodes report `0.0` (they must be advanced immediately).
+pub(crate) fn timeline_remaining_ms(node: &TimelineNode) -> Option<f64> {
+    if node.finished {
+        return None;
+    }
+    if node.duration <= 0.0 {
+        return Some(0.0);
+    }
+    if node.loops < 0 {
+        // Infinite: no completion boundary to schedule against.
+        return None;
+    }
+    let elapsed_in_loop = node.elapsed.rem_euclid(node.duration);
+    Some((node.duration - elapsed_in_loop).max(0.0))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct BehaviorRunState {
     pub node: TimelineNode,
@@ -402,6 +419,21 @@ pub struct Engine {
     pub(crate) flush_hooks_enabled: bool,
     pub(crate) frame_dirty: bool,
     pub(crate) frame_revision: u64,
+    /// Monotonic counter bumped once per distinct visual-change site (see
+    /// [`Engine::note_object_dirty`]); never reset by reads.
+    pub(crate) change_stamp: u64,
+    /// Latest change stamp per object, recorded only for objects that
+    /// changed (or had a descendant change). Absence means "no recorded
+    /// change" — hosts compare [`Engine::subtree_stamp`] values instead of
+    /// scanning the whole tree.
+    pub(crate) object_change_stamp: FastMap<ObjectId, u64>,
+    /// `(object, global_stamp_at_last_video_scan)`-style checkpoints are
+    /// unnecessary: the video/media slot index below is maintained
+    /// incrementally on every property write.
+    pub(crate) video_slot_objects: FastMap<u64, Vec<ObjectId>>,
+    /// Object -> slot reverse index so stale slot entries can be dropped
+    /// when the property is rewritten or the object is destroyed.
+    pub(crate) object_video_slot: FastMap<ObjectId, u64>,
     pub(crate) in_binding_eval: bool,
     pub(crate) connection_objects: Vec<ObjectId>,
     pub(crate) connection_index: FastMap<ObjectId, Vec<ObjectId>>,
@@ -550,6 +582,10 @@ impl Engine {
             flush_hooks_enabled: true,
             frame_dirty: true,
             frame_revision: 0,
+            change_stamp: 0,
+            object_change_stamp: FastMap::default(),
+            video_slot_objects: FastMap::default(),
+            object_video_slot: FastMap::default(),
             in_binding_eval: false,
             connection_objects: Vec::new(),
             connection_index: FastMap::default(),
@@ -678,9 +714,184 @@ impl Engine {
     /// Mark the visual state dirty and advance the monotonic frame revision.
     /// Hosts compare revisions to decide whether a cached per-window scene
     /// is still current without consuming the dirty flag.
-    pub(crate) fn mark_frame_dirty(&mut self) {
+    ///
+    /// A global mark also advances the change stamp and records it against
+    /// **every** object: the change is not attributable to one subtree, so
+    /// every window must consider itself stale. Per-object changes use
+    /// [`Engine::note_object_dirty`] instead, which keeps other windows'
+    /// subtree stamps untouched.
+    pub fn mark_frame_dirty(&mut self) {
         self.frame_dirty = true;
         self.frame_revision = self.frame_revision.wrapping_add(1);
+        self.change_stamp = self.change_stamp.wrapping_add(1).max(1);
+        let stamp = self.change_stamp;
+        for id in self.objects.keys() {
+            self.object_change_stamp.insert(*id, stamp);
+        }
+        // Windows created after this mark have no entry and therefore read
+        // as stamp 0, which never equals a presented stamp (>0): stale, as
+        // required.
+    }
+
+    /// Record that `object` (and therefore every ancestor subtree) changed
+    /// visually, without dirtying unrelated subtrees. The global frame
+    /// revision still advances so legacy global consumers stay correct.
+    pub(crate) fn note_object_dirty(&mut self, object: ObjectId) {
+        self.frame_dirty = true;
+        self.frame_revision = self.frame_revision.wrapping_add(1);
+        self.change_stamp = self.change_stamp.wrapping_add(1).max(1);
+        let stamp = self.change_stamp;
+        let mut current = Some(object);
+        let mut guard = 0usize;
+        while let Some(id) = current {
+            self.object_change_stamp.insert(id, stamp);
+            current = self.objects.get(&id).and_then(|obj| obj.parent);
+            guard += 1;
+            if guard > 4096 {
+                break;
+            }
+        }
+    }
+
+    /// Latest change stamp recorded for `object` or any descendant (0 when
+    /// nothing in the subtree ever changed). Computed by walking the
+    /// subtree; hosts cache the result per window between frames.
+    pub fn subtree_stamp(&self, object: ObjectId) -> u64 {
+        let mut best = self.object_change_stamp.get(&object).copied().unwrap_or(0);
+        let mut stack: Vec<ObjectId> = vec![object];
+        let mut guard = 0usize;
+        while let Some(id) = stack.pop() {
+            guard += 1;
+            if guard > 1_000_000 {
+                break;
+            }
+            if let Some(&stamp) = self.object_change_stamp.get(&id) {
+                if stamp > best {
+                    best = stamp;
+                }
+            }
+            if let Some(obj) = self.objects.get(&id) {
+                stack.extend(obj.children.iter().copied());
+            }
+        }
+        best
+    }
+
+    /// Change stamp for a shell window subtree: the greatest stamp among
+    /// the window object and all its descendants. Hosts fold live video
+    /// registry stamps in separately (the registry lives outside the
+    /// engine); see `ShellRuntime::window_revision`.
+    pub fn window_stamp(&self, window: ObjectId) -> u64 {
+        self.subtree_stamp(window)
+    }
+
+    /// Record a host-side video frame publication against its QML object:
+    /// bumps the object's subtree stamps exactly like a property change.
+    pub fn note_video_dirty(&mut self, object: ObjectId) {
+        self.note_object_dirty(object);
+    }
+
+    /// Objects currently holding the `__kaniFrameSlot` marker, via the
+    /// incrementally maintained index (no full object scan).
+    pub fn video_slot_objects(&self, slot: u64) -> Vec<ObjectId> {
+        self.video_slot_objects
+            .get(&slot)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// All `(object, slot)` pairs with a live frame slot, from the index.
+    pub fn video_frame_objects(&self) -> Vec<(ObjectId, u64)> {
+        self.object_video_slot
+            .iter()
+            .map(|(object, slot)| (*object, *slot))
+            .collect()
+    }
+
+    /// Maintain the video-slot index after a property write of `name`.
+    fn index_video_slot_write(&mut self, object: ObjectId, name: &str, value: &QmlValue) {
+        if name != "__kaniFrameSlot" {
+            return;
+        }
+        let new_slot = value
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.round() as u64)
+            .filter(|s| *s != 0);
+        if let Some(old) = self.object_video_slot.remove(&object) {
+            if Some(old) != new_slot {
+                if let Some(list) = self.video_slot_objects.get_mut(&old) {
+                    list.retain(|id| *id != object);
+                    if list.is_empty() {
+                        self.video_slot_objects.remove(&old);
+                    }
+                }
+            }
+        }
+        if let Some(slot) = new_slot {
+            self.object_video_slot.insert(object, slot);
+            let list = self.video_slot_objects.entry(slot).or_default();
+            if !list.contains(&object) {
+                list.push(object);
+            }
+        }
+    }
+
+    /// Drop `object` from the video-slot index (destruction).
+    fn remove_video_slot_index(&mut self, object: ObjectId) {
+        if let Some(slot) = self.object_video_slot.remove(&object) {
+            if let Some(list) = self.video_slot_objects.get_mut(&slot) {
+                list.retain(|id| *id != object);
+                if list.is_empty() {
+                    self.video_slot_objects.remove(&slot);
+                }
+            }
+        }
+    }
+
+    /// Fast boolean property read that avoids `get_property` cloning and
+    /// dynamic-property fallbacks on the hot animation-scan path.
+    pub(crate) fn fast_bool_property(&self, object: ObjectId, name: &str) -> bool {
+        let Some(obj) = self.objects.get(&object) else {
+            return false;
+        };
+        if let Some(index) = obj.property_index.get(name) {
+            // `read_property_raw` resolves aliases/computed props; fall back
+            // to the stored value when there is no alias indirection.
+            let pid = PropertyId {
+                object,
+                index: *index,
+            };
+            if self.aliases.contains_key(&pid) || self.alias_targets.contains_key(&pid) {
+                return self
+                    .read_property_raw(pid)
+                    .map(|v| v.is_truthy())
+                    .unwrap_or(false);
+            }
+            if let Some(value) = obj.dynamic_properties.get(name) {
+                return value.is_truthy();
+            }
+            return obj.properties[*index as usize].value.is_truthy();
+        }
+        obj.dynamic_properties
+            .get(name)
+            .map(|value| value.is_truthy())
+            .unwrap_or(false)
+    }
+
+    /// Fast numeric property read (same contract as
+    /// [`Engine::fast_bool_property`]).
+    pub(crate) fn fast_number_property(&self, object: ObjectId, name: &str) -> Option<f64> {
+        let obj = self.objects.get(&object)?;
+        let index = *obj.property_index.get(name)?;
+        let pid = PropertyId { object, index };
+        if self.aliases.contains_key(&pid) || self.alias_targets.contains_key(&pid) {
+            return self.read_property_raw(pid).and_then(|v| v.as_f64());
+        }
+        if let Some(value) = obj.dynamic_properties.get(name) {
+            return value.as_f64();
+        }
+        obj.properties[index as usize].value.as_f64()
     }
 
     /// Peek at the visual-dirty flag without consuming it.
@@ -711,15 +922,15 @@ impl Engine {
             return true;
         }
         for animation in self.animations.keys() {
-            if self.read_bool_property(*animation, "running")
-                && !self.read_bool_property(*animation, "paused")
+            if self.fast_bool_property(*animation, "running")
+                && !self.fast_bool_property(*animation, "paused")
             {
                 return true;
             }
         }
         for group in self.animation_groups.keys() {
-            if self.read_bool_property(*group, "running")
-                && !self.read_bool_property(*group, "paused")
+            if self.fast_bool_property(*group, "running")
+                && !self.fast_bool_property(*group, "paused")
             {
                 return true;
             }
@@ -728,9 +939,88 @@ impl Engine {
             obj.builtin == BuiltinKind::Animation
                 && obj.type_name == "FrameAnimation"
                 && !obj.destroyed
-                && self.read_bool_property(obj.id, "running")
-                && !self.read_bool_property(obj.id, "paused")
+                && self.fast_bool_property(obj.id, "running")
+                && !self.fast_bool_property(obj.id, "paused")
         })
+    }
+
+    /// Milliseconds until the next frame the engine actually needs to
+    /// produce: the earliest of (running timer deadlines, running behavior
+    /// / transition / animation-group progress points, FrameAnimation
+    /// `frameTime` boundaries). Returns `None` when nothing is scheduled
+    /// (hosts may block indefinitely). Unlike
+    /// [`Engine::animations_active`], an infinite animation does **not**
+    /// force a zero deadline: its next meaningful step comes from the
+    /// durations of the running timelines, so a 2s looping animation does
+    /// not wake the host every 16ms — only the window it animates needs
+    /// presents at its own cadence, driven by the host's frame pacing once
+    /// a dirty revision appears.
+    ///
+    /// This complements `next_timer_deadline_ms`: timers are included here
+    /// too, so hosts can use this single value for wait sizing.
+    pub fn next_frame_deadline_ms(&self) -> Option<f64> {
+        let mut earliest: Option<f64> = None;
+        let consider = |value: f64, earliest: &mut Option<f64>| {
+            if value.is_finite() && value >= 0.0 {
+                *earliest = Some(match *earliest {
+                    Some(current) => current.min(value),
+                    None => value,
+                });
+            }
+        };
+        if let Some(timer) = self.next_timer_deadline_ms() {
+            consider(timer, &mut earliest);
+        }
+        // Animations/groups/behaviors advance on the engine tick clock; the
+        // remaining time on the longest-running timeline gives the next
+        // point where a frame can change. Infinite timelines never end, so
+        // they contribute no deadline of their own — hosts still tick them
+        // via frame callbacks / their own pacing when their window is dirty.
+        for node in self.animations.values() {
+            if let Some(deadline) = timeline_remaining_ms(node) {
+                consider(deadline, &mut earliest);
+            }
+        }
+        for node in self.animation_groups.values() {
+            if let Some(deadline) = timeline_remaining_ms(node) {
+                consider(deadline, &mut earliest);
+            }
+        }
+        for run in self.behaviors_running.values() {
+            if let Some(deadline) = timeline_remaining_ms(&run.node) {
+                consider(deadline, &mut earliest);
+            }
+        }
+        for transition in &self.active_state_transitions {
+            for run in &transition.runs {
+                consider((run.duration - run.elapsed).max(0.0), &mut earliest);
+            }
+        }
+        if self.input_state.flick_inertia.is_some() {
+            // Inertia decays continuously; pace at frame rate while active.
+            consider(0.0, &mut earliest);
+        }
+        if !self.async_jobs.is_empty() {
+            consider(0.0, &mut earliest);
+        }
+        // FrameAnimations fire per `frameTime`; schedule at that boundary.
+        for obj in self.objects.values() {
+            if obj.builtin == BuiltinKind::Animation
+                && obj.type_name == "FrameAnimation"
+                && !obj.destroyed
+                && self.fast_bool_property(obj.id, "running")
+                && !self.fast_bool_property(obj.id, "paused")
+            {
+                let frame_time = self
+                    .fast_number_property(obj.id, "frameTime")
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(16.0);
+                let elapsed = self.frame_elapsed.get(&obj.id).copied().unwrap_or(0.0);
+                let remaining = (frame_time - elapsed.rem_euclid(frame_time)).max(0.0);
+                consider(remaining, &mut earliest);
+            }
+        }
+        earliest
     }
 
     /// Milliseconds until the earliest running timer fires, or `None` when
@@ -753,7 +1043,12 @@ impl Engine {
                 .and_then(|value| value.as_f64())
                 .unwrap_or(1000.0)
                 .max(1.0);
-            let elapsed = self.timer_elapsed.get(&obj.id).copied().unwrap_or(0.0).max(0.0);
+            let elapsed = self
+                .timer_elapsed
+                .get(&obj.id)
+                .copied()
+                .unwrap_or(0.0)
+                .max(0.0);
             let remaining = (interval - elapsed).max(0.0);
             earliest = Some(match earliest {
                 Some(current) => current.min(remaining),
@@ -818,13 +1113,8 @@ impl Engine {
             .unwrap_or(ScopeId(0));
         let scope_object = parent.unwrap_or(ObjectId(0));
         let id = self.allocate_object_id();
-        let mut object = QmlObject::new(
-            id,
-            type_name.clone(),
-            metadata.builtin,
-            scope,
-            scope_object,
-        );
+        let mut object =
+            QmlObject::new(id, type_name.clone(), metadata.builtin, scope, scope_object);
         object.default_property = metadata.default_property.clone();
         for meta in &metadata.properties {
             if !object.has_property(&meta.name) {
@@ -891,10 +1181,8 @@ impl Engine {
     ) where
         F: FnMut(&mut Engine, ObjectId, &[QmlValue]) -> Result<QmlValue, JsError> + 'static,
     {
-        self.native_methods.insert(
-            (object, name.into()),
-            Rc::new(RefCell::new(handler)),
-        );
+        self.native_methods
+            .insert((object, name.into()), Rc::new(RefCell::new(handler)));
     }
 
     /// Register a listener invoked after `property` on `object` changes.
@@ -947,8 +1235,7 @@ impl Engine {
     where
         F: FnMut(&mut Engine) + 'static,
     {
-        self.native_flush_hooks
-            .push(Rc::new(RefCell::new(handler)));
+        self.native_flush_hooks.push(Rc::new(RefCell::new(handler)));
     }
 
     /// Register a factory that initializes every object of `type_name` when
@@ -1029,12 +1316,11 @@ impl Engine {
     pub fn load_str(&mut self, source: &str) -> Result<ObjectId, LoadError> {
         self.suppress_behaviors = true;
         let result = (|| {
-            let document = crate::trace::timed(
-                "qml_parse",
-                &format!("source_len={}", source.len()),
-                || parse_str(source),
-            )
-            .map_err(LoadError::from_syntax)?;
+            let document =
+                crate::trace::timed("qml_parse", &format!("source_len={}", source.len()), || {
+                    parse_str(source)
+                })
+                .map_err(LoadError::from_syntax)?;
             let objects_before = self.objects.len();
             let root = crate::trace::timed("qml_objects_built", "", || {
                 self.load_document_with_dir(&document, None)
@@ -1190,11 +1476,10 @@ impl Engine {
         self.suppress_behaviors = true;
         let result = (|| {
             let path = path.as_ref();
-            let document = crate::trace::timed(
-                "qml_parse",
-                &format!("path={}", path.display()),
-                || self.parse_qml_file(path),
-            )?;
+            let document =
+                crate::trace::timed("qml_parse", &format!("path={}", path.display()), || {
+                    self.parse_qml_file(path)
+                })?;
             let parent = path.parent().map(Path::to_path_buf);
             self.shell_root = parent.clone();
             crate::trace::timed("qml_preload_imports", "", || {
@@ -1254,7 +1539,9 @@ impl Engine {
     pub(crate) fn parse_qml_file(&mut self, path: &Path) -> Result<Rc<Document>, LoadError> {
         let canonical = self.canonical_path(path);
         let metadata = std::fs::metadata(&canonical).ok();
-        let fingerprint = metadata.as_ref().map(|meta| (meta.modified().ok(), meta.len()));
+        let fingerprint = metadata
+            .as_ref()
+            .map(|meta| (meta.modified().ok(), meta.len()));
         if let Some(cached) = self.parsed_documents.get(&canonical) {
             if fingerprint.is_some()
                 && cached.modified == fingerprint.and_then(|value| value.0)
@@ -1281,7 +1568,9 @@ impl Engine {
                         crate::loader::ParsedDocumentCache {
                             document: Rc::clone(&document),
                             modified: fingerprint.and_then(|value| value.0),
-                            len: fingerprint.map(|value| value.1).unwrap_or(source.len() as u64),
+                            len: fingerprint
+                                .map(|value| value.1)
+                                .unwrap_or(source.len() as u64),
                         },
                     );
                     return Ok(document);
@@ -1300,7 +1589,9 @@ impl Engine {
             crate::loader::ParsedDocumentCache {
                 document: Rc::clone(&document),
                 modified: fingerprint.and_then(|value| value.0),
-                len: fingerprint.map(|value| value.1).unwrap_or(source.len() as u64),
+                len: fingerprint
+                    .map(|value| value.1)
+                    .unwrap_or(source.len() as u64),
             },
         );
         Ok(document)
@@ -1385,10 +1676,7 @@ impl Engine {
         // Component scopes register child ids; if an alias is resolved before
         // the owning scope is fully populated, resolve against the component
         // root's live subtree instead of re-reading a same-named alias.
-        let scope_root = self
-            .objects
-            .get(&owner)
-            .map(|obj| obj.scope_object);
+        let scope_root = self.objects.get(&owner).map(|obj| obj.scope_object);
         let mut current = Some(owner);
         let mut guard = 0;
         while let Some(object) = current {
@@ -1487,13 +1775,9 @@ impl Engine {
                     let declared_default = property.declared_default();
                     let is_list = property.kind == PropertyKind::List
                         || matches!(declared_default, QmlValue::Array(_));
-                    let dynamic_var = matches!(
-                        property.kind,
-                        PropertyKind::Var | PropertyKind::Variant
-                    ) && matches!(
-                        declared_default,
-                        QmlValue::Undefined | QmlValue::Null
-                    );
+                    let dynamic_var =
+                        matches!(property.kind, PropertyKind::Var | PropertyKind::Variant)
+                            && matches!(declared_default, QmlValue::Undefined | QmlValue::Null);
                     if !is_list && !dynamic_var {
                         return None;
                     }
@@ -1565,7 +1849,12 @@ impl Engine {
                     any = true;
                 }
                 let (x, y, width, height) = if any {
-                    (min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+                    (
+                        min_x,
+                        min_y,
+                        (max_x - min_x).max(0.0),
+                        (max_y - min_y).max(0.0),
+                    )
                 } else {
                     (0.0, 0.0, 0.0, 0.0)
                 };
@@ -1695,37 +1984,55 @@ impl Engine {
             return *group;
         }
         let metadata: Rc<TypeMetadata> = if prefix == "anchors" {
-            self.types
-                .get_rc("Anchors")
-                .unwrap_or_else(|| Rc::new(TypeMetadata::new("Anchors").with_builtin(BuiltinKind::Anchors)))
+            self.types.get_rc("Anchors").unwrap_or_else(|| {
+                Rc::new(TypeMetadata::new("Anchors").with_builtin(BuiltinKind::Anchors))
+            })
         } else if let Some(metadata) = self.types.get_rc(prefix) {
             metadata
         } else if prefix == "easing" {
-            Rc::new(TypeMetadata::new("Easing")
-                .with_property("type", PropertyKind::Var, QmlValue::Number(0.0))
-                .with_property("amplitude", PropertyKind::Real, QmlValue::Number(1.0))
-                .with_property("period", PropertyKind::Real, QmlValue::Number(0.4))
-                .with_property("overshoot", PropertyKind::Real, QmlValue::Number(1.70158)))
+            Rc::new(
+                TypeMetadata::new("Easing")
+                    .with_property("type", PropertyKind::Var, QmlValue::Number(0.0))
+                    .with_property("amplitude", PropertyKind::Real, QmlValue::Number(1.0))
+                    .with_property("period", PropertyKind::Real, QmlValue::Number(0.4))
+                    .with_property("overshoot", PropertyKind::Real, QmlValue::Number(1.70158)),
+            )
         } else if prefix == "font" {
-            Rc::new(TypeMetadata::new("Font")
-                .with_property("family", PropertyKind::String, QmlValue::String("sans-serif".into()))
-                .with_property("pixelSize", PropertyKind::Real, QmlValue::Number(16.0))
-                .with_property("pointSize", PropertyKind::Real, QmlValue::Number(-1.0))
-                .with_property("bold", PropertyKind::Bool, QmlValue::Bool(false))
-                .with_property("italic", PropertyKind::Bool, QmlValue::Bool(false))
-                .with_property("weight", PropertyKind::Var, QmlValue::Number(400.0))
-                .with_property("capitalization", PropertyKind::Var, QmlValue::Number(0.0))
-                .with_property("letterSpacing", PropertyKind::Real, QmlValue::Number(0.0))
-                .with_property("wordSpacing", PropertyKind::Real, QmlValue::Number(0.0))
-                .with_property("underline", PropertyKind::Bool, QmlValue::Bool(false))
-                .with_property("strikeout", PropertyKind::Bool, QmlValue::Bool(false))
-                .with_property("hintingPreference", PropertyKind::Int, QmlValue::Number(0.0))
-                .with_property("kerning", PropertyKind::Bool, QmlValue::Bool(true))
-                .with_property("preferShaping", PropertyKind::Bool, QmlValue::Bool(true)))
+            Rc::new(
+                TypeMetadata::new("Font")
+                    .with_property(
+                        "family",
+                        PropertyKind::String,
+                        QmlValue::String("sans-serif".into()),
+                    )
+                    .with_property("pixelSize", PropertyKind::Real, QmlValue::Number(16.0))
+                    .with_property("pointSize", PropertyKind::Real, QmlValue::Number(-1.0))
+                    .with_property("bold", PropertyKind::Bool, QmlValue::Bool(false))
+                    .with_property("italic", PropertyKind::Bool, QmlValue::Bool(false))
+                    .with_property("weight", PropertyKind::Var, QmlValue::Number(400.0))
+                    .with_property("capitalization", PropertyKind::Var, QmlValue::Number(0.0))
+                    .with_property("letterSpacing", PropertyKind::Real, QmlValue::Number(0.0))
+                    .with_property("wordSpacing", PropertyKind::Real, QmlValue::Number(0.0))
+                    .with_property("underline", PropertyKind::Bool, QmlValue::Bool(false))
+                    .with_property("strikeout", PropertyKind::Bool, QmlValue::Bool(false))
+                    .with_property(
+                        "hintingPreference",
+                        PropertyKind::Int,
+                        QmlValue::Number(0.0),
+                    )
+                    .with_property("kerning", PropertyKind::Bool, QmlValue::Bool(true))
+                    .with_property("preferShaping", PropertyKind::Bool, QmlValue::Bool(true)),
+            )
         } else if prefix == "border" {
-            Rc::new(TypeMetadata::new("Border")
-                .with_property("width", PropertyKind::Real, QmlValue::Number(0.0))
-                .with_property("color", PropertyKind::String, QmlValue::String("black".into())))
+            Rc::new(
+                TypeMetadata::new("Border")
+                    .with_property("width", PropertyKind::Real, QmlValue::Number(0.0))
+                    .with_property(
+                        "color",
+                        PropertyKind::String,
+                        QmlValue::String("black".into()),
+                    ),
+            )
         } else {
             Rc::new(TypeMetadata::new(prefix))
         };
@@ -1782,8 +2089,7 @@ impl Engine {
             }
         }
         self.insert_object(group);
-        self.group_objects
-            .insert((owner, prefix.to_string()), id);
+        self.group_objects.insert((owner, prefix.to_string()), id);
         self.group_owners.insert(id, owner);
         if let Some(owner_object) = self.objects.get_mut(&owner) {
             if let Some(index) = owner_object.property_index(prefix) {
@@ -1957,7 +2263,12 @@ impl Engine {
                 ("OutBack", 23.0),
                 ("InOutBack", 24.0),
             ],
-            "Loader" => &[("Null", 0.0), ("Ready", 1.0), ("Loading", 2.0), ("Error", 3.0)],
+            "Loader" => &[
+                ("Null", 0.0),
+                ("Ready", 1.0),
+                ("Loading", 2.0),
+                ("Error", 3.0),
+            ],
             "Animation" => &[("Infinite", -1.0), ("Once", 1.0)],
             "RotationAnimation" => &[
                 ("Numerical", 0.0),
@@ -2104,8 +2415,7 @@ impl Engine {
                 .and_then(|value| value.as_f64())
                 .map(|value| value as i64)
                 .unwrap_or(-1);
-            let is_current = delegate_index
-                .is_some_and(|index| index as i64 == current_index);
+            let is_current = delegate_index.is_some_and(|index| index as i64 == current_index);
             map.insert("isCurrentItem".into(), QmlValue::Bool(is_current));
             map.insert("view".into(), QmlValue::Object(view));
             map.insert("delayRemove".into(), QmlValue::Bool(false));
@@ -2134,7 +2444,10 @@ impl Engine {
                 .and_then(|delegate| self.get_property(delegate, "section").ok())
                 .unwrap_or(current_section);
             map.insert("section".into(), section);
-            map.insert("currentIndex".into(), QmlValue::Number(current_index as f64));
+            map.insert(
+                "currentIndex".into(),
+                QmlValue::Number(current_index as f64),
+            );
             if let Some(index) = delegate_index {
                 map.insert("index".into(), QmlValue::Number(index as f64));
             }
@@ -2174,7 +2487,9 @@ impl Engine {
     }
 
     pub fn type_name(&self, id: ObjectId) -> Option<&str> {
-        self.objects.get(&id).map(|object| object.type_name.as_str())
+        self.objects
+            .get(&id)
+            .map(|object| object.type_name.as_str())
     }
 
     pub fn parent(&self, id: ObjectId) -> Option<ObjectId> {
@@ -2213,21 +2528,14 @@ impl Engine {
         Some(PropertyId { object, index })
     }
 
-    pub(crate) fn property_info(
-        &self,
-        pid: PropertyId,
-    ) -> Option<(&QmlObject, &Property)> {
+    pub(crate) fn property_info(&self, pid: PropertyId) -> Option<(&QmlObject, &Property)> {
         let obj = self.objects.get(&pid.object)?;
         let property = obj.properties.get(pid.index as usize)?;
         Some((obj, property))
     }
 
     /// Read the raw current value of a property (does not call `flush()`).
-    pub fn get_property(
-        &self,
-        object: ObjectId,
-        name: &str,
-    ) -> Result<QmlValue, RuntimeError> {
+    pub fn get_property(&self, object: ObjectId, name: &str) -> Result<QmlValue, RuntimeError> {
         let obj = self
             .objects
             .get(&object)
@@ -2270,26 +2578,40 @@ impl Engine {
         let value = value.into();
         let pid = self.property_id(object, name);
         match pid {
-            Some(pid) => {
-                self.assign_property_id(pid, value, true, false)
-                    .map(|_| ())
-                    .map_err(RuntimeError::from)
-            }
+            Some(pid) => self
+                .assign_property_id(pid, value, true, false)
+                .map(|_| ())
+                .map_err(RuntimeError::from),
             None => {
                 let lenient = !self.config.strict;
-                let obj = self
-                    .objects
-                    .get_mut(&object)
-                    .ok_or(RuntimeError::UnknownObject(object))?;
-                if obj.dynamic_properties.contains_key(name) || lenient {
-                    obj.dynamic_properties.insert(name.to_string(), value);
-                    Ok(())
-                } else {
-                    Err(RuntimeError::UnknownProperty {
+                let (previous, accepted) = {
+                    let obj = self
+                        .objects
+                        .get_mut(&object)
+                        .ok_or(RuntimeError::UnknownObject(object))?;
+                    if obj.dynamic_properties.contains_key(name) || lenient {
+                        let previous = obj.dynamic_properties.get(name).cloned();
+                        obj.dynamic_properties
+                            .insert(name.to_string(), value.clone());
+                        (previous, true)
+                    } else {
+                        (None, false)
+                    }
+                };
+                if !accepted {
+                    return Err(RuntimeError::UnknownProperty {
                         object,
                         property: name.to_string(),
-                    })
+                    });
                 }
+                // Dynamic writes take no `after_property_change` path, so
+                // index + dirty here explicitly (host-set frame slots land
+                // on this branch for lenient media objects).
+                self.index_video_slot_write(object, name, &value);
+                if previous.as_ref() != Some(&value) {
+                    self.note_object_dirty(object);
+                }
+                Ok(())
             }
         }
     }
@@ -2322,7 +2644,13 @@ impl Engine {
             let Some(obj) = self.objects.get_mut(&object) else {
                 return Err(JsError::new(format!("unknown object {object}")));
             };
-            obj.dynamic_properties.insert(name.to_string(), value);
+            let previous = obj.dynamic_properties.get(name).cloned();
+            obj.dynamic_properties
+                .insert(name.to_string(), value.clone());
+            self.index_video_slot_write(object, name, &value);
+            if previous.as_ref() != Some(&value) {
+                self.note_object_dirty(object);
+            }
             return Ok(true);
         };
         self.assign_property_id(pid, value, break_binding, from_js)
@@ -2339,17 +2667,10 @@ impl Engine {
             if let Some(target) = self.ensure_alias_resolved(pid) {
                 match target {
                     AliasTarget::Property(target_pid) => {
-                        return self.assign_property_id(
-                            target_pid,
-                            value,
-                            break_binding,
-                            from_js,
-                        );
+                        return self.assign_property_id(target_pid, value, break_binding, from_js);
                     }
                     AliasTarget::Object(_) => {
-                        return Err(JsError::new(
-                            "cannot assign to an object alias property",
-                        ));
+                        return Err(JsError::new("cannot assign to an object alias property"));
                     }
                     AliasTarget::Synthetic { .. } => {
                         return Err(JsError::new(
@@ -2411,19 +2732,15 @@ impl Engine {
         new_value: QmlValue,
     ) {
         crate::profile::inc(&crate::profile::PROP_CHANGES);
-        let dependents = self
-            .reverse_deps
-            .get(&pid)
-            .cloned()
-            .unwrap_or_default();
+        let dependents = self.reverse_deps.get(&pid).cloned().unwrap_or_default();
         for binding in dependents {
             self.enqueue_dirty(binding);
         }
         if let Some(aliases) = self.reverse_aliases.get(&pid).cloned() {
             for alias_pid in aliases {
-                let alias_message = self.property_info(alias_pid).map(|(obj, prop)| {
-                    (obj.id, prop.name.clone())
-                });
+                let alias_message = self
+                    .property_info(alias_pid)
+                    .map(|(obj, prop)| (obj.id, prop.name.clone()));
                 if let Some(property) = self
                     .objects
                     .get_mut(&alias_pid.object)
@@ -2457,7 +2774,8 @@ impl Engine {
             ),
             None => return,
         };
-        self.mark_frame_dirty();
+        self.index_video_slot_write(object_id, &prop_name, &new_value);
+        self.note_object_dirty(object_id);
         if builtin == BuiltinKind::Connections {
             self.connection_index_dirty = true;
         }
@@ -2469,17 +2787,43 @@ impl Engine {
         if !self.geometry_active
             && (matches!(
                 prop_name.as_str(),
-                "x" | "y" | "width" | "height"
-                    | "implicitWidth" | "implicitHeight"
-                    | "visible" | "spacing" | "padding"
-                    | "columns" | "rows" | "flow"
-                    | "text" | "font" | "pixelSize" | "pointSize"
-                    | "family" | "bold" | "italic" | "weight"
-                    | "letterSpacing" | "wordSpacing" | "lineHeight"
-                    | "wrapMode" | "elide" | "maximumLineCount"
-                    | "leftPadding" | "rightPadding" | "topPadding" | "bottomPadding"
-                    | "fillWidth" | "fillHeight" | "preferredWidth" | "preferredHeight"
-                    | "minimumWidth" | "minimumHeight" | "maximumWidth" | "maximumHeight"
+                "x" | "y"
+                    | "width"
+                    | "height"
+                    | "implicitWidth"
+                    | "implicitHeight"
+                    | "visible"
+                    | "spacing"
+                    | "padding"
+                    | "columns"
+                    | "rows"
+                    | "flow"
+                    | "text"
+                    | "font"
+                    | "pixelSize"
+                    | "pointSize"
+                    | "family"
+                    | "bold"
+                    | "italic"
+                    | "weight"
+                    | "letterSpacing"
+                    | "wordSpacing"
+                    | "lineHeight"
+                    | "wrapMode"
+                    | "elide"
+                    | "maximumLineCount"
+                    | "leftPadding"
+                    | "rightPadding"
+                    | "topPadding"
+                    | "bottomPadding"
+                    | "fillWidth"
+                    | "fillHeight"
+                    | "preferredWidth"
+                    | "preferredHeight"
+                    | "minimumWidth"
+                    | "minimumHeight"
+                    | "maximumWidth"
+                    | "maximumHeight"
             ) || builtin == BuiltinKind::Anchors
                 || builtin == BuiltinKind::Layout)
         {
@@ -2633,9 +2977,9 @@ impl Engine {
                         .get(&object_id)
                         .and_then(|obj| obj.parent)
                         .filter(|parent| {
-                            self.objects.get(parent).is_some_and(|obj| {
-                                obj.builtin == BuiltinKind::AnimationGroup
-                            })
+                            self.objects
+                                .get(parent)
+                                .is_some_and(|obj| obj.builtin == BuiltinKind::AnimationGroup)
                         });
                     if let Some(parent) = parent_group {
                         if self.read_bool_property(parent, "running") {
@@ -2670,7 +3014,10 @@ impl Engine {
                 if prop_name == "currentIndex" {
                     self.sync_view_selection(object_id);
                 }
-                if matches!(prop_name.as_str(), "model" | "delegate" | "header" | "footer") {
+                if matches!(
+                    prop_name.as_str(),
+                    "model" | "delegate" | "header" | "footer"
+                ) {
                     self.enqueue_container(object_id);
                 } else if matches!(
                     prop_name.as_str(),
@@ -2699,7 +3046,10 @@ impl Engine {
                 }
             }
             BuiltinKind::ScriptModel => {
-                if prop_name == "values" || prop_name == "objectProp" || prop_name == "comparisonMode" {
+                if prop_name == "values"
+                    || prop_name == "objectProp"
+                    || prop_name == "comparisonMode"
+                {
                     self.notify_model_changed(object_id);
                 }
             }
@@ -2787,7 +3137,20 @@ impl Engine {
         let has_state_property = object.property_index("state").is_some();
         self.objects.insert(id, object);
         self.geometry_dirty = true;
-        self.mark_frame_dirty();
+        self.note_object_dirty(id);
+        // Backfill the video-slot index for objects that carried the
+        // marker before insertion (native media objects set it right
+        // after creation, so this is normally a no-op miss path).
+        if let Some(obj) = self.objects.get(&id) {
+            if let Some(value) = obj
+                .dynamic_properties
+                .get("__kaniFrameSlot")
+                .cloned()
+                .or_else(|| obj.property("__kaniFrameSlot").map(|p| p.value.clone()))
+            {
+                self.index_video_slot_write(id, "__kaniFrameSlot", &value);
+            }
+        }
         if is_state_related || has_state_property {
             self.state_sync_needed = true;
         }
@@ -2802,7 +3165,13 @@ impl Engine {
         if self.objects.get(&object).is_none() {
             return false;
         }
-        self.mark_frame_dirty();
+        // The parent subtree (and the whole document when the destroyed
+        // object is a root-level orphan) changed.
+        match self.objects.get(&object).and_then(|obj| obj.parent) {
+            Some(parent) => self.note_object_dirty(parent),
+            None => self.mark_frame_dirty(),
+        }
+        self.remove_video_slot_index(object);
         if self.connection_objects.contains(&object) {
             self.connection_objects.retain(|id| *id != object);
             self.connection_index_dirty = true;
@@ -2816,11 +3185,7 @@ impl Engine {
         let builtin = obj.builtin;
         let parent = obj.parent;
         let children = obj.children.clone();
-        let destruction_handlers = obj
-            .handlers
-            .get("destruction")
-            .cloned()
-            .unwrap_or_default();
+        let destruction_handlers = obj.handlers.get("destruction").cloned().unwrap_or_default();
         let mut affected_containers: Vec<ObjectId> = Vec::new();
         for (container, items) in self.container_instances.iter_mut() {
             if *container != object && items.contains(&object) {
@@ -2830,16 +3195,16 @@ impl Engine {
         }
         self.cancel_async_job(object);
         self.native_methods.retain(|(owner, _), _| *owner != object);
-        self.native_property_listeners.retain(|(owner, _), _| *owner != object);
+        self.native_property_listeners
+            .retain(|(owner, _), _| *owner != object);
         let owned_groups: Vec<ObjectId> = self
             .group_objects
             .iter()
             .filter(|((owner, _), _)| *owner == object)
             .map(|(_, group)| *group)
             .collect();
-        self.group_objects.retain(|(owner, _), group| {
-            *owner != object && *group != object
-        });
+        self.group_objects
+            .retain(|(owner, _), group| *owner != object && *group != object);
         self.group_owners.remove(&object);
         self.aliases.retain(|pid, _| pid.object != object);
         self.alias_targets.retain(|pid, target| {
@@ -2847,23 +3212,21 @@ impl Engine {
                 && match target {
                     AliasTarget::Property(target_pid) => target_pid.object != object,
                     AliasTarget::Object(target_object) => *target_object != object,
-                    AliasTarget::Synthetic { object: target_object, .. } => {
-                        *target_object != object
-                    }
+                    AliasTarget::Synthetic {
+                        object: target_object,
+                        ..
+                    } => *target_object != object,
                 }
         });
         self.reverse_aliases.retain(|target, aliases| {
-            target.object != object
-                && {
-                    aliases.retain(|alias| alias.object != object);
-                    !aliases.is_empty()
-                }
+            target.object != object && {
+                aliases.retain(|alias| alias.object != object);
+                !aliases.is_empty()
+            }
         });
-        self.behaviors.retain(|pid, behavior| {
-            pid.object != object && *behavior != object
-        });
-        self.behaviors_running
-            .retain(|pid, _| pid.object != object);
+        self.behaviors
+            .retain(|pid, behavior| pid.object != object && *behavior != object);
+        self.behaviors_running.retain(|pid, _| pid.object != object);
         self.animation_groups.remove(&object);
         for group in owned_groups {
             if self.objects.contains_key(&group) {
@@ -2987,10 +3350,7 @@ impl Engine {
         // Remove bindings owned/evaluated on this object (dependencies).
         let binding_ids: Vec<BindingId> = self.bindings.keys().copied().collect();
         for bid in binding_ids {
-            let target_object = self
-                .bindings
-                .get(&bid)
-                .map(|binding| binding.target.object);
+            let target_object = self.bindings.get(&bid).map(|binding| binding.target.object);
             if target_object == Some(object) {
                 self.remove_binding(bid);
             }
@@ -3041,8 +3401,7 @@ impl Engine {
             .scopes
             .iter()
             .filter(|(_, scope)| {
-                scope.scope_object == object
-                    || !self.objects.contains_key(&scope.scope_object)
+                scope.scope_object == object || !self.objects.contains_key(&scope.scope_object)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -3092,12 +3451,12 @@ impl Engine {
         property: &str,
         source: impl Into<String>,
     ) -> Result<(), RuntimeError> {
-        let pid = self
-            .property_id(object, property)
-            .ok_or_else(|| RuntimeError::UnknownProperty {
-                object,
-                property: property.to_string(),
-            })?;
+        let pid =
+            self.property_id(object, property)
+                .ok_or_else(|| RuntimeError::UnknownProperty {
+                    object,
+                    property: property.to_string(),
+                })?;
         self.install_binding(pid, source.into(), None);
         Ok(())
     }
@@ -3387,9 +3746,7 @@ impl Engine {
 
         self.scope_stack.push(source_object);
         let previous_scope_override = self.binding_scope_override;
-        self.binding_scope_override = binding
-            .lexical_scope
-            .map(|scope| (target.object, scope));
+        self.binding_scope_override = binding.lexical_scope.map(|scope| (target.object, scope));
         self.dep_recorder = Some(std::mem::take(&mut self.dep_recorder_scratch));
         let mut js = match self.js.take() {
             Some(js) => js,
@@ -3680,11 +4037,7 @@ impl Engine {
         self.bindings.get(&bid).and_then(|b| b.error.clone())
     }
 
-    pub fn dependencies_of(
-        &self,
-        object: ObjectId,
-        property: &str,
-    ) -> Vec<(ObjectId, String)> {
+    pub fn dependencies_of(&self, object: ObjectId, property: &str) -> Vec<(ObjectId, String)> {
         self.binding_info(object, property)
             .map(|info| info.dependencies)
             .unwrap_or_default()
@@ -3713,7 +4066,7 @@ impl Engine {
         if !self.objects.contains_key(&object) {
             return Err(RuntimeError::UnknownObject(object));
         }
-        self.mark_frame_dirty();
+        self.note_object_dirty(object);
         self.pending_signals.push_back(PendingSignal {
             object,
             signal: signal.to_string(),
@@ -3740,7 +4093,7 @@ impl Engine {
             && self.signal_depth < 64
             && (self.js.is_some() || self.js_reentry.is_some())
         {
-            self.mark_frame_dirty();
+            self.note_object_dirty(object);
             self.signal_depth += 1;
             self.dispatch_event(PendingEvent::Signal(PendingSignal {
                 object,
@@ -3857,11 +4210,7 @@ impl Engine {
         } else {
             return;
         };
-        let previous_reentry = if nested {
-            None
-        } else {
-            self.js_reentry.take()
-        };
+        let previous_reentry = if nested { None } else { self.js_reentry.take() };
         self.js_reentry = js.fork();
         self.scope_stack.push(handler.owner);
         let result = js.exec(&handler.body, self, handler.params.as_ref(), args);
@@ -3903,11 +4252,7 @@ impl Engine {
         } else {
             return;
         };
-        let previous_reentry = if nested {
-            None
-        } else {
-            self.js_reentry.take()
-        };
+        let previous_reentry = if nested { None } else { self.js_reentry.take() };
         self.js_reentry = js.fork();
         let pushed = self.objects.contains_key(&connection.scope);
         if pushed {
@@ -4017,11 +4362,9 @@ impl Engine {
         scope_object: ObjectId,
         source: &str,
     ) -> Result<QmlValue, LoadError> {
-        let mut js = self.js.take().ok_or_else(|| {
-            LoadError::Unsupported {
-                what: "script evaluator unavailable".to_string(),
-                line: 0,
-            }
+        let mut js = self.js.take().ok_or_else(|| LoadError::Unsupported {
+            what: "script evaluator unavailable".to_string(),
+            line: 0,
         })?;
         self.js_reentry = js.fork();
         self.scope_stack.push(scope_object);
@@ -4122,7 +4465,7 @@ impl Engine {
                 );
                 self.timer_elapsed.remove(&object);
             }
-            self.mark_frame_dirty();
+            self.note_object_dirty(object);
             self.pending_signals.push_back(PendingSignal {
                 object,
                 signal: "triggered".to_string(),
@@ -4426,10 +4769,7 @@ impl Engine {
             .get_property(target, &spec.property)
             .unwrap_or(QmlValue::Undefined);
         let from_value = match &spec.from_prop {
-            QmlValue::Undefined | QmlValue::Null => context
-                .from_default
-                .clone()
-                .unwrap_or(current),
+            QmlValue::Undefined | QmlValue::Null => context.from_default.clone().unwrap_or(current),
             other => other.clone(),
         };
         let to_value = match &spec.to_prop {
@@ -4453,13 +4793,7 @@ impl Engine {
     fn apply_timeline_property(&mut self, run: &TimelinePropertyRun, value: &QmlValue) {
         let previous = self.behavior_bypass;
         self.behavior_bypass = true;
-        let _ = self.assign_named_property(
-            run.target,
-            &run.property,
-            value.clone(),
-            false,
-            false,
-        );
+        let _ = self.assign_named_property(run.target, &run.property, value.clone(), false, false);
         self.behavior_bypass = previous;
     }
 
@@ -4503,17 +4837,11 @@ impl Engine {
         } else {
             return;
         };
-        let previous_reentry = if nested {
-            None
-        } else {
-            self.js_reentry.take()
-        };
+        let previous_reentry = if nested { None } else { self.js_reentry.take() };
         self.js_reentry = js.fork();
         self.scope_stack.push(scope);
         let result = match js.eval(&source, self) {
-            Ok(callback @ QmlValue::Function(_)) => {
-                js.invoke_callable(self, callback, Vec::new())
-            }
+            Ok(callback @ QmlValue::Function(_)) => js.invoke_callable(self, callback, Vec::new()),
             other => other,
         };
         self.scope_stack.pop();
@@ -4731,13 +5059,8 @@ impl Engine {
             });
             let previous = self.behavior_bypass;
             self.behavior_bypass = true;
-            let _ = self.assign_named_property(
-                group,
-                "running",
-                QmlValue::Bool(false),
-                false,
-                false,
-            );
+            let _ =
+                self.assign_named_property(group, "running", QmlValue::Bool(false), false, false);
             self.behavior_bypass = previous;
             self.animation_groups.remove(&group);
         } else {
@@ -4876,7 +5199,10 @@ impl Engine {
                 false,
             );
             self.behavior_bypass = previous;
-            self.mark_frame_dirty();
+            // The FrameAnimation object itself is the changed node; its
+            // handlers typically drive visuals elsewhere, and those
+            // property writes record their own precise stamps.
+            self.note_object_dirty(object);
             self.pending_signals.push_back(PendingSignal {
                 object,
                 signal: "triggered".to_string(),
@@ -4894,17 +5220,11 @@ impl Engine {
             if !self.objects.contains_key(&property.object) {
                 continue;
             }
-            let (finished, _) =
-                self.advance_timeline_node(&mut state.node, dt, &state.context);
+            let (finished, _) = self.advance_timeline_node(&mut state.node, dt, &state.context);
             if finished {
                 let previous = self.behavior_bypass;
                 self.behavior_bypass = true;
-                let _ = self.assign_property_id(
-                    property,
-                    state.to_value.clone(),
-                    false,
-                    false,
-                );
+                let _ = self.assign_property_id(property, state.to_value.clone(), false, false);
                 self.behavior_bypass = previous;
             } else {
                 self.behaviors_running.insert(property, state);
@@ -4927,9 +5247,7 @@ impl Engine {
         };
         match builtin {
             BuiltinKind::Loader => self.update_loader_container(object),
-            BuiltinKind::Repeater | BuiltinKind::Instantiator => {
-                self.rebuild_instances(object)
-            }
+            BuiltinKind::Repeater | BuiltinKind::Instantiator => self.rebuild_instances(object),
             BuiltinKind::ListView | BuiltinKind::GridView => {
                 self.rebuild_instances(object);
                 self.update_view_extras(object);
@@ -4970,7 +5288,13 @@ impl Engine {
         if let Some(pid) = self.property_id(object, name) {
             let _ = self.assign_property_id(pid, value, true, false);
         } else if let Some(obj) = self.objects.get_mut(&object) {
-            obj.dynamic_properties.insert(name.to_string(), value);
+            let previous = obj.dynamic_properties.get(name).cloned();
+            obj.dynamic_properties
+                .insert(name.to_string(), value.clone());
+            self.index_video_slot_write(object, name, &value);
+            if previous.as_ref() != Some(&value) {
+                self.note_object_dirty(object);
+            }
         }
         if let Some(new_item) = new_item {
             if previous_object != Some(new_item)
@@ -5049,7 +5373,11 @@ impl Engine {
             match path {
                 Some(path) if path.is_file() => {
                     let lexical_scope = self.objects.get(&loader).map(|obj| obj.scope);
-                    match self.instantiate_file_component_with_scope(&path, Some(loader), lexical_scope) {
+                    match self.instantiate_file_component_with_scope(
+                        &path,
+                        Some(loader),
+                        lexical_scope,
+                    ) {
                         Ok(created) => {
                             item = Some(created);
                             status = 1.0;
@@ -5059,10 +5387,7 @@ impl Engine {
                             self.diagnostics.push(
                                 Diagnostic::new(
                                     Severity::Error,
-                                    format!(
-                                        "Loader failed to load '{}': {error}",
-                                        path.display()
-                                    ),
+                                    format!("Loader failed to load '{}': {error}", path.display()),
                                 )
                                 .with_object(loader),
                             );
@@ -5109,10 +5434,7 @@ impl Engine {
         }
     }
 
-    fn push_map_model_specs(
-        map: &BTreeMap<String, QmlValue>,
-        specs: &mut Vec<ModelSpec>,
-    ) {
+    fn push_map_model_specs(map: &BTreeMap<String, QmlValue>, specs: &mut Vec<ModelSpec>) {
         let values = map
             .get("values")
             .or_else(|| map.get("items"))
@@ -5269,12 +5591,7 @@ impl Engine {
                 self.set_delegate_property(item, role, QmlValue::Undefined, false);
             }
         }
-        self.set_delegate_property(
-            item,
-            "index",
-            QmlValue::Number(spec.index as f64),
-            true,
-        );
+        self.set_delegate_property(item, "index", QmlValue::Number(spec.index as f64), true);
         self.set_delegate_property(item, "modelData", spec.model_data.clone(), true);
         self.set_delegate_property(item, "model", Self::delegate_model_map(spec), true);
         let mut roles = Vec::new();
@@ -5330,22 +5647,17 @@ impl Engine {
         component_id: ObjectId,
         parent: ObjectId,
     ) -> Result<ObjectId, LoadError> {
-        let template = self
-            .component_template_of(component_id)
-            .ok_or_else(|| LoadError::Unsupported {
-                what: "container delegate has no template".to_string(),
-                line: 0,
-            })?;
+        let template =
+            self.component_template_of(component_id)
+                .ok_or_else(|| LoadError::Unsupported {
+                    what: "container delegate has no template".to_string(),
+                    line: 0,
+                })?;
         let lexical_scope = self.objects.get(&component_id).map(|obj| obj.scope);
         let imports = lexical_scope
             .and_then(|scope| self.scope_imports.get(&scope).cloned())
             .unwrap_or_default();
-        self.instantiate_component_with_imports(
-            &template,
-            Some(parent),
-            lexical_scope,
-            imports,
-        )
+        self.instantiate_component_with_imports(&template, Some(parent), lexical_scope, imports)
     }
 
     fn rebuild_instances(&mut self, container: ObjectId) {
@@ -5361,11 +5673,7 @@ impl Engine {
             return;
         };
         let specs = self.model_specs(&model);
-        let previous_component = self
-            .container_component
-            .get(&container)
-            .copied()
-            .flatten();
+        let previous_component = self.container_component.get(&container).copied().flatten();
         let old_instances = self
             .container_instances
             .remove(&container)
@@ -5380,7 +5688,11 @@ impl Engine {
             }
         }
         let mut items: Vec<ObjectId> = Vec::new();
-        let old_roles = self.container_roles.get(&container).cloned().unwrap_or_default();
+        let old_roles = self
+            .container_roles
+            .get(&container)
+            .cloned()
+            .unwrap_or_default();
         let mut all_roles = BTreeSet::new();
         for spec in &specs {
             for role in spec.roles.keys() {
@@ -5404,11 +5716,7 @@ impl Engine {
             };
             for spec in &specs {
                 let existing = old_instances.get(spec.index).copied().filter(|id| {
-                    *id != container
-                        && self
-                            .objects
-                            .get(id)
-                            .is_some_and(|item| !item.destroyed)
+                    *id != container && self.objects.get(id).is_some_and(|item| !item.destroyed)
                 });
                 let item = match existing {
                     Some(item) => item,
@@ -5418,9 +5726,7 @@ impl Engine {
                             self.diagnostics.push(
                                 Diagnostic::new(
                                     Severity::Error,
-                                    format!(
-                                        "container delegate failed to instantiate: {error}"
-                                    ),
+                                    format!("container delegate failed to instantiate: {error}"),
                                 )
                                 .with_object(container),
                             );
@@ -5433,10 +5739,7 @@ impl Engine {
             }
             let keep: HashSet<ObjectId> = items.iter().copied().collect();
             for old in old_instances {
-                if !keep.contains(&old)
-                    && old != container
-                    && self.objects.contains_key(&old)
-                {
+                if !keep.contains(&old) && old != container && self.objects.contains_key(&old) {
                     self.destroy_object(old);
                 }
             }
@@ -5449,8 +5752,7 @@ impl Engine {
         }
         let count = items.len();
         self.container_instances.insert(container, items.clone());
-        self.container_component
-            .insert(container, component);
+        self.container_component.insert(container, component);
         if !new_roles.is_empty() {
             self.container_roles.insert(container, new_roles);
         } else {
@@ -5475,11 +5777,7 @@ impl Engine {
                 .map(|value| value as i64)
                 .unwrap_or(-1);
             if count > 0 && current < 0 {
-                self.set_container_property(
-                    container,
-                    "currentIndex",
-                    QmlValue::Number(0.0),
-                );
+                self.set_container_property(container, "currentIndex", QmlValue::Number(0.0));
             }
         }
     }
@@ -5489,7 +5787,8 @@ impl Engine {
         component_id: ObjectId,
         parent: ObjectId,
     ) -> Option<ObjectId> {
-        self.instantiate_delegate_component(component_id, parent).ok()
+        self.instantiate_delegate_component(component_id, parent)
+            .ok()
     }
 
     fn read_component_property(&self, object: ObjectId, property: &str) -> Option<ObjectId> {
@@ -5550,7 +5849,10 @@ impl Engine {
     }
 
     fn view_section_config(&self, view: ObjectId) -> Option<(String, ObjectId, i64)> {
-        let group = self.group_objects.get(&(view, "section".to_string())).copied()?;
+        let group = self
+            .group_objects
+            .get(&(view, "section".to_string()))
+            .copied()?;
         let property = match self.get_property(group, "property").ok()? {
             QmlValue::String(text) if !text.is_empty() => text,
             _ => return None,
@@ -5589,7 +5891,11 @@ impl Engine {
             other => other.to_js_string(),
         };
         if criteria == 1 {
-            label = label.chars().next().map(|ch| ch.to_string()).unwrap_or_default();
+            label = label
+                .chars()
+                .next()
+                .map(|ch| ch.to_string())
+                .unwrap_or_default();
         } else if criteria == 2 {
             label.clear();
         }
@@ -5622,17 +5928,10 @@ impl Engine {
             let label = Self::section_label_for_spec(spec, &property, criteria);
             labels.push(label.clone());
             if label.is_some() && label != previous {
-                if let Some(section_item) =
-                    self.instantiate_component_at(delegate_component, view)
+                if let Some(section_item) = self.instantiate_component_at(delegate_component, view)
                 {
-                    let label_value =
-                        QmlValue::String(label.clone().unwrap_or_default());
-                    self.set_delegate_property(
-                        section_item,
-                        "section",
-                        label_value.clone(),
-                        true,
-                    );
+                    let label_value = QmlValue::String(label.clone().unwrap_or_default());
+                    self.set_delegate_property(section_item, "section", label_value.clone(), true);
                     self.set_delegate_property(
                         section_item,
                         "index",
@@ -5652,12 +5951,7 @@ impl Engine {
             .unwrap_or_default();
         for (index, item) in delegates.into_iter().enumerate() {
             if let Some(label) = labels.get(index).cloned().flatten() {
-                self.set_delegate_property(
-                    item,
-                    "section",
-                    QmlValue::String(label),
-                    true,
-                );
+                self.set_delegate_property(item, "section", QmlValue::String(label), true);
             }
         }
         self.rebind_subtree_bindings(view);
@@ -5750,11 +6044,7 @@ impl Engine {
             let live: Vec<ObjectId> = items
                 .into_iter()
                 .filter(|id| {
-                    *id != container
-                        && self
-                            .objects
-                            .get(id)
-                            .is_some_and(|obj| !obj.destroyed)
+                    *id != container && self.objects.get(id).is_some_and(|obj| !obj.destroyed)
                 })
                 .collect();
             let count = live.len();
@@ -5770,11 +6060,7 @@ impl Engine {
                     .iter()
                     .map(|id| QmlValue::Object(*id))
                     .collect::<Vec<_>>();
-                self.set_container_property(
-                    container,
-                    "instances",
-                    QmlValue::Array(instances),
-                );
+                self.set_container_property(container, "instances", QmlValue::Array(instances));
             }
             if matches!(
                 self.objects.get(&container).map(|obj| obj.builtin),
@@ -5823,9 +6109,7 @@ impl Engine {
         self.model_rows.get(&model).cloned().unwrap_or_default()
     }
 
-    fn compute_list_model_roles(
-        rows: &[BTreeMap<String, QmlValue>],
-    ) -> Vec<String> {
+    fn compute_list_model_roles(rows: &[BTreeMap<String, QmlValue>]) -> Vec<String> {
         let mut roles = BTreeSet::new();
         for row in rows {
             for role in row.keys() {
@@ -5851,11 +6135,7 @@ impl Engine {
                 .ok()
                 .is_some_and(|value| value.is_truthy());
             if !dynamic && self.property_id(model, "dynamicRoles").is_some() {
-                let _ = self.set_container_property(
-                    model,
-                    "dynamicRoles",
-                    QmlValue::Bool(true),
-                );
+                let _ = self.set_container_property(model, "dynamicRoles", QmlValue::Bool(true));
             } else {
                 let _ = self.emit_signal(model, "dynamicRolesChanged", Vec::new());
             }
@@ -5909,7 +6189,9 @@ impl Engine {
     ) -> Option<Result<QmlValue, JsError>> {
         match name {
             "append" => {
-                let data = args.first().and_then(|value| self.list_model_value_map(value));
+                let data = args
+                    .first()
+                    .and_then(|value| self.list_model_value_map(value));
                 let Some(data) = data else {
                     return Some(Err(JsError::new("ListModel.append expects an object")));
                 };
@@ -5926,7 +6208,9 @@ impl Engine {
                     .and_then(QmlValue::as_f64)
                     .map(|value| value.trunc().max(0.0) as usize)
                     .unwrap_or(0);
-                let data = args.get(1).and_then(|value| self.list_model_value_map(value));
+                let data = args
+                    .get(1)
+                    .and_then(|value| self.list_model_value_map(value));
                 let Some(data) = data else {
                     return Some(Err(JsError::new("ListModel.insert expects an object")));
                 };
@@ -6027,7 +6311,9 @@ impl Engine {
                     .and_then(QmlValue::as_f64)
                     .map(|value| value.trunc().max(0.0) as usize)
                     .unwrap_or(usize::MAX);
-                let data = args.get(1).and_then(|value| self.list_model_value_map(value));
+                let data = args
+                    .get(1)
+                    .and_then(|value| self.list_model_value_map(value));
                 let Some(data) = data else {
                     return Some(Err(JsError::new("ListModel.set expects an object")));
                 };
@@ -6124,10 +6410,7 @@ impl Engine {
             self.pending_signals.push_back(PendingSignal {
                 object: model,
                 signal: signal.to_string(),
-                args: vec![
-                    QmlValue::Object(object),
-                    QmlValue::Number(index as f64),
-                ],
+                args: vec![QmlValue::Object(object), QmlValue::Number(index as f64)],
             });
         }
     }
@@ -6141,7 +6424,13 @@ impl Engine {
                 .and_then(|property| property.value.as_f64())
         };
         number(name)
-            .or_else(|| number(if horizontal { "implicitWidth" } else { "implicitHeight" }))
+            .or_else(|| {
+                number(if horizontal {
+                    "implicitWidth"
+                } else {
+                    "implicitHeight"
+                })
+            })
             .unwrap_or(0.0)
             .max(0.0)
     }
@@ -6213,10 +6502,10 @@ impl Engine {
             } else {
                 count.div_ceil(columns).max(1)
             };
-            let content_width = total_cols as f64 * cell_width
-                + total_cols.saturating_sub(1) as f64 * spacing;
-            let content_height = total_rows as f64 * cell_height
-                + total_rows.saturating_sub(1) as f64 * spacing;
+            let content_width =
+                total_cols as f64 * cell_width + total_cols.saturating_sub(1) as f64 * spacing;
+            let content_height =
+                total_rows as f64 * cell_height + total_rows.saturating_sub(1) as f64 * spacing;
             return (x, y, content_width, content_height);
         }
         let horizontal = obj
@@ -6235,8 +6524,7 @@ impl Engine {
         let mut total: f64 = 0.0;
         for (i, item) in items.iter().enumerate() {
             let extent = self.view_index_extent(*item, horizontal);
-            let cross = self
-                .view_index_extent(*item, !horizontal);
+            let cross = self.view_index_extent(*item, !horizontal);
             if i == index {
                 target_start = cursor;
             }
@@ -6380,10 +6668,7 @@ impl Engine {
     }
 
     fn view_step_current(&mut self, view: ObjectId, delta: i64) {
-        let count = self
-            .container_instances
-            .get(&view)
-            .map_or(0, Vec::len) as i64;
+        let count = self.container_instances.get(&view).map_or(0, Vec::len) as i64;
         if count <= 0 {
             return;
         }
@@ -6489,7 +6774,6 @@ impl Engine {
             _ => None,
         }
     }
-
 }
 
 fn easing_curve_from_name(name: &str) -> i32 {
@@ -6644,11 +6928,9 @@ fn timeline_targets_object(node: &TimelineNode, object: ObjectId) -> bool {
         }
         TimelineKind::Pause => false,
         TimelineKind::Script { object: script, .. } => *script == object,
-        TimelineKind::Sequential { children, .. } | TimelineKind::Parallel { children } => {
-            children
-                .iter()
-                .any(|child| timeline_targets_object(child, object))
-        }
+        TimelineKind::Sequential { children, .. } | TimelineKind::Parallel { children } => children
+            .iter()
+            .any(|child| timeline_targets_object(child, object)),
     }
 }
 
@@ -6690,9 +6972,7 @@ fn adjust_rotation_target(from: &QmlValue, to: &QmlValue, direction: i32) -> Qml
 
 pub(crate) fn interpolate_values(from: &QmlValue, to: &QmlValue, progress: f64) -> QmlValue {
     match (from, to) {
-        (QmlValue::Number(a), QmlValue::Number(b)) => {
-            QmlValue::Number(a + (b - a) * progress)
-        }
+        (QmlValue::Number(a), QmlValue::Number(b)) => QmlValue::Number(a + (b - a) * progress),
         (QmlValue::String(a), QmlValue::String(b)) => {
             if let (Some((ar, ag, ab, aa)), Some((br, bg, bb, ba))) =
                 (parse_color(a), parse_color(b))
@@ -6721,9 +7001,7 @@ pub(crate) fn interpolate_values(from: &QmlValue, to: &QmlValue, progress: f64) 
 
 pub(crate) fn values_equal(left: &QmlValue, right: &QmlValue) -> bool {
     match (left, right) {
-        (QmlValue::Number(a), QmlValue::Number(b)) => {
-            (a.is_nan() && b.is_nan()) || a == b
-        }
+        (QmlValue::Number(a), QmlValue::Number(b)) => (a.is_nan() && b.is_nan()) || a == b,
         _ => left.strict_eq(right),
     }
 }
@@ -6783,15 +7061,17 @@ impl JsHost for Engine {
         }
         if matches!(
             name,
-            "left" | "right" | "top" | "bottom"
-                | "horizontalCenter" | "verticalCenter" | "baseline"
+            "left"
+                | "right"
+                | "top"
+                | "bottom"
+                | "horizontalCenter"
+                | "verticalCenter"
+                | "baseline"
         ) {
             if let Some(obj) = self.objects.get(&object) {
                 if obj.property_index("width").is_some() && obj.property_index("height").is_some() {
-                    return Some(QmlValue::String(format!(
-                        "\u{1}anchor:{}:{name}",
-                        object.0
-                    )));
+                    return Some(QmlValue::String(format!("\u{1}anchor:{}:{name}", object.0)));
                 }
             }
         }
@@ -6812,8 +7092,7 @@ impl JsHost for Engine {
         let is_signal = self.objects.get(&object).is_some_and(|obj| {
             obj.signals.contains_key(name)
                 || name.strip_suffix("Changed").is_some_and(|prop| {
-                    obj.property_index(prop).is_some()
-                        || obj.dynamic_properties.contains_key(prop)
+                    obj.property_index(prop).is_some() || obj.dynamic_properties.contains_key(prop)
                 })
         });
         if is_signal {
@@ -6822,7 +7101,10 @@ impl JsHost for Engine {
                 signal: name.to_string(),
             }));
         }
-        if self.native_methods.contains_key(&(object, name.to_string())) {
+        if self
+            .native_methods
+            .contains_key(&(object, name.to_string()))
+        {
             return Some(QmlValue::Function(FunctionRef::Builtin(format!(
                 "native:{object}:{name}"
             ))));
@@ -6918,8 +7200,7 @@ impl JsHost for Engine {
             .binding_scope_override
             .filter(|(owner, _)| self.scope_stack.last().copied() == Some(*owner))
             .map(|(_, scope)| scope);
-        let scope = override_scope
-            .or_else(|| self.objects.get(&current).map(|obj| obj.scope))?;
+        let scope = override_scope.or_else(|| self.objects.get(&current).map(|obj| obj.scope))?;
         let mut scope_cursor = Some(scope);
         while let Some(scope_id) = scope_cursor {
             crate::profile::inc(&crate::profile::LOOKUP_ID_SCOPE_CHAIN_VISITED);
@@ -6960,9 +7241,17 @@ impl JsHost for Engine {
                 }
             }
             None
-        } else { None };
+        } else {
+            None
+        };
         drop(_imp_guard);
-        if let Some(value) = _imp_result { return if matches!(value, QmlValue::Object(_)) { Some(value) } else { Some(value) }; }
+        if let Some(value) = _imp_result {
+            return if matches!(value, QmlValue::Object(_)) {
+                Some(value)
+            } else {
+                Some(value)
+            };
+        }
         if let Some(value) = self.globals.get(name) {
             return Some(value.clone());
         }
@@ -6997,7 +7286,13 @@ impl JsHost for Engine {
             }
             if obj.dynamic_properties.contains_key(name) {
                 if let Some(obj) = self.objects.get_mut(&object) {
-                    obj.dynamic_properties.insert(name.to_string(), value);
+                    let previous = obj.dynamic_properties.get(name).cloned();
+                    obj.dynamic_properties
+                        .insert(name.to_string(), value.clone());
+                    self.index_video_slot_write(object, name, &value);
+                    if previous.as_ref() != Some(&value) {
+                        self.note_object_dirty(object);
+                    }
                 }
                 return Ok(());
             }
@@ -7008,8 +7303,7 @@ impl JsHost for Engine {
             .binding_scope_override
             .filter(|(owner, _)| self.scope_stack.last().copied() == Some(*owner))
             .map(|(_, scope)| scope);
-        let scope = override_scope
-            .or_else(|| self.objects.get(&current).map(|obj| obj.scope));
+        let scope = override_scope.or_else(|| self.objects.get(&current).map(|obj| obj.scope));
         if let Some(scope_id) = scope {
             let mut cursor = Some(scope_id);
             while let Some(id) = cursor {
@@ -7027,7 +7321,13 @@ impl JsHost for Engine {
             return Err(JsError::new(format!("unknown identifier '{name}'")));
         }
         if let Some(obj) = self.objects.get_mut(&current) {
-            obj.dynamic_properties.insert(name.to_string(), value);
+            let previous = obj.dynamic_properties.get(name).cloned();
+            obj.dynamic_properties
+                .insert(name.to_string(), value.clone());
+            self.index_video_slot_write(current, name, &value);
+            if previous.as_ref() != Some(&value) {
+                self.note_object_dirty(current);
+            }
             Ok(())
         } else {
             Err(JsError::new(format!("unknown identifier '{name}'")))
@@ -7112,7 +7412,10 @@ impl JsHost for Engine {
         if name == "destroy" {
             return true;
         }
-        if self.native_methods.contains_key(&(object, name.to_string())) {
+        if self
+            .native_methods
+            .contains_key(&(object, name.to_string()))
+        {
             return true;
         }
         if self.has_quick_method(object, name) {
@@ -7197,10 +7500,7 @@ impl JsHost for Engine {
             return Some(Ok(QmlValue::Undefined));
         }
         self.record_quick_method_dependencies(object, name, args);
-        if let Some(handler) = self
-            .native_methods
-            .remove(&(object, name.to_string()))
-        {
+        if let Some(handler) = self.native_methods.remove(&(object, name.to_string())) {
             let result = {
                 let mut handler = handler.borrow_mut();
                 handler(self, object, args)
@@ -7304,10 +7604,7 @@ impl JsHost for Engine {
                     Some(Ok(QmlValue::Undefined))
                 }
                 "setSource" => {
-                    let source = args
-                        .first()
-                        .map(QmlValue::to_js_string)
-                        .unwrap_or_default();
+                    let source = args.first().map(QmlValue::to_js_string).unwrap_or_default();
                     Some(
                         self.assign_named_property(
                             object,
@@ -7537,15 +7834,11 @@ impl JsHost for Engine {
         if !matches!(callback, QmlValue::Function(_)) {
             return Err(JsError::new("signal callback is not a function"));
         }
-        if self
-            .signal_connections
-            .iter()
-            .any(|connection| {
-                connection.object == object
-                    && connection.signal == signal
-                    && connection.callback == callback
-            })
-        {
+        if self.signal_connections.iter().any(|connection| {
+            connection.object == object
+                && connection.signal == signal
+                && connection.callback == callback
+        }) {
             return Ok(());
         }
         let scope = self
@@ -7622,8 +7915,6 @@ impl Engine {
         Ok(())
     }
 }
-
-
 
 // ---------------------------------------------------------------------------
 // QtQuick core additions: focus, keyboard, Keys, TextInput, geometry, grabbing
@@ -7834,7 +8125,11 @@ impl Engine {
             }
             "positionToRectangle" => {
                 self.record_quick_dependency(object, "cursorPosition");
-                if let Some(group) = self.group_objects.get(&(object, "font".to_string())).copied() {
+                if let Some(group) = self
+                    .group_objects
+                    .get(&(object, "font".to_string()))
+                    .copied()
+                {
                     self.record_quick_dependency(group, "pixelSize");
                 }
             }
@@ -7886,10 +8181,7 @@ impl Engine {
     pub fn set_clipboard_text(&mut self, text: impl Into<String>) {
         let text = text.into();
         self.clipboard_text = text.clone();
-        let _ = self.call_native_global(
-            "__kani_clipboard_set",
-            &[QmlValue::String(text)],
-        );
+        let _ = self.call_native_global("__kani_clipboard_set", &[QmlValue::String(text)]);
     }
 
     fn clipboard_get(&mut self) -> String {
@@ -7904,10 +8196,7 @@ impl Engine {
 
     fn clipboard_set(&mut self, text: String) {
         self.clipboard_text = text.clone();
-        let _ = self.call_native_global(
-            "__kani_clipboard_set",
-            &[QmlValue::String(text)],
-        );
+        let _ = self.call_native_global("__kani_clipboard_set", &[QmlValue::String(text)]);
     }
 
     // ------------------------------------------------------------------
@@ -7978,11 +8267,7 @@ impl Engine {
             }
             None
         }
-        fn first_focusable(
-            engine: &Engine,
-            object: ObjectId,
-            depth: usize,
-        ) -> Option<ObjectId> {
+        fn first_focusable(engine: &Engine, object: ObjectId, depth: usize) -> Option<ObjectId> {
             if depth > 128 {
                 return None;
             }
@@ -8017,8 +8302,7 @@ impl Engine {
             }
             None
         }
-        descendant_with_focus(self, scope, 0)
-            .or_else(|| first_focusable(self, scope, 0))
+        descendant_with_focus(self, scope, 0).or_else(|| first_focusable(self, scope, 0))
     }
 
     fn focus_ancestors(&self, item: ObjectId) -> Vec<ObjectId> {
@@ -8088,8 +8372,11 @@ impl Engine {
                 target_id == *id || (is_scope && new_ancestors.contains(id))
             });
             if obj.property_index("activeFocus").is_some()
-                && obj.property("activeFocus").map(|p| p.value.is_truthy()).unwrap_or(false)
-                != should_active
+                && obj
+                    .property("activeFocus")
+                    .map(|p| p.value.is_truthy())
+                    .unwrap_or(false)
+                    != should_active
             {
                 let _ = self.assign_named_property(
                     *id,
@@ -8178,7 +8465,10 @@ impl Engine {
                 );
             }
         }
-        self.mark_frame_dirty();
+        match target {
+            Some(item) => self.note_object_dirty(item),
+            None => self.mark_frame_dirty(),
+        }
     }
 
     pub(crate) fn request_active_focus(&mut self, item: ObjectId) {
@@ -8534,8 +8824,7 @@ impl Engine {
         }
         if !accepted {
             for ancestor in chain.iter().skip(1) {
-                accepted =
-                    self.dispatch_keys_handlers(*ancestor, event.key, pressed, event_object);
+                accepted = self.dispatch_keys_handlers(*ancestor, event.key, pressed, event_object);
                 if accepted {
                     break;
                 }
@@ -8624,16 +8913,28 @@ impl Engine {
         let text = self.quick_string(object, "text");
         let len = text.chars().count() as i64;
         let cursor = self.quick_int(object, "cursorPosition", 0).clamp(0, len);
-        let mut start = self.quick_int(object, "selectionStart", cursor).clamp(0, len);
+        let mut start = self
+            .quick_int(object, "selectionStart", cursor)
+            .clamp(0, len);
         let mut end = self.quick_int(object, "selectionEnd", cursor).clamp(0, len);
         if self.quick_int(object, "cursorPosition", 0) != cursor {
-            self.ti_assign(object, "cursorPosition", QmlValue::Number(cursor as f64), false);
+            self.ti_assign(
+                object,
+                "cursorPosition",
+                QmlValue::Number(cursor as f64),
+                false,
+            );
         }
         if start > end {
             std::mem::swap(&mut start, &mut end);
         }
         if self.quick_int(object, "selectionStart", start) != start {
-            self.ti_assign(object, "selectionStart", QmlValue::Number(start as f64), false);
+            self.ti_assign(
+                object,
+                "selectionStart",
+                QmlValue::Number(start as f64),
+                false,
+            );
         }
         if self.quick_int(object, "selectionEnd", end) != end {
             self.ti_assign(object, "selectionEnd", QmlValue::Number(end as f64), false);
@@ -8648,7 +8949,11 @@ impl Engine {
         if start == end {
             return String::new();
         }
-        let (lo, hi) = if start < end { (start, end) } else { (end, start) };
+        let (lo, hi) = if start < end {
+            (start, end)
+        } else {
+            (end, start)
+        };
         text.chars().skip(lo).take(hi - lo).collect()
     }
 
@@ -8827,29 +9132,67 @@ impl Engine {
         match prop_name {
             "text" => {
                 let cursor = self.quick_int(object, "cursorPosition", 0).clamp(0, len);
-                let start = self.quick_int(object, "selectionStart", cursor).clamp(0, len);
+                let start = self
+                    .quick_int(object, "selectionStart", cursor)
+                    .clamp(0, len);
                 let end = self.quick_int(object, "selectionEnd", cursor).clamp(0, len);
-                self.ti_assign(object, "cursorPosition", QmlValue::Number(cursor as f64), false);
-                self.ti_assign(object, "selectionStart", QmlValue::Number(start as f64), false);
+                self.ti_assign(
+                    object,
+                    "cursorPosition",
+                    QmlValue::Number(cursor as f64),
+                    false,
+                );
+                self.ti_assign(
+                    object,
+                    "selectionStart",
+                    QmlValue::Number(start as f64),
+                    false,
+                );
                 self.ti_assign(object, "selectionEnd", QmlValue::Number(end as f64), false);
             }
             "cursorPosition" => {
                 let cursor = self.quick_int(object, "cursorPosition", 0).clamp(0, len);
-                self.ti_assign(object, "cursorPosition", QmlValue::Number(cursor as f64), false);
-                self.ti_assign(object, "selectionStart", QmlValue::Number(cursor as f64), false);
-                self.ti_assign(object, "selectionEnd", QmlValue::Number(cursor as f64), false);
+                self.ti_assign(
+                    object,
+                    "cursorPosition",
+                    QmlValue::Number(cursor as f64),
+                    false,
+                );
+                self.ti_assign(
+                    object,
+                    "selectionStart",
+                    QmlValue::Number(cursor as f64),
+                    false,
+                );
+                self.ti_assign(
+                    object,
+                    "selectionEnd",
+                    QmlValue::Number(cursor as f64),
+                    false,
+                );
             }
             "selectionStart" | "selectionEnd" => {
-                let start = self
-                    .quick_int(object, "selectionStart", 0)
-                    .clamp(0, len);
+                let start = self.quick_int(object, "selectionStart", 0).clamp(0, len);
                 let end = self.quick_int(object, "selectionEnd", 0).clamp(0, len);
-                self.ti_assign(object, "selectionStart", QmlValue::Number(start as f64), false);
+                self.ti_assign(
+                    object,
+                    "selectionStart",
+                    QmlValue::Number(start as f64),
+                    false,
+                );
                 self.ti_assign(object, "selectionEnd", QmlValue::Number(end as f64), false);
                 let cursor = self.quick_int(object, "cursorPosition", 0);
-                let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                let (lo, hi) = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
                 if cursor < lo || cursor > hi {
-                    let new_cursor = if prop_name == "selectionStart" { end } else { start };
+                    let new_cursor = if prop_name == "selectionStart" {
+                        end
+                    } else {
+                        start
+                    };
                     self.ti_assign(
                         object,
                         "cursorPosition",
@@ -8917,12 +9260,7 @@ impl Engine {
             .is_some_and(|pid| self.target_bindings.contains_key(&pid));
         if !acceptable_bound {
             let acceptable = self.ti_acceptable_input(object, &new_text);
-            self.ti_assign(
-                object,
-                "acceptableInput",
-                QmlValue::Bool(acceptable),
-                false,
-            );
+            self.ti_assign(object, "acceptableInput", QmlValue::Bool(acceptable), false);
         }
         if !was_internal {
             self.text_input_internal.remove(&object);
@@ -8934,7 +9272,7 @@ impl Engine {
                 args: vec![QmlValue::String(new_text)],
             });
         }
-        self.mark_frame_dirty();
+        self.note_object_dirty(object);
     }
 
     fn ti_replace_range(
@@ -9013,14 +9351,7 @@ impl Engine {
             }
         }
         let cursor = start + replacement_chars.len();
-        self.ti_apply_text_state(
-            object,
-            candidate_text,
-            cursor,
-            cursor,
-            cursor,
-            from_user,
-        );
+        self.ti_apply_text_state(object, candidate_text, cursor, cursor, cursor, from_user);
         true
     }
 
@@ -9035,10 +9366,15 @@ impl Engine {
         let text = self.quick_string(object, "text");
         let chars: Vec<char> = text.chars().collect();
         let len = chars.len();
-        let cursor = self.quick_int(object, "cursorPosition", 0).clamp(0, len as i64) as usize;
-        let mut sel_start =
-            self.quick_int(object, "selectionStart", 0).clamp(0, len as i64) as usize;
-        let mut sel_end = self.quick_int(object, "selectionEnd", 0).clamp(0, len as i64) as usize;
+        let cursor = self
+            .quick_int(object, "cursorPosition", 0)
+            .clamp(0, len as i64) as usize;
+        let mut sel_start = self
+            .quick_int(object, "selectionStart", 0)
+            .clamp(0, len as i64) as usize;
+        let mut sel_end = self
+            .quick_int(object, "selectionEnd", 0)
+            .clamp(0, len as i64) as usize;
         if sel_start > sel_end {
             std::mem::swap(&mut sel_start, &mut sel_end);
         }
@@ -9126,12 +9462,7 @@ impl Engine {
                     self.ti_apply_text_state(object, text, new_cursor, s, e, false);
                 } else {
                     self.ti_apply_text_state(
-                        object,
-                        text,
-                        new_cursor,
-                        new_cursor,
-                        new_cursor,
-                        false,
+                        object, text, new_cursor, new_cursor, new_cursor, false,
                     );
                 }
                 true
@@ -9152,12 +9483,7 @@ impl Engine {
                     self.ti_apply_text_state(object, text, new_cursor, s, e, false);
                 } else {
                     self.ti_apply_text_state(
-                        object,
-                        text,
-                        new_cursor,
-                        new_cursor,
-                        new_cursor,
-                        false,
+                        object, text, new_cursor, new_cursor, new_cursor, false,
                     );
                 }
                 true
@@ -9277,7 +9603,11 @@ impl Engine {
         let len = text.chars().count() as i64;
         let start = start.clamp(0, len) as usize;
         let end = end.clamp(0, len) as usize;
-        let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
         self.ti_apply_text_state(object, text, hi, lo, hi, false);
     }
 
@@ -9441,11 +9771,7 @@ impl Engine {
         let height = self.quick_number(item, "height", 0.0);
         let result = self.create_object("ItemGrabResult", None);
         let url = format!("image://headless/{}.png", item.0);
-        let _ = self.set_property(
-            result,
-            "url",
-            QmlValue::String(url.clone()),
-        );
+        let _ = self.set_property(result, "url", QmlValue::String(url.clone()));
         let _ = self.set_property(result, "ready", QmlValue::Bool(true));
         let _ = self.set_property(result, "width", QmlValue::Number(width));
         let _ = self.set_property(result, "height", QmlValue::Number(height));
@@ -9506,10 +9832,7 @@ impl Engine {
             match name {
                 "select" => {
                     let start = args.first().and_then(QmlValue::as_f64).unwrap_or(0.0);
-                    let end = args
-                        .get(1)
-                        .and_then(QmlValue::as_f64)
-                        .unwrap_or(start);
+                    let end = args.get(1).and_then(QmlValue::as_f64).unwrap_or(start);
                     self.text_input_select_range(object, start as i64, end as i64);
                     return Some(Ok(QmlValue::Undefined));
                 }
@@ -9521,7 +9844,14 @@ impl Engine {
                 "deselect" => {
                     let cursor = self.quick_int(object, "cursorPosition", 0);
                     let text = self.quick_string(object, "text");
-                    self.ti_apply_text_state(object, text, cursor.max(0) as usize, cursor.max(0) as usize, cursor.max(0) as usize, false);
+                    self.ti_apply_text_state(
+                        object,
+                        text,
+                        cursor.max(0) as usize,
+                        cursor.max(0) as usize,
+                        cursor.max(0) as usize,
+                        false,
+                    );
                     return Some(Ok(QmlValue::Undefined));
                 }
                 "copy" => {
@@ -9538,7 +9868,11 @@ impl Engine {
                         if !self.quick_bool(object, "readOnly", false) {
                             let start = self.quick_int(object, "selectionStart", 0).max(0) as usize;
                             let end = self.quick_int(object, "selectionEnd", 0).max(0) as usize;
-                            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                            let (lo, hi) = if start <= end {
+                                (start, end)
+                            } else {
+                                (end, start)
+                            };
                             self.ti_replace_range(object, lo, hi, "", true);
                         }
                     }
@@ -9550,8 +9884,13 @@ impl Engine {
                         if !clip.is_empty() {
                             let start = self.quick_int(object, "selectionStart", 0).max(0) as usize;
                             let end = self.quick_int(object, "selectionEnd", 0).max(0) as usize;
-                            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
-                            let cursor = self.quick_int(object, "cursorPosition", 0).max(0) as usize;
+                            let (lo, hi) = if start <= end {
+                                (start, end)
+                            } else {
+                                (end, start)
+                            };
+                            let cursor =
+                                self.quick_int(object, "cursorPosition", 0).max(0) as usize;
                             let (s, e) = if lo != hi { (lo, hi) } else { (cursor, cursor) };
                             self.ti_replace_range(object, s, e, &clip, true);
                         }
@@ -9566,7 +9905,8 @@ impl Engine {
                         .max(0.0) as usize;
                     let text = args.get(1).map(QmlValue::to_js_string).unwrap_or_default();
                     if !self.quick_bool(object, "readOnly", false) {
-                        let old_cursor = self.quick_int(object, "cursorPosition", 0).max(0) as usize;
+                        let old_cursor =
+                            self.quick_int(object, "cursorPosition", 0).max(0) as usize;
                         let ok = self.ti_replace_range(object, position, position, &text, false);
                         if ok {
                             let inserted_len = text.chars().count();
@@ -9600,7 +9940,11 @@ impl Engine {
                         .unwrap_or(start as f64)
                         .max(0.0) as usize;
                     if !self.quick_bool(object, "readOnly", false) {
-                        let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                        let (lo, hi) = if start <= end {
+                            (start, end)
+                        } else {
+                            (end, start)
+                        };
                         self.ti_replace_range(object, lo, hi, "", false);
                     }
                     return Some(Ok(QmlValue::Undefined));
@@ -9623,7 +9967,10 @@ impl Engine {
                     rect.insert("x".to_string(), QmlValue::Number(position * char_width));
                     rect.insert("y".to_string(), QmlValue::Number(0.0));
                     rect.insert("width".to_string(), QmlValue::Number(char_width));
-                    rect.insert("height".to_string(), QmlValue::Number((font_size * 1.2).max(1.0)));
+                    rect.insert(
+                        "height".to_string(),
+                        QmlValue::Number((font_size * 1.2).max(1.0)),
+                    );
                     return Some(Ok(QmlValue::Map(rect)));
                 }
                 _ => {}

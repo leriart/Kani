@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kani_engine::{NodeKind, ShellRuntime};
@@ -83,8 +84,15 @@ fn run_ffmpeg(args: &[&str], out: &PathBuf) -> bool {
 fn make_video(path: &PathBuf) -> bool {
     run_ffmpeg(
         &[
-            "-f", "lavfi", "-i", "testsrc=size=32x24:rate=10:duration=0.4",
-            "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=32x24:rate=10:duration=0.4",
+            "-c:v",
+            "mpeg4",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
         ],
         path,
     )
@@ -93,15 +101,22 @@ fn make_video(path: &PathBuf) -> bool {
 fn make_gif(path: &PathBuf) -> bool {
     run_ffmpeg(
         &[
-            "-f", "lavfi", "-i", "testsrc=size=24x16:rate=10:duration=0.3",
-            "-vf", "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
-            "-loop", "0", "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=24x16:rate=10:duration=0.3",
+            "-vf",
+            "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+            "-loop",
+            "0",
+            "-y",
         ],
         path,
     )
 }
 
 fn video_nodes(scene: &kani_engine::Scene) -> Vec<(String, Option<(u32, u32, Vec<u8>, u64)>)> {
+    // Pixels are Arc-shared now; materialize Vec only for test comparison.
     scene
         .resolve()
         .iter()
@@ -115,7 +130,7 @@ fn video_nodes(scene: &kani_engine::Scene) -> Vec<(String, Option<(u32, u32, Vec
                 key.clone(),
                 frame
                     .as_ref()
-                    .map(|f| (f.width, f.height, f.rgba.clone(), *sequence)),
+                    .map(|f| (f.width, f.height, f.rgba.to_vec(), *sequence)),
             )),
             _ => None,
         })
@@ -219,7 +234,10 @@ fn qml_media_pipeline_reaches_scene_video_nodes_and_renderer() {
         .expect("VideoOutput node after tick");
     let (_, _, _, seq2) = output2.1.clone().expect("VideoOutput frame after tick");
     let (_, _, _, seq1) = output.1.clone().unwrap();
-    assert!(seq2 > seq1, "video frame sequence must advance: {seq1} -> {seq2}");
+    assert!(
+        seq2 > seq1,
+        "video frame sequence must advance: {seq1} -> {seq2}"
+    );
     let animated2 = videos2
         .iter()
         .find(|(key, _)| key.ends_with("anim.gif"))
@@ -234,7 +252,9 @@ fn qml_media_pipeline_reaches_scene_video_nodes_and_renderer() {
     // Render the scene through the headless wgpu renderer when available.
     match kani_engine::Renderer::new_headless(200, 100) {
         Ok(mut renderer) => {
-            let pixels = renderer.render_to_rgba(&scene2).expect("render media scene");
+            let pixels = renderer
+                .render_to_rgba(&scene2)
+                .expect("render media scene");
             assert_eq!(pixels.len(), 200 * 100 * 4);
             assert!(renderer.stats().video_frames_uploaded >= 1);
             assert!(renderer.video_texture_count() >= 1);
@@ -353,7 +373,10 @@ fn video_frame_updates_mark_runtime_frame_dirty() {
     runtime.flush();
     let _ = runtime.take_frame_dirty();
     runtime.flush();
-    assert!(!runtime.take_frame_dirty(), "static flush must not stay dirty");
+    assert!(
+        !runtime.take_frame_dirty(),
+        "static flush must not stay dirty"
+    );
 }
 
 #[test]
@@ -402,9 +425,11 @@ fn repeated_video_framebuffer_create_destroy_does_not_leak_fds() {
 
 #[test]
 fn live_video_frame_slot_update_marks_shell_dirty_without_ffmpeg() {
-    use std::sync::Arc;
-    use kani_runtime::state::{alloc_live_frame_slot, clear_live_frame_slot, store_live_frame, LiveVideoFrame};
+    use kani_runtime::state::{
+        LiveVideoFrame, alloc_live_frame_slot, clear_live_frame_slot, store_live_frame,
+    };
     use qml_runtime::QmlValue;
+    use std::sync::Arc;
 
     let mut runtime = make_runtime();
     runtime
@@ -429,7 +454,7 @@ fn live_video_frame_slot_update_marks_shell_dirty_without_ffmpeg() {
         Arc::new(LiveVideoFrame {
             width: 1,
             height: 1,
-            rgba: vec![255, 0, 0, 255],
+            rgba: Arc::from(vec![255, 0, 0, 255].into_boxed_slice()),
             sequence: 99,
         }),
     );

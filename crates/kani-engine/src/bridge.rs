@@ -17,15 +17,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use kani_render::{
-    looks_like_glsl, translate_glsl_fragment, validate_user_shader, BlurMode, Border, CaptureDef,
-    ClipRect, Color, Effect, EffectParams, GlslUniform, GlslUniformKind, Gradient, GradientStop,
-    HorizontalAlignment, ImageData, ImageFit, ImageSource, LineCap, LineJoin, MaskDef, NodeId,
-    NodeKind, PathCommand, RectF, Scene, ShaderTextureBinding, ShaderTextureSource, ShapePath,
-    Stroke, TextElideMode, TextStyle, TextWrapMode, VerticalAlignment,
+    BlurMode, Border, CaptureDef, ClipRect, Color, Effect, EffectParams, GlslUniform,
+    GlslUniformKind, Gradient, GradientStop, HorizontalAlignment, ImageData, ImageFit, ImageSource,
+    LineCap, LineJoin, MaskDef, NodeId, NodeKind, PathCommand, RectF, Scene, ShaderTextureBinding,
+    ShaderTextureSource, ShapePath, Stroke, TextElideMode, TextStyle, TextWrapMode,
+    VerticalAlignment, looks_like_glsl, translate_glsl_fragment, validate_user_shader,
 };
-use std::sync::{Mutex, OnceLock};
 use qml_runtime::{BuiltinKind, Engine, LoadError, ObjectId, QmlValue};
 use qml_syntax::PropertyKind;
+use std::sync::{Mutex, OnceLock};
 
 use crate::preprocess::rewrite_qml_enums;
 use crate::visual::new_visual_engine;
@@ -124,11 +124,7 @@ impl QmlDocument {
     /// `PopupWindow`). When `object` is itself a window this behaves like
     /// [`QmlDocument::scene_for_window`].
     pub fn scene_for_object(&mut self, object: ObjectId) -> Scene {
-        if self
-            .engine
-            .type_name(object)
-            .is_some_and(is_window_type)
-        {
+        if self.engine.type_name(object).is_some_and(is_window_type) {
             return self.scene_for_window(object);
         }
         let mut builder = SceneBuilder::new(
@@ -160,12 +156,7 @@ impl QmlDocument {
 
     /// Snapshot one shell window at an explicit logical size (used by the
     /// multi-window host after the compositor resolves the surface size).
-    pub fn scene_for_window_sized(
-        &mut self,
-        window: ObjectId,
-        width: f32,
-        height: f32,
-    ) -> Scene {
+    pub fn scene_for_window_sized(&mut self, window: ObjectId, width: f32, height: f32) -> Scene {
         let mut builder = SceneBuilder::new(
             &self.engine,
             self.base_dir.as_deref(),
@@ -254,13 +245,12 @@ pub fn build_object_scene(
 /// Monotonic-ish revision of all live media frame slots currently reachable
 /// from QML objects. Hosts can compare this between ticks to detect video
 /// frame updates that happened without a normal visual property change.
+///
+/// Reads the engine's incrementally maintained slot index instead of
+/// scanning (and allocating) every object id on every call.
 pub fn video_frame_revision(engine: &Engine) -> u64 {
     let mut revision = 0u64;
-    for id in engine.object_ids() {
-        let Ok(QmlValue::Number(slot)) = engine.get_property(id, "__kaniFrameSlot") else {
-            continue;
-        };
-        let slot = slot.round() as u64;
+    for (_object, slot) in engine.video_frame_objects() {
         if let Some(frame) = kani_runtime::state::live_frame(slot) {
             revision = revision
                 .wrapping_add(frame.sequence)
@@ -268,6 +258,44 @@ pub fn video_frame_revision(engine: &Engine) -> u64 {
         }
     }
     revision
+}
+
+/// Per-slot last-seen sequences, so [`video_objects_with_changed_frames`]
+/// can attribute a revision change to the exact objects that advanced.
+fn last_seen_slot_sequences() -> &'static Mutex<HashMap<u64, u64>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Objects whose live video slot published a new sequence since the last
+/// call. Updates the remembered sequences. Comparatively the frame
+/// registry is only consulted for indexed slots (a handful), not every
+/// QML object in the shell.
+pub fn video_objects_with_changed_frames(engine: &Engine) -> Vec<ObjectId> {
+    let mut changed = Vec::new();
+    let mut seen = match last_seen_slot_sequences().lock() {
+        Ok(guard) => guard,
+        Err(_) => return changed,
+    };
+    let objects = engine.video_frame_objects();
+    // Prune slots that no longer exist (destruction/reload).
+    let live_slots: HashSet<u64> = objects.iter().map(|(_, slot)| *slot).collect();
+    seen.retain(|slot, _| live_slots.contains(slot));
+    for (object, slot) in objects {
+        let sequence = kani_runtime::state::live_frame(slot).map(|frame| frame.sequence);
+        match sequence {
+            Some(sequence) => {
+                let previous = seen.insert(slot, sequence);
+                if previous != Some(sequence) {
+                    changed.push(object);
+                }
+            }
+            None => {
+                seen.remove(&slot);
+            }
+        }
+    }
+    changed
 }
 
 /// Snapshot one Quickshell window from an arbitrary engine into a standalone
@@ -295,8 +323,7 @@ pub fn is_window_type(type_name: &str) -> bool {
 }
 
 fn frozen_capture_cache() -> &'static Mutex<HashMap<(usize, u64), (u64, Scene, [u32; 2])>> {
-    static CACHE: OnceLock<Mutex<HashMap<(usize, u64), (u64, Scene, [u32; 2])>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<(usize, u64), (u64, Scene, [u32; 2])>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -340,8 +367,7 @@ impl<'a> SceneBuilder<'a> {
                         Ok(QmlValue::Bool(true))
                     );
                     if hide {
-                        if let Ok(QmlValue::Object(source)) =
-                            engine.get_property(id, "sourceItem")
+                        if let Ok(QmlValue::Object(source)) = engine.get_property(id, "sourceItem")
                         {
                             if source != id {
                                 hidden_sources.insert(source);
@@ -366,12 +392,7 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
-    fn build_window(
-        &mut self,
-        window: ObjectId,
-        width: Option<f32>,
-        height: Option<f32>,
-    ) {
+    fn build_window(&mut self, window: ObjectId, width: Option<f32>, height: Option<f32>) {
         if self.engine.object(window).is_none() {
             return;
         }
@@ -381,10 +402,18 @@ impl<'a> SceneBuilder<'a> {
         let implicit_h = self.read_number(window, "implicitHeight", 0.0).max(0.0) as f32;
         let w = width
             .filter(|value| *value > 0.0)
-            .unwrap_or(if explicit_w > 0.0 { explicit_w } else { implicit_w });
+            .unwrap_or(if explicit_w > 0.0 {
+                explicit_w
+            } else {
+                implicit_w
+            });
         let h = height
             .filter(|value| *value > 0.0)
-            .unwrap_or(if explicit_h > 0.0 { explicit_h } else { implicit_h });
+            .unwrap_or(if explicit_h > 0.0 {
+                explicit_h
+            } else {
+                implicit_h
+            });
         let color = self.read_color(window, "color", Color::TRANSPARENT);
         let mut parent = None;
         if color.a > 0.0 && w > 0.0 && h > 0.0 {
@@ -466,9 +495,7 @@ impl<'a> SceneBuilder<'a> {
         }
         if matches!(
             type_name.as_str(),
-            "ClippingRectangle"
-                | "ClippingWrapperRectangle"
-                | "ClippingWrapperRectangleInternal"
+            "ClippingRectangle" | "ClippingWrapperRectangle" | "ClippingWrapperRectangleInternal"
         ) {
             return Some(self.push_clipping_widget(parent, object, &type_name, depth));
         }
@@ -505,12 +532,9 @@ impl<'a> SceneBuilder<'a> {
         let texture_children: HashSet<ObjectId> = if type_name == "ShaderEffect" {
             let mut set = HashSet::new();
             if let Some(obj) = self.engine.object(object) {
-                let names: Vec<String> =
-                    obj.properties.iter().map(|p| p.name.clone()).collect();
+                let names: Vec<String> = obj.properties.iter().map(|p| p.name.clone()).collect();
                 for name in names {
-                    if let Ok(QmlValue::Object(id)) =
-                        self.engine.get_property(object, &name)
-                    {
+                    if let Ok(QmlValue::Object(id)) = self.engine.get_property(object, &name) {
                         set.insert(id);
                     }
                 }
@@ -574,6 +598,7 @@ impl<'a> SceneBuilder<'a> {
             ImageData {
                 width: frame.width,
                 height: frame.height,
+                // Arc-shared: no pixel copy between registry and scene.
                 rgba: frame.rgba.clone(),
             },
             frame.sequence,
@@ -596,12 +621,7 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
-    fn push_canvas(
-        &mut self,
-        parent: Option<NodeId>,
-        object: ObjectId,
-        depth: usize,
-    ) -> NodeId {
+    fn push_canvas(&mut self, parent: Option<NodeId>, object: ObjectId, depth: usize) -> NodeId {
         let width = self.read_number(object, "width", 0.0).max(0.0) as f32;
         let height = self.read_number(object, "height", 0.0).max(0.0) as f32;
         let (canvas_w, canvas_h) = self.read_canvas_size(object).unwrap_or((width, height));
@@ -672,7 +692,12 @@ impl<'a> SceneBuilder<'a> {
                             Some(existing) => existing.intersect(&b),
                             None => b,
                         },
-                        None => RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+                        None => RectF {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 0.0,
+                            height: 0.0,
+                        },
                     });
                 }
                 "clearRect" => {
@@ -692,10 +717,12 @@ impl<'a> SceneBuilder<'a> {
                         pending.clear();
                     } else {
                         pending.retain(|p| match p.bounds {
-                            Some(b) => !(b.x >= rect.x - 0.01
-                                && b.y >= rect.y - 0.01
-                                && b.right() <= rect.right() + 0.01
-                                && b.bottom() <= rect.bottom() + 0.01),
+                            Some(b) => {
+                                !(b.x >= rect.x - 0.01
+                                    && b.y >= rect.y - 0.01
+                                    && b.right() <= rect.right() + 0.01
+                                    && b.bottom() <= rect.bottom() + 0.01)
+                            }
                             None => true,
                         });
                     }
@@ -739,9 +766,12 @@ impl<'a> SceneBuilder<'a> {
             return parent;
         }
         let group = self.scene.push_node(Some(parent), NodeKind::Group);
-        self.scene.set_size(group, canvas_w.max(0.0), canvas_h.max(0.0));
         self.scene
-            .set_clip(group, Some(ClipRect::new(clip.x, clip.y, clip.width, clip.height)));
+            .set_size(group, canvas_w.max(0.0), canvas_h.max(0.0));
+        self.scene.set_clip(
+            group,
+            Some(ClipRect::new(clip.x, clip.y, clip.width, clip.height)),
+        );
         group
     }
 
@@ -815,7 +845,9 @@ impl<'a> SceneBuilder<'a> {
                 let (x0, y0, x1, y1) = (x.min(x + w), y.min(y + h), x.max(x + w), y.max(y + h));
                 let draw_parent = self.canvas_clip_parent(parent, clip, canvas_w, canvas_h);
                 if kind == "fillRect" && cv_is_identity(m) {
-                    if let Some(pattern_source) = cv_style_pattern_source(&style, "fillStyle", self.engine) {
+                    if let Some(pattern_source) =
+                        cv_style_pattern_source(&style, "fillStyle", self.engine)
+                    {
                         let path = resolve_image_path(&pattern_source, self.base_dir.as_deref());
                         let node = self.scene.push_node(
                             Some(draw_parent),
@@ -849,11 +881,11 @@ impl<'a> SceneBuilder<'a> {
                             stroke: None,
                             fill_rule: kani_render::FillRule::NonZero,
                         };
-                        let node = self.scene.push_node(
-                            Some(draw_parent),
-                            NodeKind::Shape { paths: vec![path] },
-                        );
-                        self.scene.set_size(node, canvas_w.max(1.0), canvas_h.max(1.0));
+                        let node = self
+                            .scene
+                            .push_node(Some(draw_parent), NodeKind::Shape { paths: vec![path] });
+                        self.scene
+                            .set_size(node, canvas_w.max(1.0), canvas_h.max(1.0));
                         self.scene.set_opacity(node, alpha);
                         self.apply_canvas_shadow(node, &style, alpha);
                         return;
@@ -870,7 +902,7 @@ impl<'a> SceneBuilder<'a> {
                     self.scene.set_translation(node, x0, y0);
                     self.scene.set_size(node, x1 - x0, y1 - y0);
                     self.scene.set_opacity(node, alpha);
-                        self.apply_canvas_shadow(node, &style, alpha);
+                    self.apply_canvas_shadow(node, &style, alpha);
                     return;
                 }
                 let corners = [
@@ -889,13 +921,13 @@ impl<'a> SceneBuilder<'a> {
                 } else {
                     cv_apply_stroke(&mut path, &style, "strokeStyle", self.engine, m);
                 }
-                let node = self.scene.push_node(
-                    Some(draw_parent),
-                    NodeKind::Shape { paths: vec![path] },
-                );
-                self.scene.set_size(node, canvas_w.max(1.0), canvas_h.max(1.0));
+                let node = self
+                    .scene
+                    .push_node(Some(draw_parent), NodeKind::Shape { paths: vec![path] });
+                self.scene
+                    .set_size(node, canvas_w.max(1.0), canvas_h.max(1.0));
                 self.scene.set_opacity(node, alpha);
-                        self.apply_canvas_shadow(node, &style, alpha);
+                self.apply_canvas_shadow(node, &style, alpha);
             }
             "fill" | "stroke" => {
                 let path_ops = cv_map_array(cmd, "path");
@@ -913,20 +945,17 @@ impl<'a> SceneBuilder<'a> {
                 } else {
                     cv_apply_stroke(&mut shape, &style, "strokeStyle", self.engine, m);
                 }
-                if shape.fill.is_none()
-                    && shape.fill_gradient.is_none()
-                    && shape.stroke.is_none()
-                {
+                if shape.fill.is_none() && shape.fill_gradient.is_none() && shape.stroke.is_none() {
                     return;
                 }
                 let draw_parent = self.canvas_clip_parent(parent, clip, canvas_w, canvas_h);
-                let node = self.scene.push_node(
-                    Some(draw_parent),
-                    NodeKind::Shape { paths: vec![shape] },
-                );
-                self.scene.set_size(node, canvas_w.max(1.0), canvas_h.max(1.0));
+                let node = self
+                    .scene
+                    .push_node(Some(draw_parent), NodeKind::Shape { paths: vec![shape] });
+                self.scene
+                    .set_size(node, canvas_w.max(1.0), canvas_h.max(1.0));
                 self.scene.set_opacity(node, alpha);
-                        self.apply_canvas_shadow(node, &style, alpha);
+                self.apply_canvas_shadow(node, &style, alpha);
             }
             "fillText" | "strokeText" => {
                 let text = cv_map_str(cmd, "text");
@@ -939,7 +968,11 @@ impl<'a> SceneBuilder<'a> {
                 let (font_size, weight, italic, family) = cv_parse_canvas_font(&font);
                 let paint = cv_style_paint(
                     &style,
-                    if kind == "fillText" { "fillStyle" } else { "strokeStyle" },
+                    if kind == "fillText" {
+                        "fillStyle"
+                    } else {
+                        "strokeStyle"
+                    },
                     self.engine,
                 );
                 let color = paint
@@ -986,7 +1019,7 @@ impl<'a> SceneBuilder<'a> {
                 cv_apply_matrix_transform(&mut self.scene, node, m);
                 self.scene.set_size(node, 0.0, 0.0);
                 self.scene.set_opacity(node, alpha);
-                        self.apply_canvas_shadow(node, &style, alpha);
+                self.apply_canvas_shadow(node, &style, alpha);
             }
             "drawImage" => {
                 let source = cv_map_str(cmd, "image");
@@ -1024,7 +1057,7 @@ impl<'a> SceneBuilder<'a> {
                 cv_apply_matrix_transform(&mut self.scene, node, m);
                 self.scene.set_size(node, dw, dh);
                 self.scene.set_opacity(node, alpha);
-                        self.apply_canvas_shadow(node, &style, alpha);
+                self.apply_canvas_shadow(node, &style, alpha);
             }
             _ => {}
         }
@@ -1067,8 +1100,15 @@ impl<'a> SceneBuilder<'a> {
             // No source item: expose an explicit transparent capture so
             // shaders sampling this source see a valid texture.
             let size = self.read_capture_texture_size(object, None);
-            let uid = self.read_number(object, "__kaniCaptureUid", 0.0).max(0.0).round() as u64;
-            let sid = if uid != 0 { uid } else { ((self.engine as *const Engine as u64) << 20) ^ object.0 };
+            let uid = self
+                .read_number(object, "__kaniCaptureUid", 0.0)
+                .max(0.0)
+                .round() as u64;
+            let sid = if uid != 0 {
+                uid
+            } else {
+                ((self.engine as *const Engine as u64) << 20) ^ object.0
+            };
             self.scene.set_capture(
                 node,
                 Some(CaptureDef {
@@ -1093,14 +1133,12 @@ impl<'a> SceneBuilder<'a> {
     }
 
     fn read_capture_generation(&self, object: ObjectId) -> u64 {
-        self.read_number(object, "__kaniCaptureGen", 0.0).max(0.0).round() as u64
+        self.read_number(object, "__kaniCaptureGen", 0.0)
+            .max(0.0)
+            .round() as u64
     }
 
-    fn read_capture_texture_size(
-        &self,
-        wrapper: ObjectId,
-        source: Option<ObjectId>,
-    ) -> [u32; 2] {
+    fn read_capture_texture_size(&self, wrapper: ObjectId, source: Option<ObjectId>) -> [u32; 2] {
         if let Ok(QmlValue::Map(map)) = self.engine.get_property(wrapper, "textureSize") {
             let w = map.get("width").and_then(QmlValue::as_f64).unwrap_or(0.0);
             let h = map.get("height").and_then(QmlValue::as_f64).unwrap_or(0.0);
@@ -1168,9 +1206,11 @@ impl<'a> SceneBuilder<'a> {
         };
         let cache_key = (storage_id as usize, 0);
         if !live {
-            if let Some(entry) = frozen_capture_cache().lock().ok().and_then(|cache| {
-                cache.get(&cache_key).cloned()
-            }) {
+            if let Some(entry) = frozen_capture_cache()
+                .lock()
+                .ok()
+                .and_then(|cache| cache.get(&cache_key).cloned())
+            {
                 if entry.0 == generation {
                     return Some(CaptureDef {
                         key: format!("capture:{storage_id}:{generation}"),
@@ -1217,10 +1257,7 @@ impl<'a> SceneBuilder<'a> {
                 if cache.len() > 512 {
                     cache.clear();
                 }
-                cache.insert(
-                    cache_key,
-                    (generation, captured.clone(), texture_size),
-                );
+                cache.insert(cache_key, (generation, captured.clone(), texture_size));
             }
         }
         Some(CaptureDef {
@@ -1247,8 +1284,15 @@ impl<'a> SceneBuilder<'a> {
             let capture = if let Some(inner) = inner {
                 self.capture_source_object(inner, source, depth)
             } else {
-                let uid = self.read_number(source, "__kaniCaptureUid", 0.0).max(0.0).round() as u64;
-                let sid = if uid != 0 { uid } else { ((self.engine as *const Engine as u64) << 20) ^ source.0 };
+                let uid = self
+                    .read_number(source, "__kaniCaptureUid", 0.0)
+                    .max(0.0)
+                    .round() as u64;
+                let sid = if uid != 0 {
+                    uid
+                } else {
+                    ((self.engine as *const Engine as u64) << 20) ^ source.0
+                };
                 Some(CaptureDef {
                     key: format!("capture:{sid}:{}", self.read_capture_generation(source)),
                     scene: Scene::new(),
@@ -1388,7 +1432,9 @@ impl<'a> SceneBuilder<'a> {
         height: f32,
         paths: Vec<ShapePath>,
     ) -> NodeId {
-        let node = self.scene.push_node(Some(parent), NodeKind::Shape { paths });
+        let node = self
+            .scene
+            .push_node(Some(parent), NodeKind::Shape { paths });
         self.scene.set_size(node, width.max(0.0), height.max(0.0));
         self.scene.set_translation(node, x, y);
         node
@@ -1410,9 +1456,7 @@ impl<'a> SceneBuilder<'a> {
                     _ => None,
                 })
                 .unwrap_or(fallback),
-            Ok(QmlValue::Object(id)) => self
-                .read_optional_color(id, role)
-                .unwrap_or(fallback),
+            Ok(QmlValue::Object(id)) => self.read_optional_color(id, role).unwrap_or(fallback),
             _ => fallback,
         }
     }
@@ -1540,10 +1584,7 @@ impl<'a> SceneBuilder<'a> {
         let resolved = self
             .read_icon_source(object, &["source"], width.max(height).max(implicit_size))
             .unwrap_or_else(|| {
-                ImageSource::from_path(resolve_image_path(
-                    &source,
-                    self.base_dir.as_deref(),
-                ))
+                ImageSource::from_path(resolve_image_path(&source, self.base_dir.as_deref()))
             });
         let fit = self.read_fill_mode(object);
         let node = self.scene.push_node(
@@ -1567,11 +1608,7 @@ impl<'a> SceneBuilder<'a> {
         let spacing = self.read_number(object, "spacing", 4.0).max(0.0) as f32;
         let text = self.read_string(object, "text", "");
         let color = self.read_color(object, "color", css_color("#202020"));
-        let source = self.read_icon_source(
-            object,
-            &["source", "icon"],
-            icon_size.max(1.0),
-        );
+        let source = self.read_icon_source(object, &["source", "icon"], icon_size.max(1.0));
         let mut style = self.read_text_style(object);
         if style.font_size <= 0.0 {
             style.font_size = (icon_size * 0.75).max(9.0);
@@ -1583,7 +1620,11 @@ impl<'a> SceneBuilder<'a> {
             text.chars().count() as f32 * (icon_size * 0.55).max(4.0)
         };
         let icon_part = if has_icon { icon_size } else { 0.0 };
-        let gap = if has_icon && !text.is_empty() { spacing } else { 0.0 };
+        let gap = if has_icon && !text.is_empty() {
+            spacing
+        } else {
+            0.0
+        };
         let mut width = self.read_number(object, "width", 0.0).max(0.0) as f32;
         let mut height = self.read_number(object, "height", 0.0).max(0.0) as f32;
         if width <= 0.0 {
@@ -1609,23 +1650,15 @@ impl<'a> SceneBuilder<'a> {
                 },
             );
             self.scene.set_size(icon, icon_size, icon_size);
-            self.scene.set_translation(icon, 0.0, ((height - icon_size) * 0.5).max(0.0));
+            self.scene
+                .set_translation(icon, 0.0, ((height - icon_size) * 0.5).max(0.0));
             cursor += icon_size + spacing;
         }
         if !text.is_empty() {
             style.horizontal_alignment = HorizontalAlignment::Left;
             style.vertical_alignment = VerticalAlignment::Center;
             let text_w = (width - cursor).max(text_width).max(0.0);
-            self.push_text_node(
-                node,
-                cursor,
-                0.0,
-                text_w,
-                height,
-                &text,
-                style,
-                color,
-            );
+            self.push_text_node(node, cursor, 0.0, text_w, height, &text, style, color);
         }
         node
     }
@@ -1698,13 +1731,15 @@ impl<'a> SceneBuilder<'a> {
     }
 
     fn is_internal_clip_child(&self, child: ObjectId) -> bool {
-        matches!(self.engine.type_name(child), Some("border") | Some("clippingRectangleBorder"))
-            || self
-                .engine
-                .object(child)
-                .and_then(|o| o.property("objectName"))
-                .map(|p| p.value.to_js_string() == "__clipping_content")
-                .unwrap_or(false)
+        matches!(
+            self.engine.type_name(child),
+            Some("border") | Some("clippingRectangleBorder")
+        ) || self
+            .engine
+            .object(child)
+            .and_then(|o| o.property("objectName"))
+            .map(|p| p.value.to_js_string() == "__clipping_content")
+            .unwrap_or(false)
     }
 
     fn rounded_clip_for(
@@ -1830,7 +1865,8 @@ impl<'a> SceneBuilder<'a> {
             .unwrap_or((0.0, 0.0));
         let clip_enabled = self.read_bool(object, "clip", true);
         if clip_enabled {
-            self.scene.set_clip(node, Some(ClipRect::full(view_w, view_h)));
+            self.scene
+                .set_clip(node, Some(ClipRect::full(view_w, view_h)));
         }
         if type_name == "Flickable" {
             let children: Vec<ObjectId> = self.engine.children(object).to_vec();
@@ -1870,8 +1906,8 @@ impl<'a> SceneBuilder<'a> {
         }
 
         let is_grid = type_name == "GridView";
-        let horizontal = !is_grid
-            && self.read_number(object, "orientation", 0.0).round() as i64 == 1;
+        let horizontal =
+            !is_grid && self.read_number(object, "orientation", 0.0).round() as i64 == 1;
         let spacing = self.read_number(object, "spacing", 0.0).max(0.0) as f32;
         let header_id = self
             .read_object_property(object, "headerItem")
@@ -2068,7 +2104,15 @@ impl<'a> SceneBuilder<'a> {
             } else {
                 (0.0, pos, if sw > 0.0 { sw } else { view_w }, extent)
             };
-            section_layout.push((section_index, section_id, final_x, final_y, final_w, final_h, extent));
+            section_layout.push((
+                section_index,
+                section_id,
+                final_x,
+                final_y,
+                final_w,
+                final_h,
+                extent,
+            ));
             accumulated += extent;
         }
         let total_section_extent = accumulated;
@@ -2095,16 +2139,16 @@ impl<'a> SceneBuilder<'a> {
         let content_h;
         if is_grid {
             content_w = base_content_w.max(view_w);
-            content_h = (header_extent + base_content_h + total_section_extent + footer_extent)
-                .max(view_h);
+            content_h =
+                (header_extent + base_content_h + total_section_extent + footer_extent).max(view_h);
         } else if main_is_horizontal {
-            content_w = (header_extent + base_content_w + total_section_extent + footer_extent)
-                .max(view_w);
+            content_w =
+                (header_extent + base_content_w + total_section_extent + footer_extent).max(view_w);
             content_h = base_content_h.max(view_h);
         } else {
             content_w = base_content_w.max(view_w);
-            content_h = (header_extent + base_content_h + total_section_extent + footer_extent)
-                .max(view_h);
+            content_h =
+                (header_extent + base_content_h + total_section_extent + footer_extent).max(view_h);
         }
         let cx = (self.read_number(object, "contentX", 0.0) as f32)
             .clamp(0.0, (content_w - view_w).max(0.0));
@@ -2122,7 +2166,12 @@ impl<'a> SceneBuilder<'a> {
             height: view_h + cache * 2.0,
         };
         let intersects = |x: f32, y: f32, w: f32, h: f32| -> bool {
-            let r = RectF { x, y, width: w.max(0.0), height: h.max(0.0) };
+            let r = RectF {
+                x,
+                y,
+                width: w.max(0.0),
+                height: h.max(0.0),
+            };
             !r.intersect(&visible).is_empty()
         };
 
@@ -2154,7 +2203,11 @@ impl<'a> SceneBuilder<'a> {
 
         // Header and footer.
         if let Some(header_id) = header_id {
-            if !self.engine.type_name(header_id).is_some_and(is_non_visual_type) {
+            if !self
+                .engine
+                .type_name(header_id)
+                .is_some_and(is_non_visual_type)
+            {
                 let (hx, hy, hw, hh) = if main_is_horizontal {
                     (0.0, 0.0, header_extent, header_size.1.max(view_h))
                 } else {
@@ -2166,7 +2219,11 @@ impl<'a> SceneBuilder<'a> {
             }
         }
         if let Some(footer_id) = footer_id {
-            if !self.engine.type_name(footer_id).is_some_and(is_non_visual_type) {
+            if !self
+                .engine
+                .type_name(footer_id)
+                .is_some_and(is_non_visual_type)
+            {
                 let (fx, fy, fw, fh) = if is_grid {
                     (
                         0.0,
@@ -2230,14 +2287,14 @@ impl<'a> SceneBuilder<'a> {
             .map(|n| (n.size[0], n.size[1]))
             .unwrap_or((0.0, 0.0));
         let enabled = self.read_bool(object, "enabled", true);
-        let pressed = self.read_bool(object, "pressed", false)
-            || self.read_bool(object, "down", false);
+        let pressed =
+            self.read_bool(object, "pressed", false) || self.read_bool(object, "down", false);
         let hovered = self.read_bool(object, "hovered", false);
         let check_state = self.read_number(object, "checkState", 0.0).round() as i64;
         let checked = self.read_bool(object, "checked", false) || check_state == 2;
         let highlighted = self.read_bool(object, "highlighted", false);
-        let active_focus = self.read_bool(object, "activeFocus", false)
-            || self.read_bool(object, "focus", false);
+        let active_focus =
+            self.read_bool(object, "activeFocus", false) || self.read_bool(object, "focus", false);
         let flat = self.read_bool(object, "flat", false)
             || (type_name == "ToolButton" && self.read_bool(object, "autoRaise", false));
         let selected_tab = if type_name == "TabButton" {
@@ -2265,11 +2322,13 @@ impl<'a> SceneBuilder<'a> {
 
         let accent = self.read_accent(object);
         let palette_window = self.read_palette_color(object, "window", css_color("#f0f0f0"));
-        let palette_window_text = self.read_palette_color(object, "windowText", css_color("#202020"));
+        let palette_window_text =
+            self.read_palette_color(object, "windowText", css_color("#202020"));
         let palette_base = self.read_palette_color(object, "base", css_color("#ffffff"));
         let palette_text = self.read_palette_color(object, "text", css_color("#202020"));
         let palette_button = self.read_palette_color(object, "button", css_color("#e8e8e8"));
-        let palette_button_text = self.read_palette_color(object, "buttonText", css_color("#202020"));
+        let palette_button_text =
+            self.read_palette_color(object, "buttonText", css_color("#202020"));
         let palette_highlighted_text =
             self.read_palette_color(object, "highlightedText", css_color("#ffffff"));
         let palette_mid = self.read_palette_color(object, "mid", css_color("#a0a0a0"));
@@ -2291,7 +2350,9 @@ impl<'a> SceneBuilder<'a> {
             "Frame" | "GroupBox" | "Pane" | "Page" => 4.0,
             _ => 0.0,
         };
-        let radius = self.read_number(object, "radius", default_radius as f64).max(0.0) as f32;
+        let radius = self
+            .read_number(object, "radius", default_radius as f64)
+            .max(0.0) as f32;
 
         // Background primitive.
         if let Some(bg_id) = custom_bg {
@@ -2345,7 +2406,13 @@ impl<'a> SceneBuilder<'a> {
                         bg_spec = Some((color, radius, custom_border));
                     } else if checked || pressed || hovered {
                         let mut fill = accent;
-                        fill.a = if pressed { 0.16 } else if checked { 0.10 } else { 0.06 };
+                        fill.a = if pressed {
+                            0.16
+                        } else if checked {
+                            0.10
+                        } else {
+                            0.06
+                        };
                         if !enabled {
                             fill.a *= 0.5;
                         }
@@ -2361,7 +2428,11 @@ impl<'a> SceneBuilder<'a> {
                             Some(Border::new(1.0, palette_mid))
                         }
                     });
-                    bg_spec = Some((if enabled { fill } else { fade(fill, 0.55) }, radius, border));
+                    bg_spec = Some((
+                        if enabled { fill } else { fade(fill, 0.55) },
+                        radius,
+                        border,
+                    ));
                 }
                 "ComboBox" => {
                     let fill = explicit_color.unwrap_or(palette_button);
@@ -2452,8 +2523,15 @@ impl<'a> SceneBuilder<'a> {
                 } else {
                     palette_button_text
                 };
-                if type_name == "ItemDelegate" || type_name == "BasicListItem" || type_name == "SwipeListItem" {
-                    text_color = if highlighted { palette_highlighted_text } else { palette_text };
+                if type_name == "ItemDelegate"
+                    || type_name == "BasicListItem"
+                    || type_name == "SwipeListItem"
+                {
+                    text_color = if highlighted {
+                        palette_highlighted_text
+                    } else {
+                        palette_text
+                    };
                 }
                 if !enabled {
                     text_color.a *= 0.6;
@@ -2471,7 +2549,8 @@ impl<'a> SceneBuilder<'a> {
                             },
                         );
                         self.scene.set_size(icon, size, size);
-                        self.scene.set_translation(icon, cursor, ((h - size) * 0.5).max(pad_t));
+                        self.scene
+                            .set_translation(icon, cursor, ((h - size) * 0.5).max(pad_t));
                         cursor += size + 6.0;
                     }
                 }
@@ -2607,7 +2686,14 @@ impl<'a> SceneBuilder<'a> {
                     let size = 18.0f32.min(h.max(8.0)).max(8.0);
                     let x = pad_l;
                     let y = ((h - size) * 0.5).max(0.0);
-                    let border = Border::new(1.5, if checked { indicator_color } else { palette_mid });
+                    let border = Border::new(
+                        1.5,
+                        if checked {
+                            indicator_color
+                        } else {
+                            palette_mid
+                        },
+                    );
                     self.push_rect_node(
                         group,
                         x,
@@ -2638,19 +2724,20 @@ impl<'a> SceneBuilder<'a> {
                     let size = 18.0f32.min(h.max(8.0)).max(8.0);
                     let x = pad_l;
                     let y = ((h - size) * 0.5).max(0.0);
-                    let fill = if checked { indicator_color } else { palette_base };
-                    let border = Border::new(1.0, if checked { indicator_color } else { palette_mid });
-                    self.push_rect_node(
-                        group,
-                        x,
-                        y,
-                        size,
-                        size,
-                        fill,
-                        2.0,
-                        Some(border),
-                        None,
+                    let fill = if checked {
+                        indicator_color
+                    } else {
+                        palette_base
+                    };
+                    let border = Border::new(
+                        1.0,
+                        if checked {
+                            indicator_color
+                        } else {
+                            palette_mid
+                        },
                     );
+                    self.push_rect_node(group, x, y, size, size, fill, 2.0, Some(border), None);
                     if checked {
                         let stroke = Stroke::new(2.0, palette_highlighted_text)
                             .cap(LineCap::Round)
@@ -2794,7 +2881,17 @@ impl<'a> SceneBuilder<'a> {
                     None,
                     None,
                 );
-                self.push_rect_node(group, w * lo, y, w * (hi - lo), 4.0, accent, 2.0, None, None);
+                self.push_rect_node(
+                    group,
+                    w * lo,
+                    y,
+                    w * (hi - lo),
+                    4.0,
+                    accent,
+                    2.0,
+                    None,
+                    None,
+                );
                 let handle = (w.min(h) * 0.55).clamp(8.0, 16.0);
                 for pos in [lo, hi] {
                     self.push_rect_node(
@@ -2940,15 +3037,12 @@ impl<'a> SceneBuilder<'a> {
                 } else {
                     (text, self.read_color(object, "color", palette_text))
                 };
-                text_style.horizontal_alignment = match self
-                    .read_number(object, "horizontalAlignment", 0.0)
-                    .round()
-                    as i64
-                {
-                    v if v & 4 != 0 => HorizontalAlignment::Center,
-                    v if v & 2 != 0 => HorizontalAlignment::Right,
-                    _ => HorizontalAlignment::Left,
-                };
+                text_style.horizontal_alignment =
+                    match self.read_number(object, "horizontalAlignment", 0.0).round() as i64 {
+                        v if v & 4 != 0 => HorizontalAlignment::Center,
+                        v if v & 2 != 0 => HorizontalAlignment::Right,
+                        _ => HorizontalAlignment::Left,
+                    };
                 text_style.vertical_alignment = if type_name == "TextArea" {
                     VerticalAlignment::Top
                 } else {
@@ -2969,8 +3063,7 @@ impl<'a> SceneBuilder<'a> {
                     );
                 }
                 if type_name == "TextArea" {
-                    self.scene
-                        .set_clip(group, Some(ClipRect::full(w, h)));
+                    self.scene.set_clip(group, Some(ClipRect::full(w, h)));
                 }
             }
             "ComboBox" => {
@@ -2980,7 +3073,11 @@ impl<'a> SceneBuilder<'a> {
                 } else {
                     text
                 };
-                let color = if enabled { palette_button_text } else { fade(palette_button_text, 0.6) };
+                let color = if enabled {
+                    palette_button_text
+                } else {
+                    fade(palette_button_text, 0.6)
+                };
                 if synth_text && !text.is_empty() {
                     text_style.horizontal_alignment = HorizontalAlignment::Left;
                     text_style.vertical_alignment = VerticalAlignment::Center;
@@ -3014,7 +3111,11 @@ impl<'a> SceneBuilder<'a> {
                 let total = count as f32 * dot + count.saturating_sub(1) as f32 * gap;
                 let start = ((w - total) * 0.5).max(0.0);
                 for idx in 0..count {
-                    let color = if idx as i64 == current { accent } else { palette_mid };
+                    let color = if idx as i64 == current {
+                        accent
+                    } else {
+                        palette_mid
+                    };
                     self.push_rect_node(
                         group,
                         start + idx as f32 * (dot + gap),
@@ -3064,17 +3165,7 @@ impl<'a> SceneBuilder<'a> {
             }
             "MenuSeparator" => {
                 let mid = palette_mid;
-                self.push_rect_node(
-                    group,
-                    0.0,
-                    (h * 0.5).max(0.0),
-                    w,
-                    1.0,
-                    mid,
-                    0.0,
-                    None,
-                    None,
-                );
+                self.push_rect_node(group, 0.0, (h * 0.5).max(0.0), w, 1.0, mid, 0.0, None, None);
             }
             "Dialog" | "Popup" => {
                 let title = self.read_string(object, "title", "");
@@ -3312,11 +3403,9 @@ impl<'a> SceneBuilder<'a> {
                             self.read_shader_uniforms_named(object, &translated.uniforms);
                         let mut textures = Vec::new();
                         for sampler in &translated.texture_samplers {
-                            if let Some(binding) = self.read_shader_sampler_binding(
-                                object,
-                                sampler,
-                                depth,
-                            ) {
+                            if let Some(binding) =
+                                self.read_shader_sampler_binding(object, sampler, depth)
+                            {
                                 textures.push(binding);
                             } else {
                                 textures.push(ShaderTextureBinding {
@@ -3400,7 +3489,10 @@ impl<'a> SceneBuilder<'a> {
                     }
                     Ok(QmlValue::String(text))
                         if !text.trim().is_empty()
-                            && matches!(name.as_str(), "source" | "texture" | "image" | "textureSource") =>
+                            && matches!(
+                                name.as_str(),
+                                "source" | "texture" | "image" | "textureSource"
+                            ) =>
                     {
                         textures.push(ShaderTextureBinding {
                             name,
@@ -3432,9 +3524,10 @@ impl<'a> SceneBuilder<'a> {
             }
             QmlValue::String(text) if !text.trim().is_empty() => Some(ShaderTextureBinding {
                 name: sampler.to_string(),
-                source: ShaderTextureSource::Image(ImageSource::from_path(
-                    resolve_image_path(&text, self.base_dir.as_deref()),
-                )),
+                source: ShaderTextureSource::Image(ImageSource::from_path(resolve_image_path(
+                    &text,
+                    self.base_dir.as_deref(),
+                ))),
             }),
             _ => None,
         }
@@ -3460,10 +3553,7 @@ impl<'a> SceneBuilder<'a> {
             if uniform.kind == GlslUniformKind::Sampler2D {
                 continue;
             }
-            let value = self
-                .engine
-                .get_property(object, &uniform.name)
-                .ok();
+            let value = self.engine.get_property(object, &uniform.name).ok();
             let mut values: Vec<f32> = Vec::new();
             match value {
                 Some(QmlValue::Number(n)) => values.push(n as f32),
@@ -3558,10 +3648,7 @@ impl<'a> SceneBuilder<'a> {
             .collect();
         let mut uniforms = Vec::new();
         for (name, kind, fallback) in props {
-            let value = self
-                .engine
-                .get_property(object, &name)
-                .unwrap_or(fallback);
+            let value = self.engine.get_property(object, &name).unwrap_or(fallback);
             match value {
                 QmlValue::Number(n) => uniforms.push(n as f32),
                 QmlValue::Bool(b) => uniforms.push(if b { 1.0 } else { 0.0 }),
@@ -3661,10 +3748,7 @@ impl<'a> SceneBuilder<'a> {
                             sweep_deg,
                         });
                         let end = (start_deg + sweep_deg).to_radians();
-                        current = [
-                            center[0] + rx * end.cos(),
-                            center[1] + ry * end.sin(),
-                        ];
+                        current = [center[0] + rx * end.cos(), center[1] + ry * end.sin()];
                     }
                     "PathPolyline" => {
                         let points = self.read_point_list(child);
@@ -3961,7 +4045,10 @@ impl<'a> SceneBuilder<'a> {
         type_name: &str,
         depth: usize,
     ) -> NodeId {
-        if matches!(type_name, "LinearGradient" | "RadialGradient" | "ConicalGradient") {
+        if matches!(
+            type_name,
+            "LinearGradient" | "RadialGradient" | "ConicalGradient"
+        ) {
             return self.push_gfx_gradient(parent, object, type_name);
         }
         let node = self.scene.push_node(parent, NodeKind::Group);
@@ -4009,11 +4096,19 @@ impl<'a> SceneBuilder<'a> {
     ) -> NodeId {
         let width = {
             let w = self.read_number(object, "width", 0.0).max(0.0) as f32;
-            if w > 0.0 { w } else { self.read_number(object, "implicitWidth", 0.0).max(0.0) as f32 }
+            if w > 0.0 {
+                w
+            } else {
+                self.read_number(object, "implicitWidth", 0.0).max(0.0) as f32
+            }
         };
         let height = {
             let h = self.read_number(object, "height", 0.0).max(0.0) as f32;
-            if h > 0.0 { h } else { self.read_number(object, "implicitHeight", 0.0).max(0.0) as f32 }
+            if h > 0.0 {
+                h
+            } else {
+                self.read_number(object, "implicitHeight", 0.0).max(0.0) as f32
+            }
         };
         let stops = self.read_gfx_gradient_stops(object);
         let gradient = if type_name == "LinearGradient" {
@@ -4047,7 +4142,11 @@ impl<'a> SceneBuilder<'a> {
             ];
             let radius = {
                 let r = self.read_number(object, "centerRadius", 0.0) as f32;
-                if r > 0.0 { r } else { width.max(height).max(1.0) * 0.5 }
+                if r > 0.0 {
+                    r
+                } else {
+                    width.max(height).max(1.0) * 0.5
+                }
             };
             Gradient::radial(center, radius, stops)
         };
@@ -4168,20 +4267,23 @@ impl<'a> SceneBuilder<'a> {
                 let hue = self.read_number(object, "hue", 0.0);
                 let sat = self.read_number(object, "saturation", 0.0);
                 let light = self.read_number(object, "lightness", 0.0);
-                let color = if let Ok(QmlValue::String(text)) = self.engine.get_property(object, "color") {
-                    if !text.is_empty() && text != "#ff000000" && text != "black" {
-                        self.read_color(object, "color", Color::WHITE)
+                let color =
+                    if let Ok(QmlValue::String(text)) = self.engine.get_property(object, "color") {
+                        if !text.is_empty() && text != "#ff000000" && text != "black" {
+                            self.read_color(object, "color", Color::WHITE)
+                        } else {
+                            Color::parse(&hsl_to_css(hue, sat, light)).unwrap_or(Color::WHITE)
+                        }
                     } else {
                         Color::parse(&hsl_to_css(hue, sat, light)).unwrap_or(Color::WHITE)
-                    }
-                } else {
-                    Color::parse(&hsl_to_css(hue, sat, light)).unwrap_or(Color::WHITE)
-                };
+                    };
                 effect.colorization = 1.0;
                 effect.colorization_color = color;
             }
             "Desaturate" => {
-                let amount = self.read_number(object, "desaturation", 0.0).clamp(0.0, 1.0) as f32;
+                let amount = self
+                    .read_number(object, "desaturation", 0.0)
+                    .clamp(0.0, 1.0) as f32;
                 effect.saturation = 1.0 - amount;
             }
             "Saturation" => {
@@ -4327,7 +4429,11 @@ impl<'a> SceneBuilder<'a> {
                 effect.shadow_enabled = true;
                 effect.shadow_color = self.read_color(object, "color", Color::WHITE);
                 let spread = self.read_number(object, "spread", 0.0) as f32;
-                effect.shadow_opacity = if spread > 0.0 { (spread / 2.0).clamp(0.0, 1.0) } else { 1.0 };
+                effect.shadow_opacity = if spread > 0.0 {
+                    (spread / 2.0).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 effect.shadow_blur = if radius > 0.0 { 1.0 } else { 0.0 };
                 effect.blur_max = radius;
                 effect.shadow_offset = [0.0, 0.0];
@@ -4362,12 +4468,8 @@ impl<'a> SceneBuilder<'a> {
                 params.op = 9;
                 params.mask_blur_radius = radius;
                 if let Some(mask) = self.read_object_property(object, "maskSource") {
-                    params.aux_scene = self.build_world_aux_scene(
-                        object,
-                        mask,
-                        depth,
-                        "MaskedBlur maskSource",
-                    );
+                    params.aux_scene =
+                        self.build_world_aux_scene(object, mask, depth, "MaskedBlur maskSource");
                 }
             }
             "ZoomBlur" => {
@@ -4524,11 +4626,8 @@ impl<'a> SceneBuilder<'a> {
         self.scene.set_visible(node, visible);
         self.scene.set_z(node, z);
         if clip {
-            self.scene.set_rounded_clip(
-                node,
-                Some(ClipRect::full(width, height)),
-                clip_radius,
-            );
+            self.scene
+                .set_rounded_clip(node, Some(ClipRect::full(width, height)), clip_radius);
         }
     }
 
@@ -4821,7 +4920,6 @@ fn is_non_visual_type(type_name: &str) -> bool {
     )
 }
 
-
 #[inline]
 fn cv_map_str(map: &std::collections::BTreeMap<String, QmlValue>, key: &str) -> String {
     match map.get(key) {
@@ -4836,14 +4934,22 @@ fn cv_map_num(map: &std::collections::BTreeMap<String, QmlValue>, key: &str, def
     match map.get(key) {
         Some(QmlValue::Number(n)) if n.is_finite() => *n,
         Some(QmlValue::Bool(b)) => {
-            if *b { 1.0 } else { 0.0 }
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
         }
         _ => default,
     }
 }
 
 #[inline]
-fn cv_map_bool(map: &std::collections::BTreeMap<String, QmlValue>, key: &str, default: bool) -> bool {
+fn cv_map_bool(
+    map: &std::collections::BTreeMap<String, QmlValue>,
+    key: &str,
+    default: bool,
+) -> bool {
     match map.get(key) {
         Some(QmlValue::Bool(b)) => *b,
         Some(QmlValue::Number(n)) => *n != 0.0,
@@ -4882,10 +4988,7 @@ fn cv_is_identity(m: [f32; 6]) -> bool {
 }
 
 fn cv_transform_point(m: [f32; 6], x: f32, y: f32) -> [f32; 2] {
-    [
-        m[0] * x + m[2] * y + m[4],
-        m[1] * x + m[3] * y + m[5],
-    ]
+    [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
 }
 
 fn cv_transform_rect_bounds(m: [f32; 6], x: f32, y: f32, w: f32, h: f32) -> RectF {
@@ -4905,7 +5008,12 @@ fn cv_transform_rect_bounds(m: [f32; 6], x: f32, y: f32, w: f32, h: f32) -> Rect
         max_x = max_x.max(p[0]);
         max_y = max_y.max(p[1]);
     }
-    RectF { x: min_x, y: min_y, width: max_x - min_x, height: max_y - min_y }
+    RectF {
+        x: min_x,
+        y: min_y,
+        width: max_x - min_x,
+        height: max_y - min_y,
+    }
 }
 
 fn cv_matrix_scale(m: [f32; 6]) -> f32 {
@@ -5034,10 +5142,9 @@ fn cv_style_pattern_source(
 
 fn cv_gradient_first_color(g: &Gradient) -> Color {
     match g {
-        Gradient::Linear { stops, .. } | Gradient::Radial { stops, .. } => stops
-            .first()
-            .map(|s| s.color)
-            .unwrap_or(Color::BLACK),
+        Gradient::Linear { stops, .. } | Gradient::Radial { stops, .. } => {
+            stops.first().map(|s| s.color).unwrap_or(Color::BLACK)
+        }
     }
 }
 
@@ -5111,10 +5218,7 @@ fn cv_arc_sweep(start: f32, end: f32, anticlockwise: bool) -> f32 {
     }
 }
 
-fn cv_build_shape_path(
-    ops: &[QmlValue],
-    m: [f32; 6],
-) -> ShapePath {
+fn cv_build_shape_path(ops: &[QmlValue], m: [f32; 6]) -> ShapePath {
     let mut path = ShapePath::new([0.0, 0.0]);
     let mut current = [0.0f32, 0.0];
     let mut subpath_start = [0.0f32, 0.0];
@@ -5131,14 +5235,16 @@ fn cv_build_shape_path(
                 ];
                 current = p;
                 subpath_start = p;
-                path.commands.push(PathCommand::MoveTo(canvas_transform(p[0], p[1])));
+                path.commands
+                    .push(PathCommand::MoveTo(canvas_transform(p[0], p[1])));
             }
             "lineTo" => {
                 let p = [
                     cv_map_num(map, "x", 0.0) as f32,
                     cv_map_num(map, "y", 0.0) as f32,
                 ];
-                path.commands.push(PathCommand::LineTo(canvas_transform(p[0], p[1])));
+                path.commands
+                    .push(PathCommand::LineTo(canvas_transform(p[0], p[1])));
                 current = p;
             }
             "quadraticCurveTo" => {
@@ -5201,10 +5307,7 @@ fn cv_build_shape_path(
                 let end = cv_map_num(map, "end", 0.0) as f32;
                 let anticlockwise = cv_map_bool(map, "anticlockwise", false);
                 let sweep = cv_arc_sweep(start, end, anticlockwise);
-                let start_pt = [
-                    cx + rx * start.cos(),
-                    cy + ry * start.sin(),
-                ];
+                let start_pt = [cx + rx * start.cos(), cy + ry * start.sin()];
                 if path.commands.is_empty() {
                     let p = canvas_transform(start_pt[0], start_pt[1]);
                     path.commands.push(PathCommand::MoveTo(p));
@@ -5218,10 +5321,7 @@ fn cv_build_shape_path(
                     start_deg: start.to_degrees(),
                     sweep_deg: sweep.to_degrees(),
                 });
-                let end_pt = [
-                    cx + rx * end.cos(),
-                    cy + ry * end.sin(),
-                ];
+                let end_pt = [cx + rx * end.cos(), cy + ry * end.sin()];
                 current = end_pt;
             }
             "arcTo" => {
@@ -5229,7 +5329,8 @@ fn cv_build_shape_path(
                     cv_map_num(map, "x1", 0.0) as f32,
                     cv_map_num(map, "y1", 0.0) as f32,
                 ];
-                path.commands.push(PathCommand::LineTo(canvas_transform(p[0], p[1])));
+                path.commands
+                    .push(PathCommand::LineTo(canvas_transform(p[0], p[1])));
                 current = p;
             }
             "rect" => {

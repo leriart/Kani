@@ -569,19 +569,11 @@ pub enum NodeKind {
         color: Color,
     },
     /// Image fitted into the node's `size`.
-    Image {
-        source: ImageSource,
-        fit: ImageFit,
-    },
+    Image { source: ImageSource, fit: ImageFit },
     /// User WGSL shader drawing into the node's rectangle.
-    Shader {
-        wgsl: String,
-        uniforms: Vec<f32>,
-    },
+    Shader { wgsl: String, uniforms: Vec<f32> },
     /// Vector shape composed of one or more `ShapePath`s.
-    Shape {
-        paths: Vec<ShapePath>,
-    },
+    Shape { paths: Vec<ShapePath> },
     /// Video frame texture (tightly packed RGBA8) fitted into the node's size.
     Video {
         key: String,
@@ -809,7 +801,11 @@ impl Scene {
         if !self.is_live(id) {
             return false;
         }
-        let radius = if radius.is_finite() { radius.max(0.0) } else { 0.0 };
+        let radius = if radius.is_finite() {
+            radius.max(0.0)
+        } else {
+            0.0
+        };
         if radius > 0.0 {
             self.clip_radii.insert(id, radius);
         } else {
@@ -824,12 +820,7 @@ impl Scene {
     }
 
     /// Convenience setter for a rounded clip rect (clip + corner radius).
-    pub fn set_rounded_clip(
-        &mut self,
-        id: NodeId,
-        clip: Option<ClipRect>,
-        radius: f32,
-    ) -> bool {
+    pub fn set_rounded_clip(&mut self, id: NodeId, clip: Option<ClipRect>, radius: f32) -> bool {
         self.set_clip(id, clip) && self.set_clip_radius(id, radius)
     }
 
@@ -902,11 +893,7 @@ impl Scene {
     }
 
     /// Sets sampler2D texture bindings for a `Shader` node.
-    pub fn set_shader_textures(
-        &mut self,
-        id: NodeId,
-        textures: Vec<ShaderTextureBinding>,
-    ) -> bool {
+    pub fn set_shader_textures(&mut self, id: NodeId, textures: Vec<ShaderTextureBinding>) -> bool {
         match self.node_mut(id) {
             Some(n) if matches!(n.kind, NodeKind::Shader { .. }) => {
                 n.shader_textures = textures;
@@ -930,12 +917,7 @@ impl Scene {
     }
 
     /// Replaces the RGBA frame of a video node.
-    pub fn set_video_frame(
-        &mut self,
-        id: NodeId,
-        frame: Option<ImageData>,
-        sequence: u64,
-    ) -> bool {
+    pub fn set_video_frame(&mut self, id: NodeId, frame: Option<ImageData>, sequence: u64) -> bool {
         match self.node_mut(id) {
             Some(n) => match &mut n.kind {
                 NodeKind::Video {
@@ -1170,6 +1152,10 @@ impl Scene {
     }
 
     /// Returns a scaled clone of the scene (logical -> physical pixels).
+    ///
+    /// The clone shares pixel buffers by moves of `Arc` handles (image
+    /// payloads are `Arc<[u8]>`), so scaling a scene with video/image
+    /// nodes per frame no longer memcpy's megabytes of pixels.
     pub fn scaled(&self, factor: f32) -> Scene {
         let mut copy = self.clone();
         copy.scale_all(factor);
@@ -1181,6 +1167,12 @@ impl Scene {
         let mut copy = self.clone();
         copy.scale_all_xy(sx, sy);
         copy
+    }
+
+    /// Scale this scene in place (no clone). Prefer this over `scaled()`
+    /// at call sites that own the scene and discard it after rendering.
+    pub fn scale_in_place_xy(&mut self, sx: f32, sy: f32) -> bool {
+        self.scale_all_xy(sx, sy)
     }
 
     /// Traverses the scene and resolves inherited transform, opacity and clip,
@@ -1306,12 +1298,7 @@ impl<'a> ResolveCtx<'a, '_> {
         }
         // Stable sort by z (equal z keeps insertion order).
         let mut children: Vec<NodeId> = node.children.clone();
-        children.sort_by_key(|cid| {
-            self.scene
-                .node(*cid)
-                .map(|n| n.z)
-                .unwrap_or(i32::MAX)
-        });
+        children.sort_by_key(|cid| self.scene.node(*cid).map(|n| n.z).unwrap_or(i32::MAX));
         for cid in children {
             self.visit(cid, world, opacity, clip, clip_radius, depth + 1);
         }
@@ -1585,10 +1572,7 @@ mod tests {
                 paths: vec![ShapePath::new([0.0, 0.0])],
             },
         );
-        assert!(scene.set_shape_paths(
-            shape,
-            vec![ShapePath::new([1.0, 1.0]).line_to([5.0, 5.0])]
-        ));
+        assert!(scene.set_shape_paths(shape, vec![ShapePath::new([1.0, 1.0]).line_to([5.0, 5.0])]));
         match &scene.node(shape).unwrap().kind {
             NodeKind::Shape { paths } => assert_eq!(paths.len(), 1),
             _ => panic!("wrong kind"),
@@ -1615,7 +1599,7 @@ mod tests {
         let frame = ImageData {
             width: 1,
             height: 1,
-            rgba: vec![1, 2, 3, 255],
+            rgba: Arc::from(vec![1, 2, 3, 255].into_boxed_slice()),
         };
         assert!(scene.set_video_frame(video, Some(frame.clone()), 3));
         match &scene.node(video).unwrap().kind {
@@ -1636,11 +1620,7 @@ mod tests {
         let mut scene = Scene::new();
         let root = scene.push_group(None);
         scene.set_scale(root, 2.0, 2.0);
-        assert!(scene.set_rounded_clip(
-            root,
-            Some(ClipRect::full(10.0, 10.0)),
-            4.0
-        ));
+        assert!(scene.set_rounded_clip(root, Some(ClipRect::full(10.0, 10.0)), 4.0));
         let child = scene.push_node(Some(root), rect(Color::WHITE));
         scene.set_size(child, 10.0, 10.0);
         let resolved = scene.resolve();

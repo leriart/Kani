@@ -3,13 +3,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kani_sdk::{
-    AssetProvider, DiagnosticSource, FontProvider, ImageData, ImageProvider, IpcHandler,
-    KaniApp, KaniEvent, KaniSdkAdapter, LifecycleState, LogLevel, NativeService, PropertyKind,
-    QmlValue, Scene, ServiceContext, ShellBuilder, StepReport, TypeMetadata,
+    AssetProvider, DiagnosticSource, FontProvider, ImageData, ImageProvider, IpcHandler, KaniApp,
+    KaniEvent, KaniSdkAdapter, LifecycleState, LogLevel, NativeService, PropertyKind, QmlValue,
+    Scene, ServiceContext, ShellBuilder, StepReport, TypeMetadata,
 };
 
 mod common;
-use common::{root_number, TempShell};
+use common::{TempShell, root_number};
 
 struct ProbeService {
     log: Arc<Mutex<Vec<String>>>,
@@ -35,9 +35,11 @@ impl NativeService for ProbeService {
     }
 
     fn types(&self) -> Vec<TypeMetadata> {
-        vec![TypeMetadata::new("SdkProbeService")
-            .with_property("value", PropertyKind::Int, QmlValue::Number(0.0))
-            .with_signal("changed", &[])]
+        vec![
+            TypeMetadata::new("SdkProbeService")
+                .with_property("value", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_signal("changed", &[]),
+        ]
     }
 
     fn attach(&mut self, ctx: &mut ServiceContext<'_>) -> Result<(), String> {
@@ -76,7 +78,7 @@ impl ImageProvider for TestImageProvider {
             Some(ImageData {
                 width: 2,
                 height: 2,
-                rgba: vec![255; 2 * 2 * 4],
+                rgba: Arc::from(vec![255; 2 * 2 * 4].into_boxed_slice()),
             })
         } else {
             None
@@ -149,9 +151,8 @@ MyWidget {
         })
         .with_service(ProbeService::new(service_log.clone(), alive.clone()))
         .with_ipc_handler(
-            IpcHandler::new("builder").with_function("ping", &[], "string", |_| {
-                Ok(String::from("pong"))
-            }),
+            IpcHandler::new("builder")
+                .with_function("ping", &[], "string", |_| Ok(String::from("pong"))),
         )
         .with_scene_hook(|ctx| {
             if ctx.window.width == 160 && ctx.window.height == 80 {
@@ -187,10 +188,7 @@ MyWidget {
 
     app.load().expect("custom types must load");
     assert_eq!(app.state(), LifecycleState::Loaded);
-    assert_eq!(
-        app.pragmas().get("Mode").map(String::as_str),
-        Some("sdk")
-    );
+    assert_eq!(app.pragmas().get("Mode").map(String::as_str), Some("sdk"));
     let engine = app.engine().expect("engine");
     let root = engine.root().expect("root object");
     assert_eq!(engine.type_name(root), Some("MyWidget"));
@@ -209,17 +207,26 @@ MyWidget {
     );
 
     app.start().expect("start");
-    assert!(service_log.lock().unwrap().contains(&String::from("attach")));
-    assert!(diagnostics
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|diag| diag.source == DiagnosticSource::Service
-            && diag.severity == kani_sdk::SdkSeverity::Warning
-            && diag.message == "probe attached"));
-    assert!(logs.lock().unwrap().iter().any(|record| {
-        record.level == LogLevel::Warn && record.target == "kani-sdk.service"
-    }));
+    assert!(
+        service_log
+            .lock()
+            .unwrap()
+            .contains(&String::from("attach"))
+    );
+    assert!(
+        diagnostics
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|diag| diag.source == DiagnosticSource::Service
+                && diag.severity == kani_sdk::SdkSeverity::Warning
+                && diag.message == "probe attached")
+    );
+    assert!(
+        logs.lock().unwrap().iter().any(|record| {
+            record.level == LogLevel::Warn && record.target == "kani-sdk.service"
+        })
+    );
 
     assert_eq!(app.call_ipc("builder", "ping", &[]).unwrap(), "pong");
     let count_before = app.call_ipc("probe", "count", &[]).unwrap();
@@ -242,7 +249,10 @@ MyWidget {
     let report = app.step(10.0).expect("step");
     assert_eq!(report.tick, 1);
     assert_eq!(report.frames.len(), 1);
-    assert_eq!(report.frames[0].scene_nodes, 1, "scene hook overrides document scene");
+    assert_eq!(
+        report.frames[0].scene_nodes, 1,
+        "scene hook overrides document scene"
+    );
     assert_eq!(report.frames[0].visible_nodes, 1);
     assert_eq!(root_number(&app, "ticks"), Some(2.0));
     assert_eq!(*frames.lock().unwrap(), vec![(1, 1, 1)]);
@@ -252,14 +262,25 @@ MyWidget {
     // Manual reload invokes the service reload hook and preserves generation.
     app.reload().expect("reload");
     assert_eq!(app.generation(), 2);
-    assert!(service_log
-        .lock()
-        .unwrap()
-        .contains(&String::from("reload:2")));
+    assert!(
+        service_log
+            .lock()
+            .unwrap()
+            .contains(&String::from("reload:2"))
+    );
 
     app.stop().expect("stop");
-    assert!(service_log.lock().unwrap().contains(&String::from("shutdown")));
-    assert_eq!(alive.load(Ordering::SeqCst), 1, "service owned by app until drop");
+    assert!(
+        service_log
+            .lock()
+            .unwrap()
+            .contains(&String::from("shutdown"))
+    );
+    assert_eq!(
+        alive.load(Ordering::SeqCst),
+        1,
+        "service owned by app until drop"
+    );
     drop(app);
     assert_eq!(alive.load(Ordering::SeqCst), 0, "service dropped with app");
     let shutdown_count = service_log
@@ -329,10 +350,7 @@ fn reusable_adapter_wraps_builder_and_lifecycle() {
         calls: calls.clone(),
     });
     assert_eq!(app.app_id(), "adapter.app");
-    assert_eq!(
-        app.env().get("FROM").map(String::as_str),
-        Some("adapter")
-    );
+    assert_eq!(app.env().get("FROM").map(String::as_str), Some("adapter"));
     app.start().expect("auto load + start");
     assert_eq!(root_number(&app, "version"), Some(1.0));
     app.step(12.0).expect("step");
@@ -361,7 +379,11 @@ fn service_type_registration_in_strict_engine_not_required_but_metadata_visible(
     app.load().unwrap();
     app.start().unwrap();
     let events = app.take_events();
-    assert!(events.iter().any(|event| matches!(event, KaniEvent::Started { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, KaniEvent::Started { .. }))
+    );
     let engine = app.engine().unwrap();
     assert!(engine.types().contains("PanelWindow"));
     assert!(engine.types().contains("FileView"));

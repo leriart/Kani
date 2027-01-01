@@ -42,7 +42,13 @@ impl Default for Screen {
 }
 
 impl Screen {
-    pub fn new(name: impl Into<String>, width: i32, height: i32, scale: f64, primary: bool) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        width: i32,
+        height: i32,
+        scale: f64,
+        primary: bool,
+    ) -> Self {
         Self {
             name: name.into(),
             width,
@@ -65,10 +71,7 @@ impl Screen {
         map.insert("y".into(), QmlValue::Number(self.y as f64));
         map.insert("virtualX".into(), QmlValue::Number(virtual_x as f64));
         map.insert("virtualY".into(), QmlValue::Number(self.y as f64));
-        map.insert(
-            "devicePixelRatio".into(),
-            QmlValue::Number(self.scale),
-        );
+        map.insert("devicePixelRatio".into(), QmlValue::Number(self.scale));
         QmlValue::Map(map)
     }
 }
@@ -89,14 +92,8 @@ pub fn parse_screens(input: &str) -> Vec<Screen> {
                         .and_then(|v| v.as_str())
                         .unwrap_or("KANI")
                         .to_string();
-                    let width = item
-                        .get("width")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(1920) as i32;
-                    let height = item
-                        .get("height")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(1080) as i32;
+                    let width = item.get("width").and_then(|v| v.as_i64()).unwrap_or(1920) as i32;
+                    let height = item.get("height").and_then(|v| v.as_i64()).unwrap_or(1080) as i32;
                     let raw_scale = item.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
                     let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
                         raw_scale
@@ -139,7 +136,14 @@ pub fn parse_screens(input: &str) -> Vec<Screen> {
         let (dims, scale) = match rest.split_once('@') {
             Some((dims, scale)) => {
                 let parsed = scale.trim().parse::<f64>().unwrap_or(1.0);
-                (dims, if parsed.is_finite() && parsed > 0.0 { parsed } else { 1.0 })
+                (
+                    dims,
+                    if parsed.is_finite() && parsed > 0.0 {
+                        parsed
+                    } else {
+                        1.0
+                    },
+                )
             }
             None => (rest, 1.0),
         };
@@ -185,7 +189,10 @@ pub enum AudioBackendConfig {
     /// `PATH`, or an explicit path such as a test mock). Raw f32le PCM is
     /// written to its stdin; the child is killed/reaped on stop, destroy
     /// and reload.
-    Command { program: String, kind: AudioPlayerKind },
+    Command {
+        program: String,
+        kind: AudioPlayerKind,
+    },
 }
 
 impl Default for AudioBackendConfig {
@@ -309,8 +316,8 @@ pub fn resolve_audio_backend_config(
                     .and_then(|name| name.to_str())
                     .unwrap_or(&program)
                     .to_string();
-                let kind = AudioPlayerKind::from_label(&file_name)
-                    .unwrap_or(AudioPlayerKind::Generic);
+                let kind =
+                    AudioPlayerKind::from_label(&file_name).unwrap_or(AudioPlayerKind::Generic);
                 return AudioBackendConfig::Command { program, kind };
             }
             if let Some(raw) = audio_env_trimmed(KANI_AUDIO_BACKEND_ENV) {
@@ -598,7 +605,10 @@ impl RuntimeConfig {
         self
     }
 
-    pub fn with_dialog_file_selection(mut self, files: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    pub fn with_dialog_file_selection(
+        mut self,
+        files: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
         self.dialog_backend = self.dialog_backend.with_file_selection(files);
         self
     }
@@ -634,11 +644,7 @@ impl RuntimeConfig {
     /// processes require `allow_real_processes`; isolated configs always
     /// resolve to capture and never open a device.
     pub fn resolved_audio_backend(&self) -> AudioBackendConfig {
-        resolve_audio_backend_config(
-            &self.audio_backend,
-            self.allow_real_processes,
-            None,
-        )
+        resolve_audio_backend_config(&self.audio_backend, self.allow_real_processes, None)
     }
 }
 
@@ -997,10 +1003,7 @@ pub(crate) struct VariantNativeState {
 
 impl RuntimeState {
     pub fn new(config: RuntimeConfig) -> Self {
-        let screens = config
-            .screens
-            .clone()
-            .unwrap_or_else(default_screens);
+        let screens = config.screens.clone().unwrap_or_else(default_screens);
         let clipboard = config.clipboard_text.clone();
         let files = config
             .files
@@ -1061,7 +1064,6 @@ impl RuntimeState {
 
 pub(crate) type SharedState = Rc<RefCell<RuntimeState>>;
 
-
 // ===========================================================================
 // QML media pipeline (MediaPlayer / Video / VideoOutput / VideoFrameRelay /
 // AnimatedImage). Decoding uses the FFmpeg CLI contract (same probe/decode
@@ -1074,8 +1076,26 @@ pub(crate) type SharedState = Rc<RefCell<RuntimeState>>;
 pub struct LiveVideoFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    /// `Arc`-shared so publishing the same frame to relay/output slots
+    /// and handing it to the scene bridge never copies the pixels.
+    pub rgba: Arc<[u8]>,
     pub sequence: u64,
+}
+
+impl LiveVideoFrame {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>, sequence: u64) -> Self {
+        Self {
+            width,
+            height,
+            rgba: Arc::from(rgba.into_boxed_slice()),
+            sequence,
+        }
+    }
+
+    /// Shared pixel handle (cheap — no copy).
+    pub fn pixels(&self) -> Arc<[u8]> {
+        self.rgba.clone()
+    }
 }
 
 static NEXT_FRAME_SLOT: AtomicU64 = AtomicU64::new(1);
@@ -1344,17 +1364,21 @@ fn parse_probe_flat(text: &str) -> Option<MeasuredMediaInfo> {
 
 fn probe_media_file(input: &str) -> Result<MeasuredMediaInfo, String> {
     let output = Command::new("ffprobe")
-        .args(["-v", "error", "-show_format", "-show_streams", "-of", "flat"])
+        .args([
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "flat",
+        ])
         .arg(input)
         .stdin(Stdio::null())
         .output()
         .map_err(|err| format!("failed to run ffprobe: {err}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "ffprobe failed for '{input}': {}",
-            stderr.trim()
-        ));
+        return Err(format!("ffprobe failed for '{input}': {}", stderr.trim()));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     parse_probe_flat(&text).ok_or_else(|| format!("ffprobe returned no media info for '{input}'"))
@@ -1364,13 +1388,11 @@ fn load_media_source(
     source: &str,
     base_dir: Option<&Path>,
 ) -> Result<(LoadedMedia, MeasuredMediaInfo), String> {
-    let input = normalize_media_source(source, base_dir)
-        .ok_or_else(|| "empty media source".to_string())?;
+    let input =
+        normalize_media_source(source, base_dir).ok_or_else(|| "empty media source".to_string())?;
     if input.starts_with("test://") {
         let mut backend = kani_shell::media::TestMediaBackend::default();
-        let info = backend
-            .load(&input)
-            .map_err(|err| err.to_string())?;
+        let info = backend.load(&input).map_err(|err| err.to_string())?;
         let measured = MeasuredMediaInfo {
             duration_ms: info.duration_ms,
             width: info.width,
@@ -1423,7 +1445,15 @@ fn decode_ffmpeg_frame(
         }
     }
     command.args([
-        "-frames:v", "1", "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "rgba",
+        "-frames:v",
+        "1",
+        "-an",
+        "-sn",
+        "-dn",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
         "pipe:1",
     ]);
     let output = command
@@ -1445,7 +1475,7 @@ fn decode_ffmpeg_frame(
     Ok(LiveVideoFrame {
         width: media.info.width,
         height: media.info.height,
-        rgba: output.stdout,
+        rgba: Arc::from(output.stdout.into_boxed_slice()),
         sequence: 0,
     })
 }
@@ -1478,8 +1508,16 @@ impl FileMedia {
         }
         command.args(["-noautorotate", "-i", &self.input]);
         command.args([
-            "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "rgba",
-            "-flush_packets", "1", "pipe:1",
+            "-an",
+            "-sn",
+            "-dn",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-flush_packets",
+            "1",
+            "pipe:1",
         ]);
         command
             .stdin(Stdio::null())
@@ -1565,7 +1603,7 @@ impl FileMedia {
                             return Ok(LiveVideoFrame {
                                 width: self.info.width,
                                 height: self.info.height,
-                                rgba: pixels,
+                                rgba: Arc::from(pixels.into_boxed_slice()),
                                 sequence: 0,
                             });
                         }
@@ -1601,7 +1639,7 @@ impl FileMedia {
         Ok(LiveVideoFrame {
             width: self.info.width,
             height: self.info.height,
-            rgba: pixels,
+            rgba: Arc::from(pixels.into_boxed_slice()),
             sequence: 0,
         })
     }
@@ -1616,7 +1654,7 @@ impl LoadedMedia {
                 Ok(LiveVideoFrame {
                     width: frame.width,
                     height: frame.height,
-                    rgba: frame.pixels,
+                    rgba: Arc::from(frame.pixels.into_boxed_slice()),
                     sequence: 0,
                 })
             }
@@ -1632,7 +1670,7 @@ impl LoadedMedia {
                 Ok(LiveVideoFrame {
                     width: frame.width,
                     height: frame.height,
-                    rgba: frame.pixels,
+                    rgba: Arc::from(frame.pixels.into_boxed_slice()),
                     sequence: 0,
                 })
             }
@@ -1648,9 +1686,15 @@ fn probe_frame_delays(input: &str, duration_ms: Option<u64>) -> Vec<u64> {
     let mut durs = Vec::new();
     if let Ok(output) = Command::new("ffprobe")
         .args([
-            "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "frame=pts_time,duration_time",
-            "-of", "csv=p=0", input,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "frame=pts_time,duration_time",
+            "-of",
+            "csv=p=0",
+            input,
         ])
         .stdin(Stdio::null())
         .output()
@@ -1790,7 +1834,11 @@ impl PlayerState {
         }
     }
 
-    pub(crate) fn load(&mut self, source: &str, base_dir: Option<&Path>) -> Vec<(String, QmlValue)> {
+    pub(crate) fn load(
+        &mut self,
+        source: &str,
+        base_dir: Option<&Path>,
+    ) -> Vec<(String, QmlValue)> {
         self.source = source.to_string();
         self.media = None;
         self.position_ms = 0;
@@ -1883,8 +1931,7 @@ impl PlayerState {
         }
         let pos = self.position_ms;
         if let (Some(last), Some(frame_ms)) = (self.last_decoded_position, self.frame_ms) {
-            if frame_ms > 0.0
-                && (last as f64 / frame_ms).floor() == (pos as f64 / frame_ms).floor()
+            if frame_ms > 0.0 && (last as f64 / frame_ms).floor() == (pos as f64 / frame_ms).floor()
             {
                 self.last_decoded_position = Some(pos);
                 return None;
@@ -2030,9 +2077,8 @@ impl PlayerState {
                 let remaining = next % duration;
                 let (loop_count, playing_pos, ended) = if self.loops < 0 {
                     (
-                        self.loop_count.saturating_add(
-                            i64::try_from(crossings).unwrap_or(i64::MAX),
-                        ),
+                        self.loop_count
+                            .saturating_add(i64::try_from(crossings).unwrap_or(i64::MAX)),
                         Some(remaining),
                         false,
                     )
@@ -2053,10 +2099,7 @@ impl PlayerState {
                 };
                 if loop_count != self.loop_count {
                     self.loop_count = loop_count;
-                    props.push((
-                        "loopCount".into(),
-                        QmlValue::Number(self.loop_count as f64),
-                    ));
+                    props.push(("loopCount".into(), QmlValue::Number(self.loop_count as f64)));
                 }
                 if let Some(pos) = playing_pos {
                     self.position_ms = pos;
@@ -2141,7 +2184,11 @@ impl AnimatedState {
         }
     }
 
-    pub(crate) fn load(&mut self, source: &str, base_dir: Option<&Path>) -> Vec<(String, QmlValue)> {
+    pub(crate) fn load(
+        &mut self,
+        source: &str,
+        base_dir: Option<&Path>,
+    ) -> Vec<(String, QmlValue)> {
         self.source = source.to_string();
         self.media = None;
         self.frame_count = 0;
@@ -2326,11 +2373,7 @@ impl AnimatedState {
             return props;
         }
         let clamped = frame.clamp(0, self.frame_count - 1);
-        let start = self
-            .start_times
-            .get(clamped as usize)
-            .copied()
-            .unwrap_or(0);
+        let start = self.start_times.get(clamped as usize).copied().unwrap_or(0);
         self.current_frame = clamped;
         self.position_ms = start as f64;
         self.last_decoded_frame = None;
@@ -2434,7 +2477,10 @@ impl MediaEntry {
     }
 }
 
-pub(crate) fn find_frame_slot_by_source(media: &HashMap<ObjectId, MediaEntry>, source: &str) -> Option<u64> {
+pub(crate) fn find_frame_slot_by_source(
+    media: &HashMap<ObjectId, MediaEntry>,
+    source: &str,
+) -> Option<u64> {
     media.values().find_map(|entry| {
         if matches!(entry, MediaEntry::Player(_) | MediaEntry::Animated(_))
             && entry.source_string().as_deref() == Some(source)

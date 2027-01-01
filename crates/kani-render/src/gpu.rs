@@ -29,21 +29,20 @@
 //! Limitations are documented in `crates/kani-render/README.md`.
 
 use crate::color::{Color, Gradient};
-use crate::hot::{parse_shader_file_ref, ShaderRegistry, ShaderReload};
+use crate::hot::{ShaderRegistry, ShaderReload, parse_shader_file_ref};
 use crate::image::{
-    generate_mip_chain, CacheBudget, ImageCache, ImageData, ImageDecodeLimits, ImageLoader,
+    CacheBudget, ImageCache, ImageData, ImageDecodeLimits, ImageLoader, generate_mip_chain,
 };
 use crate::scene::{
-    BlurMode, CaptureDef, Effect, EffectParams, ImageFit, ImageSource, NodeKind, RectF, ResolvedNode,
-    Scene, ShaderTextureSource,
+    BlurMode, CaptureDef, Effect, EffectParams, ImageFit, ImageSource, NodeKind, RectF,
+    ResolvedNode, Scene, ShaderTextureSource,
 };
-use crate::shader::{validate_user_shader, MAX_USER_UNIFORM_VECTORS, MAX_USER_UNIFORMS};
-use crate::shape::{tessellate, TriVertex};
-use crate::stats::{current_rss_bytes, RenderStats};
+use crate::shader::{MAX_USER_UNIFORM_VECTORS, MAX_USER_UNIFORMS, validate_user_shader};
+use crate::shape::{TriVertex, tessellate};
+use crate::stats::{RenderStats, current_rss_bytes};
 use crate::text::{
-    PositionedGlyph,
-    rasterize_color_glyph, rasterize_glyph, ColorGlyphCache, FontStore, GlyphAtlas, GlyphCache,
-    GlyphCacheKey, HorizontalAlignment, VerticalAlignment,
+    ColorGlyphCache, FontStore, GlyphAtlas, GlyphCache, GlyphCacheKey, HorizontalAlignment,
+    PositionedGlyph, VerticalAlignment, rasterize_color_glyph, rasterize_glyph,
 };
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
@@ -53,7 +52,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use wgpu::util::DeviceExt;
 
 const RECT_WGSL: &str = include_str!("shaders/rect.wgsl");
@@ -614,10 +613,7 @@ impl SharedLayerPool {
         {
             return (self.layers.remove(pos), true);
         }
-        (
-            create_layer_texture(device, width, height, format),
-            false,
-        )
+        (create_layer_texture(device, width, height, format), false)
     }
 
     fn release(&mut self, layer: LayerTexture) {
@@ -715,7 +711,7 @@ impl GpuPipelines {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
                 min_binding_size: std::num::NonZeroU64::new(
-                    std::mem::size_of::<UserUniforms>() as u64,
+                    std::mem::size_of::<UserUniforms>() as u64
                 ),
             },
             count: None,
@@ -756,27 +752,27 @@ impl GpuPipelines {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue
-            .write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &user_default_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &[255, 255, 255, 255],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4),
-                    rows_per_image: Some(1),
-                },
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
-        let user_default_view = user_default_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &user_default_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let user_default_view =
+            user_default_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let user_default_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("kani-render user default sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -801,25 +797,22 @@ impl GpuPipelines {
                     count: None,
                 }],
             });
-        let user_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("kani-render user pipeline layout"),
-                bind_group_layouts: &[&user_layout],
-                push_constant_ranges: &[],
-            });
+        let user_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kani-render user pipeline layout"),
+            bind_group_layouts: &[&user_layout],
+            push_constant_ranges: &[],
+        });
 
-        let rect_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("kani-render rect pipeline layout"),
-                bind_group_layouts: &[&frame_layout],
-                push_constant_ranges: &[],
-            });
-        let quad_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("kani-render quad pipeline layout"),
-                bind_group_layouts: &[&frame_layout, &texture_layout],
-                push_constant_ranges: &[],
-            });
+        let rect_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kani-render rect pipeline layout"),
+            bind_group_layouts: &[&frame_layout],
+            push_constant_ranges: &[],
+        });
+        let quad_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kani-render quad pipeline layout"),
+            bind_group_layouts: &[&frame_layout, &texture_layout],
+            push_constant_ranges: &[],
+        });
         let effect_tex_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("kani-render effect texture pipeline layout"),
@@ -952,45 +945,43 @@ impl GpuPipelines {
             cache: None,
         });
 
-        let make_overlay_pipeline = |label: &str,
-                                     wgsl: &str,
-                                     layout: &wgpu::PipelineLayout|
-         -> wgpu::RenderPipeline {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample,
-                multiview: None,
-                cache: None,
-            })
-        };
+        let make_overlay_pipeline =
+            |label: &str, wgsl: &str, layout: &wgpu::PipelineLayout| -> wgpu::RenderPipeline {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample,
+                    multiview: None,
+                    cache: None,
+                })
+            };
         let blur_pipeline = make_overlay_pipeline(
             "kani-render blur pipeline",
             BLUR_WGSL,
@@ -1304,11 +1295,7 @@ impl Renderer {
     /// Creates a renderer targeting a window/surface. `target` must provide
     /// `raw-window-handle 0.6` handles; the renderer keeps the `Arc` alive for
     /// the lifetime of the surface.
-    pub fn new_surface<T>(
-        target: Arc<T>,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, RenderError>
+    pub fn new_surface<T>(target: Arc<T>, width: u32, height: u32) -> Result<Self, RenderError>
     where
         T: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
     {
@@ -1568,24 +1555,22 @@ impl Renderer {
         bg
     }
 
-    fn frame_bind_group_for(
-        &mut self,
-        viewport: [u32; 2],
-        main: [u32; 2],
-    ) -> wgpu::BindGroup {
+    fn frame_bind_group_for(&mut self, viewport: [u32; 2], main: [u32; 2]) -> wgpu::BindGroup {
         if viewport == main {
             return self.frame_bind_group.clone();
         }
         if let Some(bg) = self.frame_viewport_bags.get(&(viewport[0], viewport[1])) {
             return bg.clone();
         }
-        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("kani-render frame viewport uniform"),
-            contents: bytemuck::bytes_of(&FrameUniform {
-                viewport: [viewport[0] as f32, viewport[1] as f32, 0.0, 0.0],
-            }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kani-render frame viewport uniform"),
+                contents: bytemuck::bytes_of(&FrameUniform {
+                    viewport: [viewport[0] as f32, viewport[1] as f32, 0.0, 0.0],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kani-render frame viewport bind group"),
             layout: &self.base.frame_layout,
@@ -1639,7 +1624,8 @@ impl Renderer {
                     resource: buffer.as_entire_binding(),
                 }],
             });
-            self.effect_uniform_slots.push(UniformSlot { buffer, bind_group });
+            self.effect_uniform_slots
+                .push(UniformSlot { buffer, bind_group });
         }
         let slot = &self.effect_uniform_slots[index];
         self.queue.write_buffer(&slot.buffer, 0, bytes);
@@ -1681,7 +1667,8 @@ impl Renderer {
                 layout: &self.base.user_layout,
                 entries: &entries,
             });
-            self.user_uniform_slots.push(UniformSlot { buffer, bind_group });
+            self.user_uniform_slots
+                .push(UniformSlot { buffer, bind_group });
         }
         let buffer = {
             let slot = &self.user_uniform_slots[index];
@@ -1768,7 +1755,11 @@ impl Renderer {
                 .atlas
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (state.atlas.width(), state.atlas.height(), state.atlas.max_bytes())
+            (
+                state.atlas.width(),
+                state.atlas.height(),
+                state.atlas.max_bytes(),
+            )
         };
         self.rebuild_glyph_atlas_sized(width, height, max_bytes);
     }
@@ -1783,11 +1774,8 @@ impl Renderer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.atlas = GlyphAtlas::with_budget(width, height, max_bytes);
-        let texture = create_glyph_atlas_texture(
-            &self.device,
-            state.atlas.width(),
-            state.atlas.height(),
-        );
+        let texture =
+            create_glyph_atlas_texture(&self.device, state.atlas.width(), state.atlas.height());
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         state.texture = texture;
         state.view = view;
@@ -1848,10 +1836,8 @@ impl Renderer {
         self.video_texture_max = config.video_texture_max.max(1);
         self.layer_pool_max_layers = config.layer_pool_max_layers;
         self.layer_pool_max_bytes = config.layer_pool_max_bytes;
-        self.shared.set_layer_pool_limits(
-            config.layer_pool_max_layers,
-            config.layer_pool_max_bytes,
-        );
+        self.shared
+            .set_layer_pool_limits(config.layer_pool_max_layers, config.layer_pool_max_bytes);
         self.max_layer_dimension = config.max_layer_dimension.max(1);
         self.shader_registry
             .set_poll_interval_ms(config.shader_poll_interval_ms);
@@ -1865,10 +1851,12 @@ impl Renderer {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (state.atlas.width(), state.atlas.max_bytes())
         };
-        if clamped_side != current_side
-            || config.atlas_max_bytes != current_max
-        {
-            self.rebuild_glyph_atlas_sized(clamped_side, clamped_side, config.atlas_max_bytes.clamp(4, usize::MAX));
+        if clamped_side != current_side || config.atlas_max_bytes != current_max {
+            self.rebuild_glyph_atlas_sized(
+                clamped_side,
+                clamped_side,
+                config.atlas_max_bytes.clamp(4, usize::MAX),
+            );
         }
         self.trim_layer_pool();
         self.trim_user_pipelines();
@@ -1899,9 +1887,8 @@ impl Renderer {
     /// key without the `bytes:` prefix), releasing both CPU and GPU copies so
     /// a changed file is decoded/uploaded on the next frame.
     pub fn invalidate_image(&mut self, key: &str) -> bool {
-        let bare = !key.starts_with("path:")
-            && !key.starts_with("bytes:")
-            && !key.starts_with("url:");
+        let bare =
+            !key.starts_with("path:") && !key.starts_with("bytes:") && !key.starts_with("url:");
         let mut removed = self.images.remove(key);
         if bare {
             removed |= self.images.remove(&format!("bytes:{key}"));
@@ -2041,11 +2028,7 @@ impl Renderer {
             + atlas_bytes
             + atlas_gpu
             + self.image_texture_bytes()
-            + self
-                .videos
-                .values()
-                .map(|v| v.gpu.bytes)
-                .sum::<u64>()
+            + self.videos.values().map(|v| v.gpu.bytes).sum::<u64>()
             + self.layer_pool_bytes()
             + self
                 .offscreen
@@ -2195,9 +2178,7 @@ impl Renderer {
             let victim = self
                 .textures
                 .iter()
-                .filter(|(k, tex)| {
-                    Some(k.as_str()) != keep && tex.last_used_frame < current_frame
-                })
+                .filter(|(k, tex)| Some(k.as_str()) != keep && tex.last_used_frame < current_frame)
                 .min_by_key(|(_, tex)| (tex.last_used_frame, tex.generation))
                 .map(|(k, _)| k.clone())
                 .or_else(|| {
@@ -2279,7 +2260,11 @@ impl Renderer {
 
     /// Acquires an offscreen layer of `width` x `height`, reusing a pooled
     /// texture of the same size when available.
-    pub fn acquire_offscreen_layer(&mut self, width: u32, height: u32) -> Result<LayerId, RenderError> {
+    pub fn acquire_offscreen_layer(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<LayerId, RenderError> {
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidSize(width, height));
         }
@@ -2324,7 +2309,11 @@ impl Renderer {
     }
 
     /// Renders `scene` into an acquired offscreen layer.
-    pub fn render_to_layer(&mut self, id: LayerId, scene: &Scene) -> Result<RenderStats, RenderError> {
+    pub fn render_to_layer(
+        &mut self,
+        id: LayerId,
+        scene: &Scene,
+    ) -> Result<RenderStats, RenderError> {
         let (view, width, height) = {
             let layer = self
                 .layers_active
@@ -2414,10 +2403,7 @@ impl Renderer {
 
     /// Renders into the offscreen target only when dirty, skipping all GPU
     /// work (including texture uploads) when clean.
-    pub fn render_if_dirty(
-        &mut self,
-        scene: &Scene,
-    ) -> Result<Option<RenderStats>, RenderError> {
+    pub fn render_if_dirty(&mut self, scene: &Scene) -> Result<Option<RenderStats>, RenderError> {
         if !self.frame_dirty {
             self.skipped_frames += 1;
             return Ok(None);
@@ -2510,7 +2496,10 @@ impl Renderer {
         let vertex_buffer = if vertex_data.is_empty() {
             None
         } else {
-            Some(self.vertex_arena.upload(&self.device, &self.queue, &vertex_data))
+            Some(
+                self.vertex_arena
+                    .upload(&self.device, &self.queue, &vertex_data),
+            )
         };
         self.vertex_staging = vertex_data;
 
@@ -2522,9 +2511,8 @@ impl Renderer {
                 .atlas
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let atlas_expected = (state.atlas.width() as usize)
-                * (state.atlas.height() as usize)
-                * 4;
+            let atlas_expected =
+                (state.atlas.width() as usize) * (state.atlas.height() as usize) * 4;
             if state.atlas.is_dirty() && state.atlas.pixels().len() >= atlas_expected {
                 let aw = state.atlas.width();
                 let ah = state.atlas.height();
@@ -2532,7 +2520,11 @@ impl Renderer {
                     if rw > 0 && rh > 0 {
                         let w = rw.min(aw);
                         let h = rh.min(ah);
-                        let origin = wgpu::Origin3d { x: rx.min(aw - 1), y: ry.min(ah - 1), z: 0 };
+                        let origin = wgpu::Origin3d {
+                            x: rx.min(aw - 1),
+                            y: ry.min(ah - 1),
+                            z: 0,
+                        };
                         let src = state.atlas.pixels();
                         if origin.x == 0 && origin.y == 0 && w == aw && h == ah {
                             self.queue.write_texture(
@@ -2651,13 +2643,21 @@ impl Renderer {
                     b.slice((vertex_base + offset)..(vertex_base + offset + size))
                 };
                 match command {
-                    Command::Rects { offset, size, count } => {
+                    Command::Rects {
+                        offset,
+                        size,
+                        count,
+                    } => {
                         pass.set_pipeline(&self.base.rect_pipeline);
                         pass.set_bind_group(0, pass_frame_bg, &[]);
                         pass.set_vertex_buffer(0, slice(*offset, *size));
                         pass.draw(0..4, 0..*count);
                     }
-                    Command::Shapes { offset, size, count } => {
+                    Command::Shapes {
+                        offset,
+                        size,
+                        count,
+                    } => {
                         pass.set_pipeline(&self.base.shape_pipeline);
                         pass.set_bind_group(0, pass_frame_bg, &[]);
                         pass.set_vertex_buffer(0, slice(*offset, *size));
@@ -2702,17 +2702,9 @@ impl Renderer {
         }
 
         let (textures, texture_bytes) = self.texture_accounting();
-        let vram_estimate_bytes = texture_bytes
-            + prepared.buffer_bytes
-            + std::mem::size_of::<FrameUniform>() as u64;
-        let (
-            atlas_entries,
-            atlas_pages,
-            atlas_bytes,
-            atlas_peak,
-            atlas_evictions,
-            atlas_clears,
-        ) = {
+        let vram_estimate_bytes =
+            texture_bytes + prepared.buffer_bytes + std::mem::size_of::<FrameUniform>() as u64;
+        let (atlas_entries, atlas_pages, atlas_bytes, atlas_peak, atlas_evictions, atlas_clears) = {
             let state = self
                 .shared
                 .inner
@@ -2823,11 +2815,11 @@ impl Renderer {
             index = end;
         }
         flush_pending(
-                &mut builder.pending,
-                &mut builder.commands,
-                &mut builder.buffer_bytes,
-                &mut builder.vertex_data,
-            );
+            &mut builder.pending,
+            &mut builder.commands,
+            &mut builder.buffer_bytes,
+            &mut builder.vertex_data,
+        );
         frame.buffer_bytes += builder.buffer_bytes;
         frame.passes.push(PassPlan {
             target: PassTarget::Main,
@@ -2865,10 +2857,7 @@ impl Renderer {
                 let effective = (r.opacity * opacity_scale).clamp(0.0, 1.0);
                 let quad = QuadInstance {
                     matrix: r.transform.linear(),
-                    translation: [
-                        r.transform.tx - origin[0],
-                        r.transform.ty - origin[1],
-                    ],
+                    translation: [r.transform.tx - origin[0], r.transform.ty - origin[1]],
                     size: [r.size[0], r.size[1]],
                     color: [1.0, 1.0, 1.0, effective],
                     clip: encode_clip_offset(r, origin),
@@ -2980,14 +2969,27 @@ impl Renderer {
                 resolved,
                 index,
                 final_id,
-                RectF { x: origin[0], y: origin[1], width: width as f32, height: height as f32 },
+                RectF {
+                    x: origin[0],
+                    y: origin[1],
+                    width: width as f32,
+                    height: height as f32,
+                },
                 origin,
                 output_alpha,
                 builder,
             )?;
             return Ok(());
         }
-        self.emit_paint(resolved, index, width, height, builder, opacity_scale, origin)?;
+        self.emit_paint(
+            resolved,
+            index,
+            width,
+            height,
+            builder,
+            opacity_scale,
+            origin,
+        )?;
         let mut child = index + 1;
         while child < end {
             let child_end = subtree_end[child];
@@ -3025,12 +3027,8 @@ impl Renderer {
         if self.frame_captures.contains_key(&capture.key) {
             return Ok(());
         }
-        let w = capture
-            .texture_size[0]
-            .clamp(1, self.max_layer_dimension.max(1));
-        let h = capture
-            .texture_size[1]
-            .clamp(1, self.max_layer_dimension.max(1));
+        let w = capture.texture_size[0].clamp(1, self.max_layer_dimension.max(1));
+        let h = capture.texture_size[1].clamp(1, self.max_layer_dimension.max(1));
         let layer = self.acquire_offscreen_layer(w, h)?;
         frame.effect_layers.push(layer);
         self.frame_captures.insert(capture.key.clone(), layer);
@@ -3303,9 +3301,8 @@ impl Renderer {
         }
 
         let mut shadow_id: Option<LayerId> = None;
-        let shadow_active = effect.shadow_enabled
-            && effect.shadow_opacity > 0.0
-            && effect.shadow_color.a > 0.0;
+        let shadow_active =
+            effect.shadow_enabled && effect.shadow_opacity > 0.0 && effect.shadow_color.a > 0.0;
         if shadow_active {
             let shadow_layer = self.acquire_offscreen_layer(rw, rh)?;
             frame.effect_layers.push(shadow_layer);
@@ -3319,8 +3316,7 @@ impl Renderer {
                 ],
                 color: effect.shadow_color.to_array(),
             };
-            let uniform_bg = self
-                .effect_uniform_bind_group(bytemuck::bytes_of(&shadow_params));
+            let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&shadow_params));
             frame.buffer_bytes += std::mem::size_of::<ShadowParams>() as u64;
             frame.passes.push(PassPlan {
                 target: PassTarget::Layer(shadow_layer.0),
@@ -3366,11 +3362,9 @@ impl Renderer {
             cp.flags = [0.0, 0.0, 0.0, params.op as f32];
             cp.misc[0] = params.gamma;
             cp.misc2[0] = params.blend_mode as f32;
-            let zoom_px = params.zoom_length.max(if params.op == 7 {
-                blur_radius
-            } else {
-                0.0
-            });
+            let zoom_px = params
+                .zoom_length
+                .max(if params.op == 7 { blur_radius } else { 0.0 });
             cp.misc2[1] = if params.op == 7 {
                 zoom_px / rw.max(rh) as f32
             } else {
@@ -3396,12 +3390,7 @@ impl Renderer {
                 viewport: [rw, rh],
                 commands: vec![Command::Overlay {
                     pipeline: self.base.composite_pipeline.clone(),
-                    bind_groups: vec![
-                        uniform_bg,
-                        content_bg.clone(),
-                        content_bg.clone(),
-                        aux_bg,
-                    ],
+                    bind_groups: vec![uniform_bg, content_bg.clone(), content_bg.clone(), aux_bg],
                 }],
                 vertex_data: Vec::new(),
                 vertex_base: 0,
@@ -3414,9 +3403,8 @@ impl Renderer {
         } else {
             params.op
         };
-        let needs_composite = shadow_id.is_some()
-            || effect.has_color_adjustments()
-            || params.is_advanced();
+        let needs_composite =
+            shadow_id.is_some() || effect.has_color_adjustments() || params.is_advanced();
         let mut final_id = if needs_composite {
             let final_layer = self.acquire_offscreen_layer(rw, rh)?;
             frame.effect_layers.push(final_layer);
@@ -3447,7 +3435,11 @@ impl Renderer {
                 ],
                 colorization: effect.colorization_color.to_array(),
                 flags: [
-                    if shadow_id.is_some() && op_kind == 0 { 1.0 } else { 0.0 },
+                    if shadow_id.is_some() && op_kind == 0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
                     0.0,
                     0.0,
                     op_kind as f32,
@@ -3475,8 +3467,18 @@ impl Renderer {
                     perspective[8],
                     if params.perspective_grid { 1.0 } else { 0.0 },
                 ],
-                persp0: [perspective[0], perspective[1], perspective[2], perspective[3]],
-                persp1: [perspective[4], perspective[5], perspective[6], perspective[7]],
+                persp0: [
+                    perspective[0],
+                    perspective[1],
+                    perspective[2],
+                    perspective[3],
+                ],
+                persp1: [
+                    perspective[4],
+                    perspective[5],
+                    perspective[6],
+                    perspective[7],
+                ],
             };
             let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&cp));
             frame.buffer_bytes += std::mem::size_of::<CompositeParams>() as u64;
@@ -3694,11 +3696,11 @@ impl Renderer {
                     Pending::Rects(v) => v.push(instance),
                     _ => {
                         flush_pending(
-                &mut builder.pending,
-                &mut builder.commands,
-                &mut builder.buffer_bytes,
-                &mut builder.vertex_data,
-            );
+                            &mut builder.pending,
+                            &mut builder.commands,
+                            &mut builder.buffer_bytes,
+                            &mut builder.vertex_data,
+                        );
                         builder.pending = Pending::Rects(vec![instance]);
                     }
                 }
@@ -3730,8 +3732,10 @@ impl Renderer {
                             self.layout_cache.remove(&old);
                         }
                     }
-                    self.layout_cache
-                        .insert(layout_key.clone(), (Arc::clone(&shaped), self.frame_counter));
+                    self.layout_cache.insert(
+                        layout_key.clone(),
+                        (Arc::clone(&shaped), self.frame_counter),
+                    );
                     self.layout_order.push_back(layout_key);
                     shaped
                 };
@@ -3744,9 +3748,7 @@ impl Renderer {
                     VerticalAlignment::Bottom => r.size[1] - layout.height,
                 };
                 let line_offset_x = |g: &PositionedGlyph| -> f32 {
-                    let line_index = g
-                        .line_index
-                        .min(layout.line_widths.len().saturating_sub(1));
+                    let line_index = g.line_index.min(layout.line_widths.len().saturating_sub(1));
                     let line_width = layout
                         .line_widths
                         .get(line_index)
@@ -3787,7 +3789,11 @@ impl Renderer {
                 let mut backgrounds: Vec<RectInstance> = Vec::new();
                 for g in &layout.glyphs {
                     if let Some(bg) = g.background {
-                        let size = if g.font_size > 0.0 { g.font_size } else { style.font_size };
+                        let size = if g.font_size > 0.0 {
+                            g.font_size
+                        } else {
+                            style.font_size
+                        };
                         let local_x = g.x + line_offset_x(g);
                         let local_y = g.y + offset_y - size * 0.85;
                         backgrounds.push(make_text_rect(
@@ -3987,19 +3993,18 @@ impl Renderer {
                         Pending::Rects(existing) => existing.extend(underlines),
                         _ => {
                             flush_pending(
-                &mut builder.pending,
-                &mut builder.commands,
-                &mut builder.buffer_bytes,
-                &mut builder.vertex_data,
-            );
+                                &mut builder.pending,
+                                &mut builder.commands,
+                                &mut builder.buffer_bytes,
+                                &mut builder.vertex_data,
+                            );
                             builder.pending = Pending::Rects(underlines);
                         }
                     }
                 }
             }
             NodeKind::Image { source, fit } => {
-                let Some((key, bind_group, img_w, img_h)) =
-                    self.ensure_image_texture(source)
+                let Some((key, bind_group, img_w, img_h)) = self.ensure_image_texture(source)
                 else {
                     return Ok(());
                 };
@@ -4018,10 +4023,10 @@ impl Renderer {
                     flags: [if tile { 1.0 } else { 0.0 }, 1.0, 1.0, 0.0],
                 };
                 push_quad(
-                            &mut builder.pending,
-                            &mut builder.commands,
-                            &mut builder.buffer_bytes,
-                            &mut builder.vertex_data,
+                    &mut builder.pending,
+                    &mut builder.commands,
+                    &mut builder.buffer_bytes,
+                    &mut builder.vertex_data,
                     &key,
                     &bind_group,
                     quad,
@@ -4056,10 +4061,10 @@ impl Renderer {
                     flags: [if tile { 1.0 } else { 0.0 }, 1.0, 1.0, 0.0],
                 };
                 push_quad(
-                            &mut builder.pending,
-                            &mut builder.commands,
-                            &mut builder.buffer_bytes,
-                            &mut builder.vertex_data,
+                    &mut builder.pending,
+                    &mut builder.commands,
+                    &mut builder.buffer_bytes,
+                    &mut builder.vertex_data,
                     &bind_key,
                     &bind_group,
                     quad,
@@ -4085,18 +4090,21 @@ impl Renderer {
                     Pending::Shapes(existing) => existing.extend(vertices),
                     _ => {
                         flush_pending(
-                &mut builder.pending,
-                &mut builder.commands,
-                &mut builder.buffer_bytes,
-                &mut builder.vertex_data,
-            );
+                            &mut builder.pending,
+                            &mut builder.commands,
+                            &mut builder.buffer_bytes,
+                            &mut builder.vertex_data,
+                        );
                         builder.pending = Pending::Shapes(vertices);
                     }
                 }
             }
             NodeKind::Shader { wgsl, uniforms } => {
                 let resolved_wgsl = if let Some(path) = parse_shader_file_ref(wgsl) {
-                    match self.shader_registry.resolve_file(std::path::Path::new(path)) {
+                    match self
+                        .shader_registry
+                        .resolve_file(std::path::Path::new(path))
+                    {
                         Ok(source) => source,
                         Err(err) => {
                             self.diagnostics
@@ -4124,12 +4132,7 @@ impl Renderer {
                 let translation = [r.transform.tx - origin[0], r.transform.ty - origin[1]];
                 let u = UserUniforms {
                     transform: r.transform.linear(),
-                    translation_size: [
-                        translation[0],
-                        translation[1],
-                        r.size[0],
-                        r.size[1],
-                    ],
+                    translation_size: [translation[0], translation[1], r.size[0], r.size[1]],
                     viewport_opacity: [width as f32, height as f32, effective_opacity, 0.0],
                     clip,
                     params,
@@ -4168,8 +4171,7 @@ impl Renderer {
                     }
                 }
                 builder.buffer_bytes += std::mem::size_of::<UserUniforms>() as u64;
-                let bind_group =
-                    self.user_uniform_bind_group(bytemuck::bytes_of(&u), &textures);
+                let bind_group = self.user_uniform_bind_group(bytemuck::bytes_of(&u), &textures);
                 builder.commands.push(Command::User {
                     pipeline,
                     bind_group,
@@ -4199,8 +4201,7 @@ impl Renderer {
             }
         };
         if let Err(err) = data.validate() {
-            self.diagnostics
-                .push(format!("image {}: {err}", key));
+            self.diagnostics.push(format!("image {}: {err}", key));
             return None;
         }
         let mut tex = self.create_image_texture(&key, &data, true);
@@ -4221,8 +4222,7 @@ impl Renderer {
         sequence: u64,
     ) -> Option<(String, wgpu::BindGroup, u32, u32)> {
         if let Err(err) = frame.validate() {
-            self.diagnostics
-                .push(format!("video {key}: {err}"));
+            self.diagnostics.push(format!("video {key}: {err}"));
             return None;
         }
         let width = frame.width.max(1);
@@ -4304,15 +4304,19 @@ impl Renderer {
         self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
         let bg = gpu.bind_group.clone();
         let (w, h) = (gpu.width, gpu.height);
-        if self.videos.insert(
-            key.to_string(),
-            VideoTexture {
-                gpu,
-                sequence,
-                last_used_frame: current,
-                frame_hash,
-            },
-        ).is_some() {
+        if self
+            .videos
+            .insert(
+                key.to_string(),
+                VideoTexture {
+                    gpu,
+                    sequence,
+                    last_used_frame: current,
+                    frame_hash,
+                },
+            )
+            .is_some()
+        {
             self.video_textures_released += 1;
         }
         self.evict_videos_to_limit(Some(key));
@@ -4439,39 +4443,43 @@ impl Renderer {
             self.diagnostics.push(format!("user shader: {err}"));
             return None;
         }
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("kani-render user shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
-        });
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("kani-render user shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
+            });
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kani-render user pipeline"),
-            layout: Some(&self.base.user_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: self.format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("kani-render user pipeline"),
+                layout: Some(&self.base.user_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
         if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
             self.diagnostics
                 .push(format!("user shader pipeline validation: {err}"));
@@ -4624,9 +4632,7 @@ fn compute_effect_region(
     if params.auto_padding {
         let blur_radius = match params.blur_mode {
             BlurMode::Masked => params.mask_blur_radius.max(effect.blur_radius_px()),
-            BlurMode::Zoom => effect
-                .blur_radius_px()
-                .max(params.zoom_length.max(0.0)),
+            BlurMode::Zoom => effect.blur_radius_px().max(params.zoom_length.max(0.0)),
             _ => effect.blur_radius_px(),
         };
         let pad = if blur_radius > 0.0 {
@@ -4640,7 +4646,11 @@ fn compute_effect_region(
         max_y += pad;
         if effect.shadow_enabled {
             let srad = effect.shadow_blur_radius_px();
-            let spad = if srad > 0.0 { (srad * 1.25).ceil() + 1.0 } else { 0.0 };
+            let spad = if srad > 0.0 {
+                (srad * 1.25).ceil() + 1.0
+            } else {
+                0.0
+            };
             let dx = effect.shadow_offset[0];
             let dy = effect.shadow_offset[1];
             let left = (-dx + spad).max(0.0);
@@ -4686,8 +4696,16 @@ fn compute_effect_region(
     };
     if region.width < 1.0 || region.height < 1.0 {
         let base = resolved[index].world_bounds();
-        let x = base.x.max(target.x).min((target.right() - 1.0).max(target.x)).floor();
-        let y = base.y.max(target.y).min((target.bottom() - 1.0).max(target.y)).floor();
+        let x = base
+            .x
+            .max(target.x)
+            .min((target.right() - 1.0).max(target.x))
+            .floor();
+        let y = base
+            .y
+            .max(target.y)
+            .min((target.bottom() - 1.0).max(target.y))
+            .floor();
         return RectF {
             x,
             y,
@@ -4838,7 +4856,6 @@ fn create_layer_texture(
     }
 }
 
-
 fn create_glyph_atlas_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("kani-render glyph atlas"),
@@ -4925,10 +4942,9 @@ fn build_rect_instance(
             Gradient::Radial { center, radius, .. } => {
                 aux[2] = 2.0;
                 grad1 = [center[0], center[1], radius.max(0.0), 0.0];
-            }
-            // Focal/elliptical radials take the ellipse branch below only in
-            // the CPU SVG rasterizer; the GPU shader stays circular (legacy
-            // fields above still apply via the same arm).
+            } // Focal/elliptical radials take the ellipse branch below only in
+              // the CPU SVG rasterizer; the GPU shader stays circular (legacy
+              // fields above still apply via the same arm).
         }
         let resampled = g.resample(4);
         for (i, stop) in resampled.iter().enumerate().take(4) {
@@ -4989,7 +5005,14 @@ fn compute_image_quad(
         ImageFit::Contain => {
             let s = (nw / iw).min(nh / ih);
             let (dw, dh) = (iw * s, ih * s);
-            ((nw - dw) * 0.5, (nh - dh) * 0.5, dw, dh, [0.0, 0.0, 1.0, 1.0], false)
+            (
+                (nw - dw) * 0.5,
+                (nh - dh) * 0.5,
+                dw,
+                dh,
+                [0.0, 0.0, 1.0, 1.0],
+                false,
+            )
         }
         ImageFit::Cover => {
             let s = (nw / iw).max(nh / ih);
@@ -5003,7 +5026,14 @@ fn compute_image_quad(
         ImageFit::ScaleDown => {
             let s = (nw / iw).min(nh / ih).min(1.0);
             let (dw, dh) = (iw * s, ih * s);
-            ((nw - dw) * 0.5, (nh - dh) * 0.5, dw, dh, [0.0, 0.0, 1.0, 1.0], false)
+            (
+                (nw - dw) * 0.5,
+                (nh - dh) * 0.5,
+                dw,
+                dh,
+                [0.0, 0.0, 1.0, 1.0],
+                false,
+            )
         }
         ImageFit::Tile => (0.0, 0.0, nw, nh, [0.0, 0.0, nw / iw, nh / ih], true),
     })
@@ -5231,7 +5261,10 @@ mod tests {
         // Second frames after the first still work with shared pipelines.
         let pa2 = a.render_to_rgba(&scene_a).unwrap();
         let ra2 = pixel(&pa2, 64, 8, 8);
-        assert!(ra2[0] > 240 && ra2[2] < 10, "renderer a second frame: {ra2:?}");
+        assert!(
+            ra2[0] > 240 && ra2[2] < 10,
+            "renderer a second frame: {ra2:?}"
+        );
         assert_eq!(shared.pipeline_set_count(), 1);
         assert!(a.render_to_rgba(&scene_a).is_ok());
         assert_eq!(b.stats().nodes, 1);
@@ -5500,33 +5533,41 @@ mod tests {
         let shape = scene.push_node(
             None,
             NodeKind::Shape {
-                paths: vec![crate::shape::ShapePath::new([8.0, 8.0])
-                    .line_to([80.0, 8.0])
-                    .line_to([8.0, 80.0])
-                    .close()
-                    .fill_gradient(Gradient::Linear {
-                        start: [8.0, 8.0],
-                        end: [80.0, 8.0],
-                        stops: vec![
-                            crate::color::GradientStop::new(0.0, Color::rgb(255, 0, 0)),
-                            crate::color::GradientStop::new(1.0, Color::rgb(0, 0, 255)),
-                        ],
-                    })],
+                paths: vec![
+                    crate::shape::ShapePath::new([8.0, 8.0])
+                        .line_to([80.0, 8.0])
+                        .line_to([8.0, 80.0])
+                        .close()
+                        .fill_gradient(Gradient::Linear {
+                            start: [8.0, 8.0],
+                            end: [80.0, 8.0],
+                            stops: vec![
+                                crate::color::GradientStop::new(0.0, Color::rgb(255, 0, 0)),
+                                crate::color::GradientStop::new(1.0, Color::rgb(0, 0, 255)),
+                            ],
+                        }),
+                ],
             },
         );
         scene.set_size(shape, 96.0, 96.0);
         let stroke = scene.push_node(
             None,
             NodeKind::Shape {
-                paths: vec![crate::shape::ShapePath::new([10.0, 90.0])
-                    .line_to([90.0, 90.0])
-                    .stroke(crate::shape::Stroke::new(6.0, Color::rgb(0, 255, 0)))],
+                paths: vec![
+                    crate::shape::ShapePath::new([10.0, 90.0])
+                        .line_to([90.0, 90.0])
+                        .stroke(crate::shape::Stroke::new(6.0, Color::rgb(0, 255, 0))),
+                ],
             },
         );
         scene.set_size(stroke, 96.0, 96.0);
         let pixels = renderer.render_to_rgba(&scene).unwrap();
         let empty = pixel(&pixels, 96, 90, 10);
-        assert_eq!(empty, [0, 0, 0, 0], "outside triangle should be transparent");
+        assert_eq!(
+            empty,
+            [0, 0, 0, 0],
+            "outside triangle should be transparent"
+        );
         let left = pixel(&pixels, 96, 20, 20);
         assert!(
             left[0] > 100 && left[0] > left[2] && left[3] >= 200,
@@ -5542,7 +5583,11 @@ mod tests {
             line[1] > 200 && line[3] >= 200,
             "stroke should be green: {line:?}"
         );
-        assert!(renderer.diagnostics().is_empty(), "{:?}", renderer.diagnostics());
+        assert!(
+            renderer.diagnostics().is_empty(),
+            "{:?}",
+            renderer.diagnostics()
+        );
     }
 
     #[test]
@@ -5626,7 +5671,7 @@ mod tests {
         let make = |r: u8, g: u8, b: u8| ImageData {
             width: 2,
             height: 2,
-            rgba: vec![r, g, b, 255].repeat(4),
+            rgba: Arc::from(vec![r, g, b, 255].repeat(4).into_boxed_slice()),
         };
         let mut scene = Scene::new();
         let video = scene.push_node(
@@ -5724,16 +5769,16 @@ mod tests {
                 ImageSource::Url(url) if url == "mem://blue" => Ok(ImageData {
                     width: 1,
                     height: 1,
-                    rgba: vec![0, 0, 255, 255],
+                    rgba: Arc::from(vec![0, 0, 255, 255].into_boxed_slice()),
                 }),
                 ImageSource::Url(url) if url == "mem://invalid" => Ok(ImageData {
                     width: 2,
                     height: 2,
-                    rgba: vec![0; 3],
+                    rgba: Arc::from(vec![0; 3].into_boxed_slice()),
                 }),
-                ImageSource::Url(url) => Err(crate::image::ImageError::new(format!(
-                    "unknown url {url}"
-                ))),
+                ImageSource::Url(url) => {
+                    Err(crate::image::ImageError::new(format!("unknown url {url}")))
+                }
                 _ => Err(crate::image::ImageError::new("unsupported")),
             }
         }
@@ -5915,7 +5960,11 @@ mod tests {
         let pixels = renderer.render_to_rgba(&scene).unwrap();
         let red = pixel(&pixels, 64, 32, 32);
         assert!(red[0] > 120 && red[1] < 60, "expected red shader: {red:?}");
-        assert!(renderer.diagnostics().is_empty(), "{:?}", renderer.diagnostics());
+        assert!(
+            renderer.diagnostics().is_empty(),
+            "{:?}",
+            renderer.diagnostics()
+        );
         assert_eq!(renderer.shader_registry().generation(&path), 1);
 
         // Valid file edit + reload switches the existing node to green.
@@ -5924,7 +5973,10 @@ mod tests {
         assert!(reload.accepted && reload.changed, "{reload:?}");
         let pixels = renderer.render_to_rgba(&scene).unwrap();
         let green = pixel(&pixels, 64, 32, 32);
-        assert!(green[1] > 120 && green[0] < 60, "expected green shader: {green:?}");
+        assert!(
+            green[1] > 120 && green[0] < 60,
+            "expected green shader: {green:?}"
+        );
         assert_eq!(renderer.shader_registry().generation(&path), 2);
 
         // Invalid edit is rejected, diagnostic reported, last good pipeline
@@ -5941,10 +5993,7 @@ mod tests {
             "diagnostics: {:?}",
             renderer.diagnostics()
         );
-        assert!(renderer
-            .shader_registry()
-            .last_error(&path)
-            .is_some());
+        assert!(renderer.shader_registry().last_error(&path).is_some());
         let pixels = renderer.render_to_rgba(&scene).unwrap();
         let still_green = pixel(&pixels, 64, 32, 32);
         assert!(
@@ -5958,10 +6007,12 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         renderer.shader_registry_mut().clear();
         let _ = renderer.render_to_rgba(&scene).unwrap();
-        assert!(renderer
-            .diagnostics()
-            .iter()
-            .any(|d| d.contains("user shader file")));
+        assert!(
+            renderer
+                .diagnostics()
+                .iter()
+                .any(|d| d.contains("user shader file"))
+        );
     }
 
     #[test]
@@ -6010,7 +6061,7 @@ mod tests {
                 ImageData {
                     width: 1,
                     height: 1,
-                    rgba: vec![0; 4],
+                    rgba: Arc::from(vec![0; 4].into_boxed_slice()),
                 },
             );
             let mut glyphs = GlyphCache::with_budget(2, 16);

@@ -2,15 +2,15 @@
 //! Renderer memory/cache stress, bounds and reclamation benchmark.
 
 use kani_render::{
-    current_rss_bytes, Border, CacheBudget, Color, Effect, Gradient, GradientStop, ImageData,
-    ImageFit, ImageSource, NodeKind, ReclaimMode, Renderer, Scene, TextStyle,
+    Border, CacheBudget, Color, Effect, Gradient, GradientStop, ImageData, ImageFit, ImageSource,
+    NodeKind, ReclaimMode, Renderer, Scene, TextStyle, current_rss_bytes,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::env::AdapterInfoReport;
 use crate::render::{
-    adapter_report, cache_report, push_image, push_text, tile_png, RenderCacheReport,
-    RenderStatsReport,
+    RenderCacheReport, RenderStatsReport, adapter_report, cache_report, push_image, push_text,
+    tile_png,
 };
 
 /// Renderer stats plus cache totals at one point in time.
@@ -158,14 +158,7 @@ fn build_stress_scene(width: u32, height: u32, quick: bool) -> Scene {
         );
         let x = 16.0 + (index % 3) as f32 * 40.0;
         let y = 18.0 + (index % 24) as f32 * 24.0;
-        push_text(
-            &mut scene,
-            &line,
-            x,
-            y,
-            size,
-            Color::rgb(226, 232, 240),
-        );
+        push_text(&mut scene, &line, x, y, size, Color::rgb(226, 232, 240));
     }
 
     for index in 0..4 {
@@ -233,14 +226,14 @@ fn soak_video_frame(cycle: usize) -> ImageData {
             rgba.push(255);
         }
     }
-    ImageData {
-        width: 32,
-        height: 24,
-        rgba,
-    }
+    ImageData::new(32, 24, rgba)
 }
 
-fn build_soak_scene(width: u32, height: u32, quick: bool) -> (Scene, kani_render::NodeId, kani_render::NodeId) {
+fn build_soak_scene(
+    width: u32,
+    height: u32,
+    quick: bool,
+) -> (Scene, kani_render::NodeId, kani_render::NodeId) {
     let mut scene = build_stress_scene(width, height, quick);
     let video = scene.push_node(
         None,
@@ -357,8 +350,7 @@ pub fn run_memory(width: u32, height: u32, quick: bool) -> Result<MemorySection,
     let bounds_after = snapshot(&bounded);
     let glyph_cache_within =
         bounds_before.stats.glyph_cache_bytes <= limits.glyph_cache_max_bytes as u64;
-    let glyph_atlas_within =
-        bounds_before.stats.glyph_atlas_bytes <= limits.atlas_max_bytes as u64;
+    let glyph_atlas_within = bounds_before.stats.glyph_atlas_bytes <= limits.atlas_max_bytes as u64;
     let image_cache_within = bounds_before.stats.image_cache_bytes <= limits.image_max_bytes;
     let texture_cache_within =
         bounds_before.stats.texture_cache_bytes <= limits.image_max_texture_bytes;
@@ -393,8 +385,7 @@ pub fn run_memory(width: u32, height: u32, quick: bool) -> Result<MemorySection,
     let soak_config = soak_renderer.cache_config();
     let cycles = if quick { 3 } else { 6 };
     let frames_per_cycle = if quick { 2 } else { 3 };
-    let (mut soak_scene, soak_video, soak_churn) =
-        build_soak_scene(width, height, quick);
+    let (mut soak_scene, soak_video, soak_churn) = build_soak_scene(width, height, quick);
     let soak_nodes = soak_scene.len();
     let rss_before_bytes = current_rss_bytes();
     let mut baseline_textures = 0usize;
@@ -405,10 +396,8 @@ pub fn run_memory(width: u32, height: u32, quick: bool) -> Result<MemorySection,
     let mut max_vram_estimate_bytes = 0u64;
     let mut final_stats = None;
     for cycle in 0..cycles {
-        let source = ImageSource::from_bytes(
-            format!("soak-tile-{}", cycle + 1),
-            tile_png(cycle + 1, 64),
-        );
+        let source =
+            ImageSource::from_bytes(format!("soak-tile-{}", cycle + 1), tile_png(cycle + 1, 64));
         soak_scene.set_image_source(soak_churn, source);
         for frame in 0..frames_per_cycle {
             let sequence = (cycle * frames_per_cycle + frame + 2) as u64;
@@ -448,18 +437,15 @@ pub fn run_memory(width: u32, height: u32, quick: bool) -> Result<MemorySection,
     let final_stats = final_stats.unwrap_or_default();
     let texture_growth = max_textures.saturating_sub(baseline_textures);
     let texture_bytes_growth = max_texture_bytes.saturating_sub(baseline_texture_bytes);
-    let vram_estimate_growth =
-        max_vram_estimate_bytes.saturating_sub(baseline_vram_estimate_bytes);
+    let vram_estimate_growth = max_vram_estimate_bytes.saturating_sub(baseline_vram_estimate_bytes);
     let glyph_cache_within =
         final_stats.glyph_cache_bytes <= soak_config.glyph_cache_max_bytes as u64;
-    let glyph_atlas_within =
-        final_stats.glyph_atlas_bytes <= soak_config.atlas_max_bytes as u64;
+    let glyph_atlas_within = final_stats.glyph_atlas_bytes <= soak_config.atlas_max_bytes as u64;
     let image_cache_within =
         final_stats.image_cache_bytes <= soak_config.image_budget.max_bytes as u64;
     let texture_cache_within =
         final_stats.texture_cache_bytes <= soak_config.image_budget.max_texture_bytes;
-    let layer_pool_within =
-        final_stats.layer_pool_bytes <= soak_config.layer_pool_max_bytes;
+    let layer_pool_within = final_stats.layer_pool_bytes <= soak_config.layer_pool_max_bytes;
     let video_textures = soak_renderer.video_texture_count();
     let video_within = video_textures <= soak_config.video_texture_max;
     let stable_counts =

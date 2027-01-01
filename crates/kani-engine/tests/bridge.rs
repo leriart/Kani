@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use kani_engine::{Color, HeadlessShell, NodeKind, QmlDocument};
 use kani_render::ImageFit;
@@ -9,7 +10,9 @@ use kani_render::ImageFit;
 static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn gpu_guard() -> std::sync::MutexGuard<'static, ()> {
-    GPU_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    GPU_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -34,12 +37,23 @@ fn bridges_visual_qml_tree_to_scene_and_animation() {
     let green = Color::parse("#00ff00").unwrap();
 
     let resolved = document.scene().resolve();
-    assert!(resolved.len() >= 6, "expected root, rects, text, image and group");
+    assert!(
+        resolved.len() >= 6,
+        "expected root, rects, text, image and group"
+    );
 
     // Root rectangle with border group.
     let root = resolved
         .iter()
-        .find(|r| matches!(r.kind, NodeKind::Rect { border: Some(_), .. }))
+        .find(|r| {
+            matches!(
+                r.kind,
+                NodeKind::Rect {
+                    border: Some(_),
+                    ..
+                }
+            )
+        })
         .expect("root rectangle with border");
     match root.kind {
         NodeKind::Rect { border, color, .. } => {
@@ -117,7 +131,10 @@ fn bridges_visual_qml_tree_to_scene_and_animation() {
         .iter()
         .position(|r| matches!(r.kind, NodeKind::Group))
         .unwrap();
-    assert!(blue_index > item_index, "z ordering places group children last");
+    assert!(
+        blue_index > item_index,
+        "z ordering places group children last"
+    );
 }
 
 #[test]
@@ -173,7 +190,10 @@ fn headless_renderer_draws_rect_text_and_image() {
 
     // Background interior (#202020).
     let bg = pixel(140, 80);
-    assert!(bg[0] < 60 && bg[1] < 60 && bg[2] < 60 && bg[3] == 255, "{bg:?}");
+    assert!(
+        bg[0] < 60 && bg[1] < 60 && bg[2] < 60 && bg[3] == 255,
+        "{bg:?}"
+    );
 
     // Red rectangle.
     let red = pixel(15, 15);
@@ -181,7 +201,10 @@ fn headless_renderer_draws_rect_text_and_image() {
 
     // Image tile: green (with a white pixel on the diagonal).
     let img = pixel(102, 15);
-    assert!(img[1] > 120 && img[1] > img[0] + 60 && img[3] == 255, "{img:?}");
+    assert!(
+        img[1] > 120 && img[1] > img[0] + 60 && img[3] == 255,
+        "{img:?}"
+    );
 
     // Clipped blue rectangle: visible inside clip, absent outside.
     let inside = pixel(20, 45);
@@ -205,7 +228,10 @@ fn headless_renderer_draws_rect_text_and_image() {
             }
         }
     }
-    assert!(text_pixels > 5, "expected green text pixels, found {text_pixels}");
+    assert!(
+        text_pixels > 5,
+        "expected green text pixels, found {text_pixels}"
+    );
 }
 
 #[test]
@@ -239,12 +265,18 @@ fn gradient_orientation_and_multiple_stops_map_to_scene() {
             "##,
         )
         .expect("gradient document loads");
-    assert!(document.diagnostics().is_empty(), "{:?}", document.diagnostics());
+    assert!(
+        document.diagnostics().is_empty(),
+        "{:?}",
+        document.diagnostics()
+    );
     let resolved = document.scene().resolve();
     let gradients: Vec<&kani_engine::Gradient> = resolved
         .iter()
         .filter_map(|r| match r.kind {
-            NodeKind::Rect { gradient: Some(g), .. } => Some(g),
+            NodeKind::Rect {
+                gradient: Some(g), ..
+            } => Some(g),
             _ => None,
         })
         .collect();
@@ -333,7 +365,11 @@ fn shape_paths_map_fill_stroke_arcs_and_gradients() {
             "##,
         )
         .expect("shape document loads");
-    assert!(document.diagnostics().is_empty(), "{:?}", document.diagnostics());
+    assert!(
+        document.diagnostics().is_empty(),
+        "{:?}",
+        document.diagnostics()
+    );
     let resolved = document.scene().resolve();
     let shapes: Vec<&Vec<kani_engine::ShapePath>> = resolved
         .iter()
@@ -352,10 +388,12 @@ fn shape_paths_map_fill_stroke_arcs_and_gradients() {
     assert_eq!(stroke.color, Color::parse("#00ff00").unwrap());
     assert_eq!(stroke.cap, kani_engine::LineCap::Round);
     assert_eq!(stroke.join, kani_engine::LineJoin::Round);
-    assert!(paths[0]
-        .commands
-        .iter()
-        .any(|c| matches!(c, kani_engine::PathCommand::LineTo(_))));
+    assert!(
+        paths[0]
+            .commands
+            .iter()
+            .any(|c| matches!(c, kani_engine::PathCommand::LineTo(_)))
+    );
     match paths[0]
         .commands
         .iter()
@@ -370,10 +408,12 @@ fn shape_paths_map_fill_stroke_arcs_and_gradients() {
             assert_eq!(rx, 10.0);
         }
     }
-    assert!(paths[0]
-        .commands
-        .iter()
-        .any(|c| matches!(c, kani_engine::PathCommand::MoveTo(_))));
+    assert!(
+        paths[0]
+            .commands
+            .iter()
+            .any(|c| matches!(c, kani_engine::PathCommand::MoveTo(_)))
+    );
     assert!(matches!(
         paths[1].commands.first(),
         Some(kani_engine::PathCommand::AngleArc { .. })
@@ -563,7 +603,11 @@ fn text_alignment_wrap_and_elide_map_to_style() {
             "##,
         )
         .expect("text document loads");
-    assert!(document.diagnostics().is_empty(), "{:?}", document.diagnostics());
+    assert!(
+        document.diagnostics().is_empty(),
+        "{:?}",
+        document.diagnostics()
+    );
     let style = document
         .scene()
         .resolve()
@@ -577,7 +621,10 @@ fn text_alignment_wrap_and_elide_map_to_style() {
         style.horizontal_alignment,
         kani_engine::HorizontalAlignment::Center
     );
-    assert_eq!(style.vertical_alignment, kani_engine::VerticalAlignment::Center);
+    assert_eq!(
+        style.vertical_alignment,
+        kani_engine::VerticalAlignment::Center
+    );
     assert_eq!(style.wrap_mode, kani_engine::TextWrapMode::WordWrap);
     assert_eq!(style.elide, kani_engine::TextElideMode::ElideRight);
     assert_eq!(style.max_lines, Some(2));
@@ -612,16 +659,20 @@ fn video_and_animated_image_map_and_update_frames() {
             "#,
         )
         .expect("media document loads");
-    assert!(document.diagnostics().is_empty(), "{:?}", document.diagnostics());
+    assert!(
+        document.diagnostics().is_empty(),
+        "{:?}",
+        document.diagnostics()
+    );
     let red = kani_engine::ImageData {
         width: 2,
         height: 2,
-        rgba: vec![255, 0, 0, 255].repeat(4),
+        rgba: Arc::from(vec![255, 0, 0, 255].repeat(4).into_boxed_slice()),
     };
     let green = kani_engine::ImageData {
         width: 2,
         height: 2,
-        rgba: vec![0, 255, 0, 255].repeat(4),
+        rgba: Arc::from(vec![0, 255, 0, 255].repeat(4).into_boxed_slice()),
     };
     document.set_video_frame("clip.mp4", red.clone(), 1);
     let video = document
@@ -641,11 +692,13 @@ fn video_and_animated_image_map_and_update_frames() {
     assert_eq!(video, (true, 1, ImageFit::Cover));
     // AnimatedImage falls back to an Image node until host frames arrive,
     // then maps to a Video node for the frame sequence.
-    assert!(document
-        .scene()
-        .resolve()
-        .iter()
-        .any(|r| matches!(r.kind, NodeKind::Image { fit: ImageFit::Contain, .. })));
+    assert!(document.scene().resolve().iter().any(|r| matches!(
+        r.kind,
+        NodeKind::Image {
+            fit: ImageFit::Contain,
+            ..
+        }
+    )));
     document.set_video_frame("anim.gif", green.clone(), 5);
     let animated = document
         .scene()
@@ -756,11 +809,17 @@ fn headless_renderer_draws_qml_shape_gradient_and_effect() {
     assert!(left[0] > 200 && left[2] < 40, "gradient left {left:?}");
     assert!(right[2] > 200 && right[0] < 40, "gradient right {right:?}");
     let tri = px(15, 35);
-    assert!(tri[1] > 200 && tri[0] < 40 && tri[3] > 200, "shape fill {tri:?}");
+    assert!(
+        tri[1] > 200 && tri[0] < 40 && tri[3] > 200,
+        "shape fill {tri:?}"
+    );
     let empty = px(55, 70);
     assert_eq!(empty, [0, 0, 0, 0], "outside triangle {empty:?}");
     let rect = px(80, 20);
-    assert!(rect[0] > 200 && rect[1] > 200 && rect[2] < 40, "effect content {rect:?}");
+    assert!(
+        rect[0] > 200 && rect[1] > 200 && rect[2] < 40,
+        "effect content {rect:?}"
+    );
     let shadow = px(100, 40);
     assert!(
         shadow[2] > 120 && shadow[0] < 80 && shadow[3] > 120,
@@ -792,17 +851,25 @@ fn headless_renderer_updates_video_frame_from_qml() {
     let frame = |r: u8, g: u8, b: u8| kani_engine::ImageData {
         width: 2,
         height: 2,
-        rgba: vec![r, g, b, 255].repeat(4),
+        rgba: Arc::from(vec![r, g, b, 255].repeat(4).into_boxed_slice()),
     };
     shell
         .document_mut()
         .set_video_frame("clip.mp4", frame(255, 0, 0), 1);
     let pixels = shell.render_rgba().expect("render frame 1");
-    assert!(pixels[0] > 240 && pixels[2] < 10, "red frame: {:?}", &pixels[0..4]);
+    assert!(
+        pixels[0] > 240 && pixels[2] < 10,
+        "red frame: {:?}",
+        &pixels[0..4]
+    );
     shell
         .document_mut()
         .set_video_frame("clip.mp4", frame(0, 0, 255), 2);
     let pixels = shell.render_rgba().expect("render frame 2");
-    assert!(pixels[2] > 240 && pixels[0] < 10, "blue frame: {:?}", &pixels[0..4]);
+    assert!(
+        pixels[2] > 240 && pixels[0] < 10,
+        "blue frame: {:?}",
+        &pixels[0..4]
+    );
     assert_eq!(shell.stats().video_frames_uploaded, 2);
 }

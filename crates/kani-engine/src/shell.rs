@@ -6,16 +6,14 @@
 //! session planner and renderer bridge without touching Qt or a display. The
 //! live Wayland session is only involved when a frontend explicitly connects.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use kani_render::{Color, Scene};
-use kani_runtime::{
-    ManifestWindow, Runtime, RuntimeConfig, RuntimeManifest, Screen, WindowKind,
-};
+use kani_runtime::{ManifestWindow, Runtime, RuntimeConfig, RuntimeManifest, Screen, WindowKind};
 use kani_session::{
-    region_to_input_region, wayland_spec_from_shell, window_config_from_wayland_spec, ScreenInfo,
-    SessionPlan, WindowConfig, WindowRole,
+    ScreenInfo, SessionPlan, WindowConfig, WindowRole, region_to_input_region,
+    wayland_spec_from_shell, window_config_from_wayland_spec,
 };
 use kani_shell::window::{Gravity, Region};
 use kani_wayland::InputRegion;
@@ -24,6 +22,23 @@ use qml_runtime::{Engine, ObjectId, QmlValue};
 use crate::bridge::{build_object_scene, build_window_scene};
 use crate::preprocess::rewrite_qml_enums;
 pub use qml_runtime::trace;
+
+/// Whether `object` is `ancestor` itself or one of its descendants.
+fn subtree_contains(engine: &Engine, ancestor: ObjectId, object: ObjectId) -> bool {
+    let mut current = Some(object);
+    let mut guard = 0usize;
+    while let Some(id) = current {
+        if id == ancestor {
+            return true;
+        }
+        current = engine.parent(id);
+        guard += 1;
+        if guard > 4096 {
+            return false;
+        }
+    }
+    false
+}
 
 /// Convert a runtime screen description to a session `ScreenInfo`.
 pub fn screen_info_from_runtime(screen: &Screen) -> ScreenInfo {
@@ -81,9 +96,28 @@ pub struct ShellRuntime {
     frame_dirty: bool,
     last_video_revision: u64,
     local_revision: u64,
+    /// Bumped only on loads/reloads and explicit global marks. Folded into
+    /// per-window revisions so a fresh engine generation (which replays
+    /// identical stamp sequences) never collides with cached scenes from
+    /// the previous generation. Video publications do NOT bump this.
+    generation: u64,
     source_file: Option<PathBuf>,
     source_str: Option<String>,
     manifest_changed: bool,
+    /// Per-window cached scenes keyed by (window object, size). A window
+    /// whose engine subtree stamp and video folds are unchanged reuses its
+    /// cached scene instead of rebuilding one every tick.
+    scene_cache: BTreeMap<ObjectId, CachedWindowScene>,
+    scenes_built_total: u64,
+    scenes_reused_total: u64,
+}
+
+struct CachedWindowScene {
+    revision: u64,
+    width: Option<f32>,
+    height: Option<f32>,
+    scene: Scene,
+    diagnostics: Vec<String>,
 }
 
 fn clear_runtime_frame_slots(runtime: &Runtime) {
@@ -118,9 +152,13 @@ impl ShellRuntime {
             frame_dirty: true,
             last_video_revision: 0,
             local_revision: 0,
+            generation: 0,
             source_file: None,
             source_str: None,
             manifest_changed: false,
+            scene_cache: BTreeMap::new(),
+            scenes_built_total: 0,
+            scenes_reused_total: 0,
         }
     }
 
@@ -146,10 +184,11 @@ impl ShellRuntime {
             Runtime::with_config(self.config.clone())
         });
         new_runtime.engine_mut().set_flush_hooks_enabled(false);
-        let rewritten =
-            crate::trace::timed("qml_enum_rewrite", &format!("source_len={}", source.len()), || {
-                rewrite_qml_enums(source)
-            });
+        let rewritten = crate::trace::timed(
+            "qml_enum_rewrite",
+            &format!("source_len={}", source.len()),
+            || rewrite_qml_enums(source),
+        );
         let result = new_runtime.load_str(&rewritten);
         new_runtime.engine_mut().set_flush_hooks_enabled(true);
         match result {
@@ -160,6 +199,8 @@ impl ShellRuntime {
                 self.base_dir = None;
                 self.source_file = None;
                 self.source_str = Some(source.to_string());
+                self.scene_cache.clear();
+                self.generation = self.generation.wrapping_add(1).max(1);
                 self.frame_dirty = true;
                 self.local_revision = self.local_revision.wrapping_add(1);
                 self.manifest_changed = true;
@@ -173,7 +214,10 @@ impl ShellRuntime {
 
     /// Load a QML file, rewriting enum constants and tracking its directory
     /// for relative image sources and runtime path helpers.
-    pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<ObjectId, qml_runtime::LoadError> {
+    pub fn load_file(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<ObjectId, qml_runtime::LoadError> {
         let path = path.as_ref();
         let parent = path.parent().map(Path::to_path_buf);
         clear_runtime_frame_slots(&self.runtime);
@@ -204,6 +248,8 @@ impl ShellRuntime {
                 self.base_dir = parent;
                 self.source_file = Some(path.to_path_buf());
                 self.source_str = None;
+                self.scene_cache.clear();
+                self.generation = self.generation.wrapping_add(1).max(1);
                 self.frame_dirty = true;
                 self.local_revision = self.local_revision.wrapping_add(1);
                 self.manifest_changed = true;
@@ -331,7 +377,9 @@ impl ShellRuntime {
         button: qml_runtime::PointerButton,
         modifiers: qml_runtime::InputModifiers,
     ) -> bool {
-        self.runtime.engine_mut().mouse_press_in(root, x, y, button, modifiers)
+        self.runtime
+            .engine_mut()
+            .mouse_press_in(root, x, y, button, modifiers)
     }
 
     pub fn mouse_move_in(
@@ -342,7 +390,9 @@ impl ShellRuntime {
         buttons: u32,
         modifiers: qml_runtime::InputModifiers,
     ) -> bool {
-        self.runtime.engine_mut().mouse_move_in(root, x, y, buttons, modifiers)
+        self.runtime
+            .engine_mut()
+            .mouse_move_in(root, x, y, buttons, modifiers)
     }
 
     pub fn mouse_release_in(
@@ -353,7 +403,9 @@ impl ShellRuntime {
         button: qml_runtime::PointerButton,
         modifiers: qml_runtime::InputModifiers,
     ) -> bool {
-        self.runtime.engine_mut().mouse_release_in(root, x, y, button, modifiers)
+        self.runtime
+            .engine_mut()
+            .mouse_release_in(root, x, y, button, modifiers)
     }
 
     pub fn hover_in(&mut self, root: Option<ObjectId>, x: f64, y: f64) -> bool {
@@ -369,7 +421,9 @@ impl ShellRuntime {
         delta_y: f64,
         modifiers: qml_runtime::InputModifiers,
     ) -> bool {
-        self.runtime.engine_mut().wheel_in(root, x, y, delta_x, delta_y, modifiers)
+        self.runtime
+            .engine_mut()
+            .wheel_in(root, x, y, delta_x, delta_y, modifiers)
     }
 
     pub fn pointer_leave_in(&mut self, root: Option<ObjectId>) {
@@ -384,7 +438,9 @@ impl ShellRuntime {
         y: f64,
         modifiers: qml_runtime::InputModifiers,
     ) -> bool {
-        self.runtime.engine_mut().touch_begin_in(root, id, x, y, modifiers)
+        self.runtime
+            .engine_mut()
+            .touch_begin_in(root, id, x, y, modifiers)
     }
 
     pub fn touch_update(
@@ -411,7 +467,9 @@ impl ShellRuntime {
         text: &str,
         modifiers: qml_runtime::InputModifiers,
     ) -> bool {
-        self.runtime.engine_mut().key_press_with_modifiers(key, text, modifiers)
+        self.runtime
+            .engine_mut()
+            .key_press_with_modifiers(key, text, modifiers)
     }
 
     pub fn key_release_with_modifiers(
@@ -420,7 +478,9 @@ impl ShellRuntime {
         text: &str,
         modifiers: qml_runtime::InputModifiers,
     ) -> bool {
-        self.runtime.engine_mut().key_release_with_modifiers(key, text, modifiers)
+        self.runtime
+            .engine_mut()
+            .key_release_with_modifiers(key, text, modifiers)
     }
 
     /// Exposed screens in session form.
@@ -458,7 +518,53 @@ impl ShellRuntime {
             self.last_video_revision = revision;
             self.frame_dirty = true;
             self.local_revision = self.local_revision.wrapping_add(1);
+            // Attribute the change to the exact media objects so only
+            // their ancestor windows go stale.
+            let changed = crate::bridge::video_objects_with_changed_frames(self.runtime.engine());
+            for object in changed {
+                self.runtime.engine_mut().note_video_dirty(object);
+            }
         }
+    }
+
+    /// Per-window visual revision: the engine subtree stamp for `window`
+    /// folded with the current sequences of every live video slot in that
+    /// window's subtree, plus the host-local generation (loads/marks).
+    /// Changes only when this window's visuals actually changed, so hosts
+    /// can skip rebuilding/re-presenting unchanged windows while another
+    /// window animates.
+    pub fn window_revision(&mut self, window: ObjectId) -> u64 {
+        self.refresh_video_revision();
+        let engine = self.runtime.engine();
+        let mut revision = engine.window_stamp(window);
+        // Fold live video sequences for slots held inside this subtree.
+        // Deliberately NOT folded with `local_revision`: that counter is a
+        // global generation (video publications bump it), which would
+        // dirty every window for every video elsewhere. Explicit global
+        // marks go through `mark_frame_dirty`, which clears every window's
+        // scene cache and presented record downstream instead.
+        for (object, slot) in engine.video_frame_objects() {
+            if !subtree_contains(engine, window, object) {
+                continue;
+            }
+            if let Some(frame) = kani_runtime::state::live_frame(slot) {
+                revision ^= frame
+                    .sequence
+                    .rotate_left(23)
+                    .wrapping_add(slot.rotate_left(7));
+            }
+        }
+        revision ^ self.generation.rotate_left(29)
+    }
+
+    /// Cumulative cached-scene counters for diagnostics/tests.
+    pub fn scene_cache_stats(&self) -> (u64, u64) {
+        (self.scenes_built_total, self.scenes_reused_total)
+    }
+
+    /// Drop all cached window scenes (next `window_scene` rebuilds).
+    pub fn invalidate_scene_cache(&mut self) {
+        self.scene_cache.clear();
     }
 
     /// Combined visual revision for scene caching: the engine frame
@@ -482,11 +588,26 @@ impl ShellRuntime {
     /// animations need frame pacing, otherwise the earliest running timer
     /// deadline, or `None` when fully idle (block until an event arrives;
     /// hosts may still cap the wait for polled IO/services).
+    ///
+    /// Kept for compatibility: infinite animations still report `0` here
+    /// (they do need regular ticks), but hosts should prefer
+    /// [`ShellRuntime::next_frame_deadline_ms`], which schedules infinite
+    /// animations at their natural cadence instead of every 16ms.
     pub fn next_wakeup_deadline_ms(&mut self) -> Option<f64> {
         if self.animations_active() {
             return Some(0.0);
         }
         self.runtime.engine().next_timer_deadline_ms()
+    }
+
+    /// Milliseconds until the next frame deadline the engine actually
+    /// needs (earliest timer / finite animation boundary / FrameAnimation
+    /// step), or `None` when fully idle. Infinite animations do not force
+    /// `0`; the host ticks them through its frame-callback pacing for the
+    /// windows they dirty.
+    pub fn next_frame_deadline_ms(&mut self) -> Option<f64> {
+        self.refresh_video_revision();
+        self.runtime.engine().next_frame_deadline_ms()
     }
 
     /// Runtime diagnostics (parse/load/type/evaluation).
@@ -520,7 +641,51 @@ impl ShellRuntime {
 
     /// Snapshot one QML window object into an isolated scene. `width` and
     /// `height` override the window's own logical size when provided.
+    ///
+    /// The scene is cached per (window, size, per-window revision): when
+    /// the window's own subtree stamp and video folds are unchanged the
+    /// cached scene is returned without touching the bridge at all, which
+    /// is what keeps a static window static while a sibling animates.
+    /// (`&mut self` because the cache and counters are mutated; callers
+    /// that only hold `&self` should use [`ShellRuntime::window_scene_uncached`].)
     pub fn window_scene(
+        &mut self,
+        window: ObjectId,
+        width: Option<f32>,
+        height: Option<f32>,
+    ) -> (Scene, Vec<String>) {
+        self.refresh_video_revision();
+        let revision = self.window_revision(window);
+        if let Some(cached) = self.scene_cache.get(&window) {
+            if cached.revision == revision && cached.width == width && cached.height == height {
+                self.scenes_reused_total += 1;
+                return (cached.scene.clone(), cached.diagnostics.clone());
+            }
+        }
+        let (scene, diagnostics) = build_window_scene(
+            self.engine(),
+            window,
+            width,
+            height,
+            self.base_dir.as_deref(),
+        );
+        self.scenes_built_total += 1;
+        self.scene_cache.insert(
+            window,
+            CachedWindowScene {
+                revision,
+                width,
+                height,
+                scene: scene.clone(),
+                diagnostics: diagnostics.clone(),
+            },
+        );
+        (scene, diagnostics)
+    }
+
+    /// Uncached snapshot (previous `window_scene` behaviour) for callers
+    /// holding only a shared reference.
+    pub fn window_scene_uncached(
         &self,
         window: ObjectId,
         width: Option<f32>,
@@ -551,16 +716,33 @@ impl ShellRuntime {
     }
 
     /// Marks all windows as needing another frame (for example a host-injected
-    /// video frame update).
+    /// video frame update). Clears every cached scene; hosts that key
+    /// presents on [`ShellRuntime::window_revision`] should also call
+    /// their host-side cache invalidation (the live loop does this via
+    /// `ShellHost::invalidate_presented` on reload paths, and the global
+    /// engine dirty flag still forces the next tick's presents).
     pub fn mark_frame_dirty(&mut self) {
         self.frame_dirty = true;
         self.local_revision = self.local_revision.wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.scene_cache.clear();
+        // Attribute the global bump to every existing object so per-window
+        // stamps advance too (new windows read stamp 0 and are stale by
+        // construction in the host presentation check).
+        let engine = self.runtime.engine_mut();
+        engine.mark_frame_dirty();
+    }
+
+    /// Mark one window's subtree dirty (host-injected changes, e.g. a video
+    /// frame for a specific media object).
+    pub fn mark_window_dirty(&mut self, window: ObjectId) {
+        self.runtime.engine_mut().note_video_dirty(window);
+        self.frame_dirty = true;
+        self.scene_cache.remove(&window);
     }
 
     pub fn set_flush_hooks(&mut self, enabled: bool) {
-        self.runtime
-            .engine_mut()
-            .set_flush_hooks_enabled(enabled);
+        self.runtime.engine_mut().set_flush_hooks_enabled(enabled);
     }
 
     /// Set the resolved surface geometry of a shell window object so QML
@@ -663,9 +845,7 @@ impl ManifestSessionPlan {
     }
 
     pub fn entry_for_key(&self, key: &kani_session::WindowKey) -> Option<&PlannedWindow> {
-        self.entries
-            .iter()
-            .find(|entry| entry.config.key() == *key)
+        self.entries.iter().find(|entry| entry.config.key() == *key)
     }
 
     /// Counts per role in `entries`.
@@ -705,14 +885,22 @@ fn value_number(engine: &Engine, object: ObjectId, name: &str) -> Option<f64> {
 }
 
 fn value_bool(engine: &Engine, object: ObjectId, name: &str) -> Option<bool> {
-    engine.get_property(object, name).ok().map(|value| value.is_truthy())
+    engine
+        .get_property(object, name)
+        .ok()
+        .map(|value| value.is_truthy())
 }
 
 fn read_rect(engine: &Engine, value: &QmlValue) -> Option<(f32, f32, f32, f32)> {
     match value {
         QmlValue::Map(map) => {
             let get = |name: &str| map.get(name).and_then(QmlValue::as_f64).unwrap_or(0.0) as f32;
-            Some((get("x"), get("y"), get("width").max(0.0), get("height").max(0.0)))
+            Some((
+                get("x"),
+                get("y"),
+                get("width").max(0.0),
+                get("height").max(0.0),
+            ))
         }
         QmlValue::Array(items) if items.len() >= 4 => Some((
             items[0].as_f64().unwrap_or(0.0) as f32,
@@ -843,8 +1031,7 @@ pub fn read_popup_anchor(engine: &Engine, window: ObjectId) -> PopupAnchorData {
     let anchor_group = engine.group_object(window, "anchor");
     if let Some(group) = anchor_group {
         if let Ok(QmlValue::Object(parent)) = engine.get_property(group, "item") {
-            data.parent_object =
-                find_ancestor_window(engine, parent).or(Some(parent));
+            data.parent_object = find_ancestor_window(engine, parent).or(Some(parent));
         }
         if let Ok(value) = engine.get_property(group, "rect") {
             if let Some((x, y, w, h)) = read_rect(engine, &value) {
@@ -1062,7 +1249,6 @@ pub fn manifest_session_plan_pure(
 // `kani-shell` regions alongside manifest plans.
 pub use kani_session::region_to_input_region as region_to_wayland_input;
 
-
 // ---------------------------------------------------------------------------
 // Host-facing runtime helpers (SDK reload lifecycle, watchFiles, signals)
 // ---------------------------------------------------------------------------
@@ -1200,7 +1386,11 @@ pub fn runtime_inhibit_reload_popup(engine: &mut Engine) -> bool {
 /// Whether the reload popup has been inhibited on this engine.
 pub fn runtime_reload_popup_inhibited(engine: &Engine) -> bool {
     quickshell_object(engine)
-        .and_then(|quickshell| engine.get_property(quickshell, "__reloadPopupInhibited").ok())
+        .and_then(|quickshell| {
+            engine
+                .get_property(quickshell, "__reloadPopupInhibited")
+                .ok()
+        })
         .map(|value| value.is_truthy())
         .unwrap_or(false)
 }

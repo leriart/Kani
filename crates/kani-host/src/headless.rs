@@ -20,9 +20,9 @@ use kani_session::{
 };
 use kani_wayland::{CompositorEvent, EventLoop, InputRegion, Rect, SurfaceId};
 
-use crate::input::{route_input_events, HostInputState};
+use crate::input::{HostInputState, route_input_events};
 use crate::x11_live::{X11LiveConfig, X11LiveController};
-use crate::{resolve_physical_size, window_render_size, HostError};
+use crate::{HostError, resolve_physical_size, window_render_size};
 
 /// Summary of an offscreen multi-window render pass.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1388,7 +1388,7 @@ impl HeadlessShell {
         let (width, height, _) = window_render_size(record, &self.screens);
         Some(
             self.runtime
-                .window_scene(object, Some(width as f32), Some(height as f32)),
+                .window_scene_uncached(object, Some(width as f32), Some(height as f32)),
         )
     }
 
@@ -1449,7 +1449,6 @@ impl HeadlessShell {
             }
         };
         let loaded_fonts = self.runtime.runtime().loaded_fonts();
-        let revision = self.runtime.scene_revision();
         for (window, object, logical_width, logical_height, scale) in
             candidates.into_iter().take(max_windows)
         {
@@ -1457,8 +1456,9 @@ impl HeadlessShell {
                 resolve_physical_size(logical_width, logical_height, scale);
             let (render_width, render_height) =
                 scale_to_box(physical_width, physical_height, max_dimension.max(1));
-            // Reuse the cached scene when the runtime revision has not
-            // moved since it was built; rebuild only on visual changes.
+            // Per-window revisions: an animating sibling no longer
+            // invalidates this window's cached scene.
+            let revision = self.runtime.window_revision(object);
             let cached = self.scene_cache.get(&window).and_then(|entry| {
                 (entry.revision == revision
                     && entry.render_width == render_width

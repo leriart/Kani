@@ -88,9 +88,14 @@ fn screens() -> Vec<kani_session::ScreenInfo> {
 
 fn load_fixture(screens: &[kani_session::ScreenInfo]) -> ShellRuntime {
     let mut runtime = ShellRuntime::with_screens(RuntimeConfig::isolated(), screens);
-    runtime.load_str(FIXTURE_SHELL).expect("fixture shell loads");
+    runtime
+        .load_str(FIXTURE_SHELL)
+        .expect("fixture shell loads");
     assert!(
-        runtime.diagnostics().iter().all(|d| d.severity != qml_runtime::Severity::Error),
+        runtime
+            .diagnostics()
+            .iter()
+            .all(|d| d.severity != qml_runtime::Severity::Error),
         "unexpected diagnostics: {:?}",
         runtime.diagnostics()
     );
@@ -118,7 +123,10 @@ fn fixture_manifest_maps_to_session_plan_roles_masks_and_popup_anchor() {
     assert_eq!(plan.entries.len(), 4);
     assert_eq!(plan.plan.windows.len(), 3);
     assert_eq!(plan.popups.len(), 1);
-    assert_eq!(plan.entries.len(), plan.plan.windows.len() + plan.popups.len());
+    assert_eq!(
+        plan.entries.len(),
+        plan.plan.windows.len() + plan.popups.len()
+    );
 
     let counts = plan.role_counts();
     assert_eq!(counts.get(&WindowRole::Bar), Some(&1));
@@ -136,7 +144,9 @@ fn fixture_manifest_maps_to_session_plan_roles_masks_and_popup_anchor() {
     assert_eq!(bar.config.layer, kani_wayland::Layer::Top);
     assert_eq!(bar.config.size, Some((1920, 40)));
     assert_eq!(bar.config.exclusive_zone, Some(40));
-    assert!(bar.config.anchors.contains(kani_wayland::Anchors::TOP | kani_wayland::Anchors::LEFT | kani_wayland::Anchors::RIGHT));
+    assert!(bar.config.anchors.contains(
+        kani_wayland::Anchors::TOP | kani_wayland::Anchors::LEFT | kani_wayland::Anchors::RIGHT
+    ));
     // Manifest scale 1.0 follows the screen DPR instead of pinning 1.0.
     assert_eq!(bar.config.scale, None);
     assert_eq!(bar.background, Color::parse("#101010").ok());
@@ -149,7 +159,10 @@ fn fixture_manifest_maps_to_session_plan_roles_masks_and_popup_anchor() {
     assert_eq!(wallpaper.config.layer, kani_wayland::Layer::Background);
     assert_eq!(wallpaper.config.exclusive_zone, Some(-2));
     assert!(wallpaper.config.is_click_through());
-    assert!(matches!(wallpaper.config.mask, Some(kani_wayland::InputRegion::Empty)));
+    assert!(matches!(
+        wallpaper.config.mask,
+        Some(kani_wayland::InputRegion::Empty)
+    ));
 
     let dialog = plan
         .entries
@@ -180,7 +193,9 @@ fn fixture_manifest_maps_to_session_plan_roles_masks_and_popup_anchor() {
     // The non-popup plan applies to a real headless session with DPR 1.5.
     let mut session = Session::headless();
     session.set_screens(screens.clone());
-    let ids = session.apply_plan(&plan.plan).expect("plan applies to session");
+    let ids = session
+        .apply_plan(&plan.plan)
+        .expect("plan applies to session");
     assert_eq!(ids.len(), 3);
     assert_eq!(session.windows().count(), 3);
     let bar_record = session
@@ -195,8 +210,7 @@ fn manifest_plan_is_pure_without_engine() {
     let runtime = load_fixture(&screens);
     let manifest = runtime.manifest();
     let with_engine = runtime.session_plan(&screens);
-    let pure: ManifestSessionPlan =
-        kani_engine::manifest_session_plan_pure(&manifest, &screens);
+    let pure: ManifestSessionPlan = kani_engine::manifest_session_plan_pure(&manifest, &screens);
     assert_eq!(pure.entries.len(), with_engine.entries.len());
     assert_eq!(pure.plan.len(), with_engine.plan.len());
     for (pure_cfg, engine_cfg) in pure.plan.windows.iter().zip(&with_engine.plan.windows) {
@@ -209,18 +223,30 @@ fn manifest_plan_is_pure_without_engine() {
         assert_eq!(pure_cfg.margins, engine_cfg.margins);
         assert_eq!(pure_cfg.exclusive_zone, engine_cfg.exclusive_zone);
     }
-    let pure_bar = pure.entries.iter().find(|e| e.role == WindowRole::Bar).unwrap();
-    let engine_bar = with_engine.entries.iter().find(|e| e.role == WindowRole::Bar).unwrap();
+    let pure_bar = pure
+        .entries
+        .iter()
+        .find(|e| e.role == WindowRole::Bar)
+        .unwrap();
+    let engine_bar = with_engine
+        .entries
+        .iter()
+        .find(|e| e.role == WindowRole::Bar)
+        .unwrap();
     assert_eq!(pure_bar.config, engine_bar.config);
     // Masks need the engine, but roles/anchors/sizes survive the pure path.
-    let pure_wallpaper = pure.entries.iter().find(|e| e.role == WindowRole::Wallpaper).unwrap();
+    let pure_wallpaper = pure
+        .entries
+        .iter()
+        .find(|e| e.role == WindowRole::Wallpaper)
+        .unwrap();
     assert_eq!(pure_wallpaper.config.layer, kani_wayland::Layer::Background);
 }
 
 #[test]
 fn per_window_scenes_are_isolated_and_use_window_background() {
     let screens = screens();
-    let runtime = load_fixture(&screens);
+    let mut runtime = load_fixture(&screens);
     let plan = runtime.session_plan(&screens);
     let red = Color::parse("#ff0000").unwrap();
     let green = Color::parse("#00ff00").unwrap();
@@ -228,12 +254,19 @@ fn per_window_scenes_are_isolated_and_use_window_background() {
     let bar_bg = Color::parse("#101010").unwrap();
     let dialog_bg = Color::parse("#203040").unwrap();
 
-    let bar = plan.entries.iter().find(|e| e.role == WindowRole::Bar).unwrap();
+    let bar = plan
+        .entries
+        .iter()
+        .find(|e| e.role == WindowRole::Bar)
+        .unwrap();
     let (scene, diagnostics) = runtime.window_scene(bar.object, Some(800.0), Some(40.0));
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let colors = scene_colors(&scene);
     assert!(colors.contains(&red), "bar content missing: {colors:?}");
-    assert!(colors.contains(&bar_bg), "bar background missing: {colors:?}");
+    assert!(
+        colors.contains(&bar_bg),
+        "bar background missing: {colors:?}"
+    );
     assert!(!colors.contains(&green));
     assert!(!colors.contains(&blue));
     let resolved = scene.resolve();
@@ -241,9 +274,16 @@ fn per_window_scenes_are_isolated_and_use_window_background() {
         .iter()
         .find(|node| matches!(node.kind, NodeKind::Rect { color, .. } if *color == red))
         .expect("red node");
-    assert!((content.transform.tx - 5.0).abs() < 1e-4, "child transform preserved");
+    assert!(
+        (content.transform.tx - 5.0).abs() < 1e-4,
+        "child transform preserved"
+    );
 
-    let wallpaper = plan.entries.iter().find(|e| e.role == WindowRole::Wallpaper).unwrap();
+    let wallpaper = plan
+        .entries
+        .iter()
+        .find(|e| e.role == WindowRole::Wallpaper)
+        .unwrap();
     let (scene, _) = runtime.window_scene(wallpaper.object, Some(800.0), Some(600.0));
     let colors = scene_colors(&scene);
     assert!(colors.contains(&green));
@@ -252,7 +292,11 @@ fn per_window_scenes_are_isolated_and_use_window_background() {
     // Transparent window color adds no background rect.
     assert_eq!(colors.len(), 1, "{colors:?}");
 
-    let dialog = plan.entries.iter().find(|e| e.role == WindowRole::Utility).unwrap();
+    let dialog = plan
+        .entries
+        .iter()
+        .find(|e| e.role == WindowRole::Utility)
+        .unwrap();
     let (scene, _) = runtime.window_scene(dialog.object, Some(200.0), Some(100.0));
     let colors = scene_colors(&scene);
     assert!(colors.contains(&blue));
@@ -281,7 +325,13 @@ fn qml_document_scene_for_object_isolates_subtrees_and_skips_windows() {
         .engine()
         .object_ids()
         .into_iter()
-        .find(|id| document.engine().object(*id).and_then(|o| o.id_name.as_deref()) == Some("left"))
+        .find(|id| {
+            document
+                .engine()
+                .object(*id)
+                .and_then(|o| o.id_name.as_deref())
+                == Some("left")
+        })
         .expect("left id");
     let scene = document.scene_for_object(left);
     let colors = scene_colors(&scene);
@@ -335,7 +385,9 @@ fn kabuto_plan_for(screens: Vec<kani_session::ScreenInfo>) -> Option<ManifestSes
             .collect::<Vec<Screen>>(),
     );
     let mut runtime = ShellRuntime::new(config);
-    runtime.load_file(root.join("shell.qml")).expect("Kabuto shell.qml loads");
+    runtime
+        .load_file(root.join("shell.qml"))
+        .expect("Kabuto shell.qml loads");
     for diagnostic in runtime.diagnostics() {
         assert!(
             !diagnostic.message.contains("unknown QML type"),
@@ -357,12 +409,19 @@ fn kabuto_plan_for(screens: Vec<kani_session::ScreenInfo>) -> Option<ManifestSes
 #[test]
 fn kabuto_manifest_plan_single_screen_roles_and_session() {
     let screens = vec![kani_session::ScreenInfo::new("DP-1", 1920, 1080, 1.0).primary()];
-    let Some(plan) = kabuto_plan_for(screens.clone()) else { return };
+    let Some(plan) = kabuto_plan_for(screens.clone()) else {
+        return;
+    };
     let counts = plan.role_counts();
     assert_eq!(counts.get(&WindowRole::Bar), Some(&1), "{:?}", counts);
     assert_eq!(counts.get(&WindowRole::Dock), Some(&1), "{:?}", counts);
     assert_eq!(counts.get(&WindowRole::Wallpaper), Some(&1), "{:?}", counts);
-    assert_eq!(counts.get(&WindowRole::ScreenCorner), Some(&2), "{:?}", counts);
+    assert_eq!(
+        counts.get(&WindowRole::ScreenCorner),
+        Some(&2),
+        "{:?}",
+        counts
+    );
     for entry in &plan.entries {
         if entry.role != WindowRole::Popup {
             assert_eq!(
@@ -388,12 +447,19 @@ fn kabuto_manifest_plan_two_screens_preserves_dpi_and_roles() {
         kani_session::ScreenInfo::new("DP-1", 1920, 1080, 1.0).primary(),
         kani_session::ScreenInfo::new("HDMI-A-1", 2560, 1440, 1.5),
     ];
-    let Some(plan) = kabuto_plan_for(screens.clone()) else { return };
+    let Some(plan) = kabuto_plan_for(screens.clone()) else {
+        return;
+    };
     let counts = plan.role_counts();
     assert_eq!(counts.get(&WindowRole::Bar), Some(&2), "{:?}", counts);
     assert_eq!(counts.get(&WindowRole::Dock), Some(&2), "{:?}", counts);
     assert_eq!(counts.get(&WindowRole::Wallpaper), Some(&2), "{:?}", counts);
-    assert_eq!(counts.get(&WindowRole::ScreenCorner), Some(&4), "{:?}", counts);
+    assert_eq!(
+        counts.get(&WindowRole::ScreenCorner),
+        Some(&4),
+        "{:?}",
+        counts
+    );
     let hdmi_entries: Vec<_> = plan
         .entries
         .iter()
@@ -403,7 +469,9 @@ fn kabuto_manifest_plan_two_screens_preserves_dpi_and_roles() {
 
     let mut session = Session::headless();
     session.set_screens(screens);
-    session.apply_plan(&plan.plan).expect("two-screen plan applies");
+    session
+        .apply_plan(&plan.plan)
+        .expect("two-screen plan applies");
     let mut scales = std::collections::BTreeSet::new();
     for record in session.windows() {
         if record.config.screen.as_deref() == Some("HDMI-A-1") {
