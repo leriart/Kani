@@ -5,8 +5,9 @@
 //! `MarginWrapperManager` plus `clippingRectangleBorder`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Mutex;
 
 use qml_runtime::{Engine, ObjectId, QmlValue};
 use qml_syntax::PropertyKind;
@@ -650,22 +651,66 @@ fn resolve_image_status(engine: &Engine, source: &str, shared: &SharedState) -> 
     if state.config.icons.contains_key(source) {
         return 1.0;
     }
-    for root in &state.config.icon_search_paths {
-        if find_icon_file(root, source, 0).is_some() {
-            return 1.0;
-        }
-    }
+    let mut roots: Vec<std::path::PathBuf> = state.config.icon_search_paths.clone();
     if state.config.read_process_env {
         for root in ["/usr/share/icons", "/usr/local/share/icons"] {
-            if find_icon_file(std::path::Path::new(root), source, 0).is_some() {
-                return 1.0;
+            let path = std::path::PathBuf::from(root);
+            if !roots.contains(&path) {
+                roots.push(path);
             }
         }
+    }
+    if find_icon_file_memo(&roots, source).is_some() {
+        return 1.0;
     }
     3.0
 }
 
+/// Memoized wrapper around [`find_icon_file_walk`]: `resolve_image_status`
+/// runs per IconImage flush-hook update and used to re-walk the theme tree
+/// for every icon name on every call. Keyed by `(roots, name)`; the walk
+/// (depth limit, extension set, first-match order) is unchanged.
+static ICON_FILE_CACHE: Mutex<Option<(Vec<std::path::PathBuf>, BTreeMap<String, Option<String>>)>> =
+    Mutex::new(None);
+
+fn find_icon_file_memo(roots: &[std::path::PathBuf], name: &str) -> Option<std::path::PathBuf> {
+    let key = name.to_string();
+    {
+        if let Ok(mut guard) = ICON_FILE_CACHE.lock() {
+            let needs_reset = guard
+                .as_ref()
+                .map(|(paths, _)| paths.as_slice() != roots)
+                .unwrap_or(true);
+            if needs_reset {
+                *guard = Some((roots.to_vec(), BTreeMap::new()));
+            }
+            let (_, cache) = guard.as_mut().expect("cache just initialized");
+            if let Some(cached) = cache.get(&key) {
+                return cached.as_ref().map(std::path::PathBuf::from);
+            }
+        }
+    }
+    let found = roots
+        .iter()
+        .find_map(|root| find_icon_file_walk(root, name, 0));
+    if let Ok(mut guard) = ICON_FILE_CACHE.lock() {
+        if let Some((paths, cache)) = guard.as_mut() {
+            if paths.as_slice() == roots {
+                cache.insert(
+                    key,
+                    found.as_ref().map(|path| path.to_string_lossy().into_owned()),
+                );
+            }
+        }
+    }
+    found
+}
+
 fn find_icon_file(dir: &std::path::Path, name: &str, depth: u32) -> Option<std::path::PathBuf> {
+    find_icon_file_walk(dir, name, depth)
+}
+
+fn find_icon_file_walk(dir: &std::path::Path, name: &str, depth: u32) -> Option<std::path::PathBuf> {
     if depth > 5 {
         return None;
     }
@@ -675,7 +720,7 @@ fn find_icon_file(dir: &std::path::Path, name: &str, depth: u32) -> Option<std::
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if let Some(found) = find_icon_file(&path, name, depth + 1) {
+            if let Some(found) = find_icon_file_walk(&path, name, depth + 1) {
                 return Some(found);
             }
         } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {

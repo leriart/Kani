@@ -2133,7 +2133,7 @@ impl Engine {
             .and_then(|obj| obj.properties.iter_mut().find(|p| p.name == "count"))
         {
             property.value = QmlValue::Number(count as f64);
-            property.default_value = QmlValue::Number(count as f64);
+            property.set_default(QmlValue::Number(count as f64));
         }
         Ok(())
     }
@@ -2835,7 +2835,7 @@ impl Engine {
             .and_then(|obj| obj.properties.get_mut(pid.index as usize))
         {
             property.value = coerced.clone();
-            property.default_value = coerced;
+            property.set_default(coerced);
         }
     }
 

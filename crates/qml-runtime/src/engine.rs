@@ -79,6 +79,15 @@ pub(crate) struct PendingSignal {
     pub args: Vec<QmlValue>,
 }
 
+/// Cached outcome of resolving an identifier against a scope object.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum IdentResolution {
+    /// Resolved to this property slot on the scope chain.
+    Property(PropertyId),
+    /// Resolved to this object via the lexical id scope.
+    Object(ObjectId),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SignalConnection {
     pub object: ObjectId,
@@ -398,8 +407,22 @@ pub struct Engine {
     pub(crate) connection_index: FastMap<ObjectId, Vec<ObjectId>>,
     pub(crate) connection_index_dirty: bool,
     pub(crate) signal_connections: Vec<SignalConnection>,
+    /// Lazily rebuilt index `(object, signal) -> indices into
+    /// `signal_connections``, preserving registration order. Invalidated
+    /// (cleared) on every mutation of the connections list.
+    pub(crate) signal_connection_index: FastMap<(ObjectId, String), Vec<usize>>,
+    /// Cache of identifier resolutions for the *current* binding scope
+    /// object: `name -> PropertyId` for names that resolved to a property
+    /// on the scope chain, plus `name -> ObjectId` for id-scope hits.
+    /// Cleared whenever the scope object changes (entering/leaving a
+    /// binding or handler) and on object destruction, so cached entries
+    /// can never go stale.
+    pub(crate) ident_resolution_cache: FastMap<String, IdentResolution>,
+    pub(crate) ident_cache_scope: Option<ObjectId>,
     pub(crate) scope_stack: Vec<ObjectId>,
     pub(crate) dep_recorder: Option<Vec<PropertyId>>,
+    /// Reusable backing buffer for dep_recorder (avoids a Vec alloc per eval).
+    pub(crate) dep_recorder_scratch: Vec<PropertyId>,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) clock_ms: f64,
     pub(crate) timer_elapsed: FastMap<ObjectId, f64>,
@@ -532,8 +555,12 @@ impl Engine {
             connection_index: FastMap::default(),
             connection_index_dirty: true,
             signal_connections: Vec::new(),
+            signal_connection_index: FastMap::default(),
+            ident_resolution_cache: FastMap::default(),
+            ident_cache_scope: None,
             scope_stack: Vec::new(),
             dep_recorder: None,
+            dep_recorder_scratch: Vec::new(),
             diagnostics: Vec::new(),
             clock_ms: 0.0,
             timer_elapsed: FastMap::default(),
@@ -1457,13 +1484,14 @@ impl Engine {
             "children" | "data" => {
                 let declared = obj.property(name);
                 if let Some(property) = declared {
+                    let declared_default = property.declared_default();
                     let is_list = property.kind == PropertyKind::List
-                        || matches!(property.default_value, QmlValue::Array(_));
+                        || matches!(declared_default, QmlValue::Array(_));
                     let dynamic_var = matches!(
                         property.kind,
                         PropertyKind::Var | PropertyKind::Variant
                     ) && matches!(
-                        property.default_value,
+                        declared_default,
                         QmlValue::Undefined | QmlValue::Null
                     );
                     if !is_list && !dynamic_var {
@@ -2005,6 +2033,8 @@ impl Engine {
         &self,
         object: ObjectId,
     ) -> Option<(ObjectId, Option<usize>, Option<ObjectId>)> {
+        crate::profile::inc(&crate::profile::VIEW_OWNER_CALLS);
+        let _vo_guard = crate::profile::Guard::start(&crate::profile::VIEW_OWNER_NS);
         let mut cursor = Some(object);
         let mut guard = 0;
         while let Some(current) = cursor {
@@ -2013,6 +2043,7 @@ impl Engine {
                 break;
             }
             for (view, obj) in &self.objects {
+                crate::profile::inc(&crate::profile::VIEW_OWNER_OBJECTS_SCANNED);
                 if !matches!(obj.builtin, BuiltinKind::ListView | BuiltinKind::GridView) {
                     continue;
                 }
@@ -2379,6 +2410,7 @@ impl Engine {
         old_value: QmlValue,
         new_value: QmlValue,
     ) {
+        crate::profile::inc(&crate::profile::PROP_CHANGES);
         let dependents = self
             .reverse_deps
             .get(&pid)
@@ -2860,6 +2892,9 @@ impl Engine {
         if let Some(obj) = self.objects.get_mut(&object) {
             obj.destroyed = true;
         }
+        self.signal_connection_index.clear();
+        self.ident_resolution_cache.clear();
+        self.ident_cache_scope = None;
         self.signal_connections.retain(|connection| {
             if connection.object == object || connection.scope == object {
                 return false;
@@ -3155,6 +3190,8 @@ impl Engine {
     /// Evaluate all dirty bindings and dispatch queued signal/completion
     /// handlers until the engine reaches a fixed point.
     pub fn flush(&mut self) {
+        let _flush_guard = crate::profile::Guard::start(&crate::profile::FLUSH_TOTAL_NS);
+        crate::profile::inc(&crate::profile::FLUSH_CALLS);
         let max_steps = self.config.max_flush_steps.max(1);
         let mut steps = 0usize;
         let mut async_remaining = self.async_budget;
@@ -3192,6 +3229,8 @@ impl Engine {
                     break;
                 }
                 if self.objects.contains_key(&object) {
+                    let _g = crate::profile::Guard::start(&crate::profile::DESTROY_NS);
+                    crate::profile::inc(&crate::profile::DESTROY_CALLS);
                     self.destroy_object(object);
                 }
                 continue;
@@ -3210,6 +3249,8 @@ impl Engine {
                     self.pending_container_set.clear();
                     break;
                 }
+                let _g = crate::profile::Guard::start(&crate::profile::CONTAINER_NS);
+                crate::profile::inc(&crate::profile::CONTAINER_CALLS);
                 self.update_container(container);
                 continue;
             }
@@ -3249,7 +3290,9 @@ impl Engine {
                             break;
                         }
                         let mut js = self.js.take().expect("checked js engine");
+                        let _g = crate::profile::Guard::start(&crate::profile::DEFERRED_NS);
                         let result = js.drain_deferred(self);
+                        drop(_g);
                         self.js = Some(js);
                         if let Err(error) = result {
                             self.diagnostics.push(Diagnostic::new(
@@ -3272,6 +3315,8 @@ impl Engine {
                         self.pending_completions.clear();
                         break;
                     }
+                    let _g = crate::profile::Guard::start(&crate::profile::STATE_SYNC_NS);
+                    crate::profile::inc(&crate::profile::STATE_SYNC_CALLS);
                     self.sync_states();
                     continue;
                 }
@@ -3287,7 +3332,11 @@ impl Engine {
                         self.pending_completions.clear();
                         break;
                     }
-                    if self.resolve_geometry() {
+                    let _g = crate::profile::Guard::start(&crate::profile::GEOMETRY_NS);
+                    crate::profile::inc(&crate::profile::GEOMETRY_CALLS);
+                    let _changed = self.resolve_geometry();
+                    drop(_g);
+                    if _changed {
                         continue;
                     }
                 }
@@ -3303,7 +3352,11 @@ impl Engine {
                 self.pending_completions.clear();
                 break;
             }
+            let _g = crate::profile::Guard::start(&crate::profile::DISPATCH_NS);
+            crate::profile::inc(&crate::profile::DISPATCH_CALLS);
+            crate::profile::inc(&crate::profile::SIGNALS_DISPATCHED);
             self.dispatch_event(event);
+            drop(_g);
         }
         if self.flush_hooks_enabled {
             let hooks = self.native_flush_hooks.clone();
@@ -3312,6 +3365,7 @@ impl Engine {
                 hook(self);
             }
         }
+        crate::profile::report_point("flush_end");
     }
 
     fn evaluate_binding(&mut self, bid: BindingId) {
@@ -3319,6 +3373,7 @@ impl Engine {
             return;
         };
         self.load_stats.binding_evaluations += 1;
+        crate::profile::inc(&crate::profile::BINDING_EVAL_CALLS);
         if binding.disabled {
             return;
         }
@@ -3335,13 +3390,15 @@ impl Engine {
         self.binding_scope_override = binding
             .lexical_scope
             .map(|scope| (target.object, scope));
-        self.dep_recorder = Some(Vec::new());
+        self.dep_recorder = Some(std::mem::take(&mut self.dep_recorder_scratch));
         let mut js = match self.js.take() {
             Some(js) => js,
             None => {
                 self.scope_stack.pop();
                 self.binding_scope_override = previous_scope_override;
-                self.dep_recorder = None;
+                if let Some(buffer) = self.dep_recorder.take() {
+                    self.dep_recorder_scratch = buffer;
+                }
                 self.diagnostics.push(Diagnostic::new(
                     Severity::Error,
                     "internal error: js evaluator missing",
@@ -3351,7 +3408,9 @@ impl Engine {
         };
         self.js_reentry = js.fork();
         self.in_binding_eval = true;
+        let _js_guard = crate::profile::Guard::start(&crate::profile::BINDING_EVAL_JS_NS);
         let result = js.eval(&binding.source, self);
+        drop(_js_guard);
         self.in_binding_eval = false;
         self.js_reentry = None;
         self.js = Some(js);
@@ -3373,13 +3432,26 @@ impl Engine {
             Ok(value) => value,
             Err(error) => {
                 let message = format!("binding for {target} failed: {error}");
-                let mut seen = HashSet::new();
-                let mut deps = Vec::new();
-                for dep in recorded {
-                    if seen.insert(dep) {
-                        deps.push(dep);
+                let mut recorded = recorded;
+                let deps = if recorded.len() <= 8 {
+                    let mut unique: Vec<PropertyId> = Vec::with_capacity(recorded.len());
+                    for dep in recorded.drain(..) {
+                        if !unique.contains(&dep) {
+                            unique.push(dep);
+                        }
                     }
-                }
+                    unique
+                } else {
+                    let mut seen = HashSet::with_capacity(recorded.len());
+                    let mut unique: Vec<PropertyId> = Vec::with_capacity(recorded.len());
+                    for dep in recorded.drain(..) {
+                        if seen.insert(dep) {
+                            unique.push(dep);
+                        }
+                    }
+                    unique
+                };
+                self.dep_recorder_scratch = recorded;
                 for dep in &deps {
                     let entry = self.reverse_deps.entry(*dep).or_default();
                     if !entry.contains(&bid) {
@@ -3431,19 +3503,39 @@ impl Engine {
         };
 
         // Deduplicate dependencies while preserving first-read order.
-        let mut seen = HashSet::new();
-        let mut deps = Vec::new();
-        for dep in recorded {
-            if seen.insert(dep) {
-                deps.push(dep);
+        // Small lists (the common case: 0-2 deps) use a linear scan instead
+        // of allocating a HashSet; larger lists keep the hashed path.
+        let mut recorded = recorded;
+        let deps = if recorded.len() <= 8 {
+            let mut unique: Vec<PropertyId> = Vec::with_capacity(recorded.len());
+            for dep in recorded.drain(..) {
+                if !unique.contains(&dep) {
+                    unique.push(dep);
+                }
             }
-        }
+            unique
+        } else {
+            let mut seen = HashSet::with_capacity(recorded.len());
+            let mut unique: Vec<PropertyId> = Vec::with_capacity(recorded.len());
+            for dep in recorded.drain(..) {
+                if seen.insert(dep) {
+                    unique.push(dep);
+                }
+            }
+            unique
+        };
+        self.dep_recorder_scratch = recorded;
+        // Move the deduplicated list straight into the binding (no clone).
+        let deps_for_reverse = deps.clone();
 
         if let Some(b) = self.bindings.get_mut(&bid) {
-            b.deps = deps.clone();
+            b.deps = deps;
         }
 
-        if self.binding_has_cycle(bid) {
+        let _cycle_guard = crate::profile::Guard::start(&crate::profile::BINDING_CYCLE_NS);
+        let _has_cycle = self.binding_has_cycle(bid);
+        drop(_cycle_guard);
+        if _has_cycle {
             let target_name = self
                 .property_info(target)
                 .map(|(_, prop)| prop.name.clone())
@@ -3463,7 +3555,7 @@ impl Engine {
         }
 
         // Register fresh reverse dependencies.
-        for dep in &deps {
+        for dep in &deps_for_reverse {
             let entry = self.reverse_deps.entry(*dep).or_default();
             if !entry.contains(&bid) {
                 entry.push(bid);
@@ -3514,11 +3606,17 @@ impl Engine {
 
     fn binding_has_cycle(&self, start: BindingId) -> bool {
         let mut stack = vec![start];
-        let mut visited = HashSet::new();
+        // Linear-scan visited list: the walk is tiny in practice (median
+        // ~13 bindings), so avoiding a HashSet allocation per evaluation
+        // is a clear win; semantics (reachability back to ``start``) are
+        // identical.
+        let mut visited: Vec<BindingId> = Vec::new();
         while let Some(current) = stack.pop() {
-            if !visited.insert(current) {
+            if visited.contains(&current) {
                 continue;
             }
+            visited.push(current);
+            crate::profile::inc(&crate::profile::BINDING_CYCLE_VISITED);
             let Some(binding) = self.bindings.get(&current) else {
                 continue;
             };
@@ -3710,16 +3808,26 @@ impl Engine {
                 for handler in handlers {
                     self.execute_handler(&handler, &signal.args);
                 }
+                if self.signal_connection_index.is_empty() && !self.signal_connections.is_empty() {
+                    for (index, connection) in self.signal_connections.iter().enumerate() {
+                        self.signal_connection_index
+                            .entry((connection.object, connection.signal.clone()))
+                            .or_default()
+                            .push(index);
+                    }
+                }
                 let callbacks: Vec<SignalConnection> = self
-                    .signal_connections
-                    .iter()
-                    .filter(|connection| {
-                        connection.object == signal.object
-                            && connection.signal == signal.signal
-                            && self.objects.contains_key(&connection.object)
+                    .signal_connection_index
+                    .get(&(signal.object, signal.signal.clone()))
+                    .map(|indices| {
+                        indices
+                            .iter()
+                            .filter_map(|&index| self.signal_connections.get(index))
+                            .filter(|connection| self.objects.contains_key(&connection.object))
+                            .cloned()
+                            .collect()
                     })
-                    .cloned()
-                    .collect();
+                    .unwrap_or_default();
                 for connection in callbacks {
                     self.invoke_signal_callback(connection, &signal.args);
                 }
@@ -3739,6 +3847,8 @@ impl Engine {
     }
 
     fn execute_handler(&mut self, handler: &Handler, args: &[QmlValue]) {
+        let _g = crate::profile::Guard::start(&crate::profile::HANDLER_NS);
+        crate::profile::inc(&crate::profile::HANDLER_CALLS);
         let nested = self.js.is_none();
         let mut js = if let Some(js) = self.js.take() {
             js
@@ -6624,6 +6734,8 @@ pub(crate) fn values_equal(left: &QmlValue, right: &QmlValue) -> bool {
 
 impl JsHost for Engine {
     fn read_property(&mut self, object: ObjectId, name: &str) -> Option<QmlValue> {
+        crate::profile::inc(&crate::profile::READ_PROP_CALLS);
+        let _rp_guard = crate::profile::Guard::start(&crate::profile::READ_PROP_NS);
         let pid = self
             .objects
             .get(&object)?
@@ -6729,6 +6841,8 @@ impl JsHost for Engine {
     }
 
     fn lookup_identifier(&mut self, name: &str) -> Option<QmlValue> {
+        crate::profile::inc(&crate::profile::LOOKUP_ID_CALLS);
+        let _outer = crate::profile::Guard::start(&crate::profile::LOOKUP_ID_NS);
         let raw_current = *self.scope_stack.last()?;
         let current = self
             .group_owners
@@ -6747,18 +6861,45 @@ impl JsHost for Engine {
         if name == "this" {
             return Some(QmlValue::Object(current));
         }
-        if let Some(value) = self.attached_namespace_value(name, current) {
+        // Identifier-resolution cache (keyed by scope object): repeated
+        // reads of the same name within one binding evaluation skip the
+        // parent-chain walk. Only property/id resolutions are cached;
+        // dynamic values are still read fresh on every hit.
+        if self.ident_cache_scope != Some(raw_current) {
+            self.ident_resolution_cache.clear();
+            self.ident_cache_scope = Some(raw_current);
+        }
+        if let Some(cached) = self.ident_resolution_cache.get(name).copied() {
+            return match cached {
+                IdentResolution::Property(pid) => self.read_property(pid.object, name),
+                IdentResolution::Object(object) => Some(QmlValue::Object(object)),
+            };
+        }
+        let _attached_guard = crate::profile::Guard::start(&crate::profile::LOOKUP_ID_ATTACHED_NS);
+        let _attached = self.attached_namespace_value(name, current);
+        drop(_attached_guard);
+        if let Some(value) = _attached {
             return Some(value);
         }
         let mut cursor = Some(current);
         while let Some(object) = cursor {
+            crate::profile::inc(&crate::profile::LOOKUP_ID_PARENTS_VISITED);
             let Some(obj) = self.objects.get(&object) else {
                 break;
             };
-            if obj.property_index(name).is_some() || obj.dynamic_properties.contains_key(name) {
+            if let Some(index) = obj.property_index(name) {
+                let pid = PropertyId { object, index };
+                self.ident_resolution_cache
+                    .insert(name.to_string(), IdentResolution::Property(pid));
                 return self.read_property(object, name);
             }
-            if let Some(value) = self.dynamic_common_property(object, name) {
+            if obj.dynamic_properties.contains_key(name) {
+                return self.read_property(object, name);
+            }
+            let _dcg = crate::profile::Guard::start(&crate::profile::LOOKUP_ID_DYNAMIC_COMMON_NS);
+            let _dc = self.dynamic_common_property(object, name);
+            drop(_dcg);
+            if let Some(value) = _dc {
                 return Some(value);
             }
             if let Some(function) = obj.functions.get(name) {
@@ -6781,15 +6922,20 @@ impl JsHost for Engine {
             .or_else(|| self.objects.get(&current).map(|obj| obj.scope))?;
         let mut scope_cursor = Some(scope);
         while let Some(scope_id) = scope_cursor {
+            crate::profile::inc(&crate::profile::LOOKUP_ID_SCOPE_CHAIN_VISITED);
             let Some(scope_data) = self.scopes.get(&scope_id) else {
                 break;
             };
             if let Some(object) = scope_data.ids.get(name) {
-                return Some(QmlValue::Object(*object));
+                let object = *object;
+                self.ident_resolution_cache
+                    .insert(name.to_string(), IdentResolution::Object(object));
+                return Some(QmlValue::Object(object));
             }
             scope_cursor = scope_data.parent;
         }
-        if let Some(imports) = self.scope_imports.get(&scope).cloned() {
+        let _imp_guard = crate::profile::Guard::start(&crate::profile::LOOKUP_ID_IMPORTS_NS);
+        let _imp_result = if let Some(imports) = self.scope_imports.get(&scope).cloned() {
             if let Some(path) = self.resolve_component_in_imports(&imports, name) {
                 if !self.loading_singletons.contains(&path) {
                     if let Ok(document) = self.parse_qml_file(&path) {
@@ -6813,14 +6959,20 @@ impl JsHost for Engine {
                     }
                 }
             }
-        }
+            None
+        } else { None };
+        drop(_imp_guard);
+        if let Some(value) = _imp_result { return if matches!(value, QmlValue::Object(_)) { Some(value) } else { Some(value) }; }
         if let Some(value) = self.globals.get(name) {
             return Some(value.clone());
         }
         if self.native_functions.contains_key(name) {
             return Some(QmlValue::Function(FunctionRef::Builtin(name.to_string())));
         }
-        Engine::namespace_value(name)
+        let _ns_guard = crate::profile::Guard::start(&crate::profile::LOOKUP_ID_NAMESPACE_NS);
+        let _ns = Engine::namespace_value(name);
+        drop(_ns_guard);
+        _ns
     }
 
     fn write_identifier(&mut self, name: &str, value: QmlValue) -> Result<(), JsError> {
@@ -7402,6 +7554,7 @@ impl JsHost for Engine {
             .copied()
             .filter(|id| self.objects.contains_key(id))
             .unwrap_or(object);
+        self.signal_connection_index.clear();
         self.signal_connections.push(SignalConnection {
             object,
             signal: signal.to_string(),
@@ -7418,6 +7571,7 @@ impl JsHost for Engine {
         callback: QmlValue,
     ) -> Result<(), JsError> {
         let remove_all = matches!(callback, QmlValue::Undefined | QmlValue::Null);
+        self.signal_connection_index.clear();
         self.signal_connections.retain(|connection| {
             if connection.object != object || connection.signal != signal {
                 return true;

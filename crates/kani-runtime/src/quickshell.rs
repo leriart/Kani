@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Mutex;
 
 use kani_shell::window::{
     Anchors, KeyboardInteractivity, Layer, Margins, WindowSpec,
@@ -501,72 +502,143 @@ fn resolve_icon_path(
     None
 }
 
+/// Lazily built per-search-paths icon index.
+///
+/// `Quickshell.iconPath`/`hasThemeIcon` are called from QML bindings for
+/// every icon candidate of every component instance, and each call used to
+/// recursively walk every icon-theme directory on disk (tens of thousands
+/// of files) just to find one stem. The first lookup for a given
+/// search-path set now walks the trees once and indexes every candidate
+/// file by lower-cased stem in walk order; lookups then pick the same
+/// best-scored entry the per-call walk would have chosen (identical
+/// scoring and `<=` tie-breaking). The index is keyed by the exact
+/// search-path slice, so a different config simply rebuilds it.
+struct ThemeIconIndex {
+    search_paths: Vec<std::path::PathBuf>,
+    /// Lower-cased file stem -> candidate paths in original walk order.
+    by_stem: BTreeMap<String, Vec<std::path::PathBuf>>,
+}
+
+static THEME_ICON_INDEX: Mutex<Option<ThemeIconIndex>> = Mutex::new(None);
+
+fn theme_icon_stem(name: &str) -> &str {
+    const EXTS: &[&str] = &["svg", "png", "webp", "jpg", "jpeg", "xpm"];
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if EXTS.iter().any(|e| e.eq_ignore_ascii_case(ext)) => stem,
+        _ => name,
+    }
+}
+
+/// Score a candidate exactly as the original per-call walk did.
+fn theme_icon_candidate_score(path: &std::path::Path, size: u32) -> i64 {
+    let mut score = 0i64;
+    for component in path.components() {
+        let comp = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if comp == "scalable" {
+            score = score.max(120);
+        } else if let Some((w, h)) = comp.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.parse::<i64>(), h.parse::<i64>()) {
+                score = score.max(300 - ((w - size as i64).abs() + (h - size as i64).abs()) * 4);
+            }
+        }
+    }
+    -score
+}
+
+fn collect_theme_icon_candidates(
+    dir: &std::path::Path,
+    depth: u32,
+    by_stem: &mut BTreeMap<String, Vec<std::path::PathBuf>>,
+) {
+    const EXTS: &[&str] = &["svg", "png", "webp", "jpg", "jpeg", "xpm"];
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_theme_icon_candidates(&path, depth + 1, by_stem);
+        } else if file_type.is_file() || file_type.is_symlink() {
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !EXTS.iter().any(|known| known.eq_ignore_ascii_case(ext)) {
+                continue;
+            }
+            let Some(file_stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            by_stem
+                .entry(file_stem.to_ascii_lowercase())
+                .or_default()
+                .push(path);
+        }
+    }
+}
+
 fn find_theme_icon_in_paths(
     search_paths: &[std::path::PathBuf],
     name: &str,
     size: u32,
 ) -> Option<std::path::PathBuf> {
-    const EXTS: &[&str] = &["svg", "png", "webp", "jpg", "jpeg", "xpm"];
-    let stem = match name.rsplit_once('.') {
-        Some((stem, ext)) if EXTS.iter().any(|e| e.eq_ignore_ascii_case(ext)) => stem,
-        _ => name,
-    };
-    let mut best: Option<(i64, std::path::PathBuf)> = None;
-    fn walk(
-        dir: &std::path::Path,
-        depth: u32,
-        stem: &str,
-        size: u32,
-        best: &mut Option<(i64, std::path::PathBuf)>,
-    ) {
-        if depth > 8 {
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_dir() {
-                walk(&path, depth + 1, stem, size, best);
-            } else if file_type.is_file() || file_type.is_symlink() {
-                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                    continue;
-                };
-                if !EXTS.iter().any(|known| known.eq_ignore_ascii_case(ext)) {
-                    continue;
-                }
-                let Some(file_stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if !file_stem.eq_ignore_ascii_case(stem) {
-                    continue;
-                }
-                let mut score = 0i64;
-                for component in path.components() {
-                    let comp = component.as_os_str().to_string_lossy().to_ascii_lowercase();
-                    if comp == "scalable" {
-                        score = score.max(120);
-                    } else if let Some((w, h)) = comp.split_once('x') {
-                        if let (Ok(w), Ok(h)) = (w.parse::<i64>(), h.parse::<i64>()) {
-                            score = score.max(300 - ((w - size as i64).abs() + (h - size as i64).abs()) * 4);
-                        }
-                    }
-                }
-                let score = -score;
-                if best.as_ref().is_none_or(|(best_score, _)| score < *best_score) {
-                    *best = Some((score, path));
+    if search_paths.is_empty() {
+        return None;
+    }
+    let stem_lower = theme_icon_stem(name).to_ascii_lowercase();
+    // Fast path: borrow the built index (if it matches) without walking.
+    {
+        if let Ok(guard) = THEME_ICON_INDEX.lock() {
+            if let Some(index) = guard.as_ref() {
+                if index.search_paths.as_slice() == search_paths {
+                    return index
+                        .by_stem
+                        .get(&stem_lower)
+                        .and_then(|candidates| {
+                            let mut best: Option<(i64, std::path::PathBuf)> = None;
+                            for path in candidates {
+                                let score = theme_icon_candidate_score(path, size);
+                                if best.as_ref().is_none_or(|(best_score, _)| score <= *best_score) {
+                                    best = Some((score, path.clone()));
+                                }
+                            }
+                            best.map(|(_, path)| path)
+                        });
                 }
             }
         }
     }
+    // Slow path: build the index for this search-path set (single walk of
+    // every root, in the same order the per-call walk visited them).
+    let mut by_stem: BTreeMap<String, Vec<std::path::PathBuf>> = BTreeMap::new();
     for root in search_paths {
-        walk(root, 0, stem, size, &mut best);
+        collect_theme_icon_candidates(root, 0, &mut by_stem);
     }
-    best.map(|(_, path)| path)
+    let found = by_stem.get(&stem_lower).and_then(|candidates| {
+        let mut best: Option<(i64, std::path::PathBuf)> = None;
+        for path in candidates {
+            let score = theme_icon_candidate_score(path, size);
+            if best.as_ref().is_none_or(|(best_score, _)| score <= *best_score) {
+                best = Some((score, path.clone()));
+            }
+        }
+        best.map(|(_, path)| path)
+    });
+    if let Ok(mut guard) = THEME_ICON_INDEX.lock() {
+        let current_paths = guard.as_ref().map(|index| index.search_paths.as_slice());
+        if current_paths != Some(search_paths) {
+            *guard = Some(ThemeIconIndex {
+                search_paths: search_paths.to_vec(),
+                by_stem,
+            });
+        }
+    }
+    found
 }
 
 fn guess_icon_extension(path: &str) -> Option<String> {

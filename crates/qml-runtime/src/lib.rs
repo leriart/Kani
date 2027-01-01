@@ -39,6 +39,7 @@ pub mod error;
 pub mod js;
 pub mod loader;
 pub mod object;
+pub mod profile;
 pub mod states;
 pub mod trace;
 pub mod value;

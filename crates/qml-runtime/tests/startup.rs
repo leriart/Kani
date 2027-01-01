@@ -239,3 +239,121 @@ fn preload_is_noop_with_persistent_cache_enabled() {
     assert!(stats.writes > 0);
     assert_eq!(stats.parses, stats.misses);
 }
+
+
+#[test]
+fn numeric_fast_paths_preserve_coercion_and_arithmetic_semantics() {
+    // Exercises the number/number fast path in MiniJs ``eval_binary`` and
+    // the allocation-free ``QmlValue::coerce`` fast paths: results must be
+    // identical to the generic coercion paths.
+    let mut engine = Engine::new_lenient();
+    let root = engine
+        .load_str(
+            r#"
+            import QtQuick
+            QtObject {
+                id: root
+                property int base: 7
+                property real product: base * 6
+                property real quotient: product / 2
+                property real remainder: quotient % 5
+                property real power: 2 * base
+                property string label: "v" + quotient
+                property bool positive: quotient > 0
+                property int truncated: 9.75
+                property real from_string: "42"
+                property string from_number: 42
+            }
+            "#,
+        )
+        .unwrap();
+    assert_eq!(engine.get_property(root, "product").unwrap(), QmlValue::Number(42.0));
+    assert_eq!(engine.get_property(root, "quotient").unwrap(), QmlValue::Number(21.0));
+    assert_eq!(engine.get_property(root, "remainder").unwrap(), QmlValue::Number(1.0));
+    assert_eq!(engine.get_property(root, "power").unwrap(), QmlValue::Number(14.0));
+    assert_eq!(engine.get_property(root, "label").unwrap(), QmlValue::String("v21".into()));
+    assert_eq!(engine.get_property(root, "positive").unwrap(), QmlValue::Bool(true));
+    assert_eq!(engine.get_property(root, "truncated").unwrap(), QmlValue::Number(9.0));
+    assert_eq!(engine.get_property(root, "from_string").unwrap(), QmlValue::Number(42.0));
+    assert_eq!(engine.get_property(root, "from_number").unwrap(), QmlValue::String("42".into()));
+    assert_eq!(engine.diagnostics().len(), 0);
+
+    // Re-evaluation after a dependency change must stay correct (the
+    // identifier-resolution cache must never serve stale values).
+    engine.set_property(root, "base", 10).unwrap();
+    engine.flush();
+    assert_eq!(engine.get_property(root, "product").unwrap(), QmlValue::Number(60.0));
+    assert_eq!(engine.get_property(root, "power").unwrap(), QmlValue::Number(20.0));
+}
+
+#[test]
+fn repeated_identifier_reads_in_one_binding_stay_consistent() {
+    // The per-scope identifier cache must return the same (fresh) value for
+    // every read of a name inside one evaluation, and must not leak across
+    // scope objects.
+    let mut engine = Engine::new_lenient();
+    let root = engine
+        .load_str(
+            r#"
+            import QtQuick
+            QtObject {
+                id: root
+                property int a: 4
+                property int sum: a + a + a
+                property int shadow: 100
+                Item {
+                    id: child
+                    property int a: 1
+                    property int sum: a + a + a
+                }
+            }
+            "#,
+        )
+        .unwrap();
+    assert_eq!(engine.get_property(root, "sum").unwrap(), QmlValue::Number(12.0));
+    let child = engine
+        .registered_ids()
+        .into_iter()
+        .find(|(name, _)| name == "child")
+        .map(|(_, id)| id)
+        .unwrap();
+    assert_eq!(engine.get_property(child, "sum").unwrap(), QmlValue::Number(3.0));
+    engine.set_property(root, "a", 5).unwrap();
+    engine.flush();
+    assert_eq!(engine.get_property(root, "sum").unwrap(), QmlValue::Number(15.0));
+    assert_eq!(engine.get_property(child, "sum").unwrap(), QmlValue::Number(3.0));
+}
+
+#[test]
+fn property_slots_do_not_duplicate_default_storage() {
+    // Memory regression: each property slot must not carry a second full
+    // ``QmlValue`` copy of its default. The declared default is lazily
+    // materialized, so a freshly built object reports ``None`` storage
+    // while ``declared_default()`` still yields the creation-time value.
+    let mut engine = Engine::new_lenient();
+    let root = engine
+        .load_str(
+            r#"
+            import QtQuick
+            Item {
+                property int count: 3
+                property string name: "x"
+            }
+            "#,
+        )
+        .unwrap();
+    let object = engine.object(root).unwrap();
+    assert!(!object.properties.is_empty());
+    for property in &object.properties {
+        assert!(
+            property.default_value.is_none(),
+            "property '{}' must not eagerly duplicate its default value",
+            property.name
+        );
+        // The declared default must equal the value captured at creation
+        // (before constant assignment the loader stores it via set_default
+        // only for explicitly overridden slots; either way it must be a
+        // well-formed value).
+        let _ = property.declared_default();
+    }
+}

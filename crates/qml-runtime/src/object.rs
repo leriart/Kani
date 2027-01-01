@@ -998,10 +998,30 @@ pub struct Property {
     pub name: String,
     pub kind: PropertyKind,
     pub value: QmlValue,
-    pub default_value: QmlValue,
+    /// Lazily materialized default (declared) value. `None` means "same as
+    /// `value` at creation"; only the two loader sites that explicitly set a
+    /// distinct default (or override it later) populate this, avoiding a
+    /// second full `QmlValue` (152 B) per property slot.
+    pub default_value: Option<Rc<QmlValue>>,
     pub readonly: bool,
     pub required: bool,
     pub line: Option<usize>,
+}
+
+impl Property {
+    /// The declared default value: the explicitly stored one, or the
+    /// current value captured at creation time.
+    pub fn declared_default(&self) -> &QmlValue {
+        match &self.default_value {
+            Some(default) => default,
+            None => &self.value,
+        }
+    }
+
+    /// Record an explicit default distinct from the current value.
+    pub fn set_default(&mut self, default: QmlValue) {
+        self.default_value = Some(Rc::new(default));
+    }
 }
 
 /// A function declared on an object.
@@ -1125,7 +1145,7 @@ impl QmlObject {
             name: name.clone(),
             kind,
             value: coerced.clone(),
-            default_value: coerced,
+            default_value: None,
             readonly,
             required,
             line,

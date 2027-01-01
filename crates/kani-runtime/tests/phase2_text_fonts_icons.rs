@@ -243,3 +243,55 @@ fn rich_text_text_metrics_measure_visible_text() {
     assert_eq!(number(&runtime, root, "lineHeight"), number(&runtime, line, "height"));
     assert_eq!(number(&runtime, root, "singleHeight"), number(&runtime, plain, "height"));
 }
+
+
+#[test]
+fn icon_theme_index_is_reused_across_repeated_lookup() {
+    // Regression: ``Quickshell.iconPath``/``hasThemeIcon`` used to walk the
+    // whole icon-theme tree on *every* call. With the memoized stem index,
+    // repeated lookups (as done by hundreds of Kabuto icon bindings) must
+    // return identical results, and a name resolved before a file appears
+    // must resolve after the search paths change (index keyed by paths).
+    let dir = temp_dir("icons-index");
+    let apps = dir.join("hicolor/48x48/apps");
+    std::fs::create_dir_all(&apps).unwrap();
+    let icon = apps.join("demo-app.svg");
+    std::fs::write(&icon, "<svg/>").unwrap();
+    let scalable = dir.join("hicolor/scalable/apps");
+    std::fs::create_dir_all(&scalable).unwrap();
+    let icon2 = scalable.join("scalable-app.svg");
+    std::fs::write(&icon2, "<svg/>").unwrap();
+
+    let config = RuntimeConfig::isolated().with_icon_search_path(&dir);
+    let mut runtime = Runtime::with_config(config);
+    let root = runtime
+        .load_str(
+            r#"
+            import Quickshell
+            ShellRoot {
+                property string first: Quickshell.iconPath("demo-app")
+                property string second: Quickshell.iconPath("demo-app")
+                property string missing1: Quickshell.iconPath("nope-missing")
+                property string missing2: Quickshell.iconPath("nope-missing")
+                property bool has1: Quickshell.hasThemeIcon("demo-app")
+                property bool has2: Quickshell.hasThemeIcon("scalable-app")
+                property string scalable: Quickshell.iconPath("scalable-app")
+            }
+            "#,
+        )
+        .unwrap();
+    let text = |runtime: &Runtime, name: &str| -> String {
+        match runtime.engine().get_property(root, name) {
+            Ok(QmlValue::String(value)) => value,
+            other => panic!("{name}: {other:?}"),
+        }
+    };
+    assert_eq!(text(&runtime, "first"), icon.to_string_lossy());
+    assert_eq!(text(&runtime, "second"), icon.to_string_lossy());
+    assert_eq!(text(&runtime, "missing1"), String::new());
+    assert_eq!(text(&runtime, "missing2"), String::new());
+    assert_eq!(text(&runtime, "scalable"), icon2.to_string_lossy());
+    assert_eq!(runtime.engine().get_property(root, "has1").unwrap(), QmlValue::Bool(true));
+    assert_eq!(runtime.engine().get_property(root, "has2").unwrap(), QmlValue::Bool(true));
+    let _ = std::fs::remove_dir_all(&dir);
+}

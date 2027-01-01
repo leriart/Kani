@@ -2625,13 +2625,17 @@ fn cached_program(
     pointer_cache: &PointerCache,
     source: &str,
 ) -> Result<Program, JsError> {
+    crate::profile::inc(&crate::profile::PARSE_PROGRAM_CALLS);
+    let _parse_guard = crate::profile::Guard::start(&crate::profile::PARSE_PROGRAM_NS);
     let pointer_key = (source.as_ptr() as usize, source.len());
     if let Some((stored, program)) = pointer_cache.borrow().get(&pointer_key) {
         if stored.as_str() == source {
+            crate::profile::inc(&crate::profile::PARSE_CACHE_HITS);
             return Ok(Rc::clone(program));
         }
     }
     if let Some(program) = cache.borrow().get(source) {
+        crate::profile::inc(&crate::profile::PARSE_CACHE_HITS);
         let program = Rc::clone(program);
         pointer_cache
             .borrow_mut()
@@ -4435,6 +4439,7 @@ impl<'a> Interp<'a> {
     }
 
     fn eval_expr(&mut self, expr: &Expr) -> Result<QmlValue, JsError> {
+        crate::profile::inc(&crate::profile::INTERP_EVAL_EXPR_CALLS);
         match expr {
             Expr::Number(value) => Ok(QmlValue::Number(*value)),
             Expr::String(value) => Ok(QmlValue::String(value.clone())),
@@ -7724,6 +7729,24 @@ impl<'a> Interp<'a> {
 }
 
 fn eval_binary(op: BinOp, left: &QmlValue, right: &QmlValue) -> QmlValue {
+    // Fast path for the overwhelmingly common number/number case: skip the
+    // generic ``to_number_js`` coercion dispatch entirely.
+    if let (QmlValue::Number(a), QmlValue::Number(b)) = (left, right) {
+        let (a, b) = (*a, *b);
+        return match op {
+            BinOp::Add => QmlValue::Number(a + b),
+            BinOp::Sub => QmlValue::Number(a - b),
+            BinOp::Mul => QmlValue::Number(a * b),
+            BinOp::Div => QmlValue::Number(a / b),
+            BinOp::Mod => QmlValue::Number(a % b),
+            BinOp::Pow => QmlValue::Number(a.powf(b)),
+            _ => eval_binary_slow(op, left, right),
+        };
+    }
+    eval_binary_slow(op, left, right)
+}
+
+fn eval_binary_slow(op: BinOp, left: &QmlValue, right: &QmlValue) -> QmlValue {
     match op {
         BinOp::Add => left.add(right),
         BinOp::Sub => QmlValue::Number(left.to_number_js() - right.to_number_js()),

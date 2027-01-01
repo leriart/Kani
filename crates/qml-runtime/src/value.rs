@@ -245,14 +245,25 @@ impl QmlValue {
     pub fn coerce(self, kind: PropertyKind) -> Self {
         match kind {
             PropertyKind::Int => {
+                // Fast path: an already-numeric integral value needs no
+                // conversion (``js_round_to_int`` of an integer is itself).
+                if let Self::Number(value) = &self {
+                    if value.is_finite() && value.fract() == 0.0 {
+                        return self;
+                    }
+                }
                 let number = js_round_to_int(self.to_number_js());
                 Self::Number(number)
             }
-            PropertyKind::Real => Self::Number(self.to_number_js()),
+            PropertyKind::Real => match self {
+                Self::Number(value) => Self::Number(value),
+                other => Self::Number(other.to_number_js()),
+            },
             PropertyKind::Bool => Self::Bool(self.is_truthy()),
-            PropertyKind::String | PropertyKind::Color | PropertyKind::Url => {
-                Self::String(self.to_js_string())
-            }
+            PropertyKind::String | PropertyKind::Color | PropertyKind::Url => match self {
+                Self::String(value) => Self::String(value),
+                other => Self::String(other.to_js_string()),
+            },
             PropertyKind::List => match self {
                 Self::Array(values) => Self::Array(values),
                 Self::Undefined | Self::Null => Self::Array(Vec::new()),
