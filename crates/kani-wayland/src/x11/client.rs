@@ -578,6 +578,77 @@ impl X11Client {
         self.send_request(&request)
     }
 
+    pub fn get_keyboard_mapping(
+        &mut self,
+        first_keycode: u8,
+        count: u8,
+    ) -> Result<KeyboardMappingReply, X11Error> {
+        let bytes = GetKeyboardMapping::new(first_keycode, count).encode()?;
+        let reply = self.roundtrip(&bytes)?;
+        parse_keyboard_mapping_reply(&reply, first_keycode, count)
+    }
+
+    pub fn get_modifier_mapping(&mut self) -> Result<ModifierMappingReply, X11Error> {
+        let bytes = GetModifierMapping.encode()?;
+        let reply = self.roundtrip(&bytes)?;
+        parse_modifier_mapping_reply(&reply)
+    }
+
+    pub fn randr_get_output_primary(
+        &mut self,
+        opcode: u8,
+        window: Window,
+    ) -> Result<u32, X11Error> {
+        let request = encode_randr_get_output_primary(opcode, window)?;
+        let reply = self.roundtrip(&request)?;
+        parse_randr_get_output_primary_reply(&reply)
+    }
+
+    pub fn randr_set_output_primary(
+        &mut self,
+        opcode: u8,
+        window: Window,
+        output: u32,
+    ) -> Result<u16, X11Error> {
+        let request = encode_randr_set_output_primary(opcode, window, output)?;
+        self.send_request(&request)
+    }
+
+    pub fn randr_get_output_property(
+        &mut self,
+        opcode: u8,
+        output: u32,
+        property: Atom,
+        pending: bool,
+        delete: bool,
+        type_filter: Atom,
+        long_offset: u32,
+        long_length: u32,
+    ) -> Result<RandrOutputProperty, X11Error> {
+        let request = encode_randr_get_output_property(
+            opcode,
+            output,
+            property,
+            pending,
+            delete,
+            type_filter,
+            long_offset,
+            long_length,
+        )?;
+        let reply = self.roundtrip(&request)?;
+        parse_randr_get_output_property_reply(&reply)
+    }
+
+    pub fn randr_get_crtc_transform(
+        &mut self,
+        opcode: u8,
+        crtc: u32,
+    ) -> Result<RandrCrtcTransform, X11Error> {
+        let request = encode_randr_get_crtc_transform(opcode, crtc)?;
+        let reply = self.roundtrip(&request)?;
+        parse_randr_get_crtc_transform_reply(&reply)
+    }
+
     pub fn get_input_focus(&mut self) -> Result<InputFocusReply, X11Error> {
         let bytes = GetInputFocus.encode()?;
         let reply = self.roundtrip(&bytes)?;

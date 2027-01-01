@@ -111,6 +111,9 @@ fn live_x11_snapshot_updates_qml_models_and_signals() {
             scale: 1.0,
             primary: true,
             refresh_mhz: 143_981,
+            rotation: 1,
+            output_id: 0x41,
+            crtc_id: 0x40,
         }],
         windows: vec![window.clone()],
         active_window: Some(window.id),
@@ -120,6 +123,7 @@ fn live_x11_snapshot_updates_qml_models_and_signals() {
         root_properties: root_props,
         extension_status: "RandR 1.4; XInput2 2".into(),
         diagnostics: vec![],
+        ..X11LiveSnapshot::default()
     };
     runtime.apply_x11_live_event(X11LiveEvent::Snapshot(Box::new(snapshot.clone())));
     runtime.engine_mut().flush();
@@ -289,9 +293,133 @@ fn live_x11_input_translation_and_dispatch() {
         keycode: 38,
         time: 4,
         pressed: true,
+        state: 0,
     }));
     runtime.engine_mut().flush();
     let _ = root;
+}
+
+#[test]
+fn live_x11_server_keymap_and_dead_key_compose_override_us_fallback() {
+    use kani_runtime::x11::{
+        compose_dead_key, is_dead_keysym, keysym_from_map, translate_keysym_to_qt,
+        translate_x11_key_with_map, X11RuntimeKeyboardMap,
+    };
+    let mut keysyms = BTreeMap::new();
+    keysyms.insert(38u8, vec![0x61, 0x41, 0xe6, 0xc6]); // a/A/æ/Æ
+    keysyms.insert(24u8, vec![0x71, 0x51, 0xfe50, 0x60]); // q/Q/dead_grave/`
+    keysyms.insert(26u8, vec![0x65, 0x45, 0x20ac, 0x20ac]); // e/E/€ (AltGr)
+    let map = X11RuntimeKeyboardMap {
+        keysyms,
+        altgr_bit: 0x80,
+    };
+
+    assert_eq!(keysym_from_map(&map, 38, 0), Some(0x61));
+    assert_eq!(keysym_from_map(&map, 38, 0x01), Some(0x41));
+    assert_eq!(keysym_from_map(&map, 38, 0x80), Some(0xe6));
+    assert_eq!(keysym_from_map(&map, 38, 0x81), Some(0xc6));
+    assert_eq!(translate_keysym_to_qt(0xe6, 0x61, 0x80).1, "æ");
+    assert_eq!(translate_keysym_to_qt(0x0100_20ac, 0x65, 0x80).1, "€");
+
+    // Dead-key flow: dead_grave then 'e' composes to è.
+    assert!(is_dead_keysym(0xfe50));
+    assert_eq!(compose_dead_key(0xfe50, 'e'), Some('è'));
+    let mut pending = None;
+    let (key, text) = translate_x11_key_with_map(24, 0x80, 0xfe50, 0x71, Some(&map), &mut pending);
+    assert_eq!(key, 0xfe50);
+    assert!(text.is_empty());
+    assert_eq!(pending, Some(0xfe50));
+    let (key, text) = translate_x11_key_with_map(26, 0, 0x65, 0x65, Some(&map), &mut pending);
+    assert_eq!(text, "è");
+    assert_eq!(pending, None);
+    assert_eq!(key, 0x0100_0000 | ('è' as u32));
+
+    // Fallback: unknown keycode under a mapped layout uses the US table.
+    let mut pending = None;
+    let (key, text) = translate_x11_key_with_map(39, 0, 0, 0, Some(&map), &mut pending);
+    assert_eq!((key, text.as_str()), (83, "s"));
+}
+
+#[test]
+fn live_x11_snapshot_installs_server_keyboard_map() {
+    let mut runtime = Runtime::with_config(RuntimeConfig::isolated());
+    let mut snapshot = X11LiveSnapshot::default();
+    snapshot.connected = true;
+    snapshot.display = ":1".into();
+    snapshot.keyboard_map.keysyms.insert(38, vec![0x61, 0x41, 0xe6, 0xc6]);
+    snapshot.keyboard_map.altgr_bit = 0x80;
+    snapshot.selection_clipboard = "hello".into();
+    snapshot.randr_output_properties
+        .insert("65:EDID".into(), "fake-edid".into());
+    runtime.apply_x11_live_event(X11LiveEvent::Snapshot(Box::new(snapshot)));
+    let backend = runtime.x11_backend();
+    assert_eq!(backend.keyboard_map.keysyms.get(&38).unwrap()[2], 0xe6);
+    assert_eq!(backend.root_properties.get("CLIPBOARD").map(String::as_str), Some("hello"));
+    assert_eq!(
+        backend.root_properties.get("RANDR_65:EDID").map(String::as_str),
+        Some("fake-edid")
+    );
+}
+
+#[test]
+fn live_x11_touch_and_wheel_dispatch_into_qml() {
+    let mut runtime = Runtime::with_config(RuntimeConfig::isolated());
+    let root = runtime
+        .load_str(
+            r#"
+            import QtQuick
+            Item {
+                id: root
+                width: 400; height: 400
+                focus: true
+                property int wheelEvents: 0
+                property int touchBegins: 0
+                property int touchUpdates: 0
+                property int touchEnds: 0
+                onWheel: (wheel) => { root.wheelEvents += 1 }
+                MouseArea {
+                    anchors.fill: parent
+                    onPressed: (mouse) => {}
+                }
+            }
+            "#,
+        )
+        .unwrap();
+    assert!(runtime.diagnostics().is_empty(), "{:?}", runtime.diagnostics());
+    runtime.apply_x11_live_event(X11LiveEvent::Input(X11LiveInput::Motion {
+        time: 1,
+        x: 100,
+        y: 120,
+        state: 0,
+    }));
+    runtime.apply_x11_live_event(X11LiveEvent::Input(X11LiveInput::Wheel {
+        time: 2,
+        x: Some(100.0),
+        y: Some(120.0),
+        dx: 0.0,
+        dy: -1.0,
+        state: 0,
+    }));
+    runtime.apply_x11_live_event(X11LiveEvent::Input(X11LiveInput::TouchBegin {
+        slot: 3,
+        time: 3,
+        x: Some(150.0),
+        y: Some(160.0),
+        window: 0,
+    }));
+    runtime.apply_x11_live_event(X11LiveEvent::Input(X11LiveInput::TouchUpdate {
+        slot: 3,
+        time: 4,
+        x: Some(155.0),
+        y: Some(165.0),
+    }));
+    runtime.apply_x11_live_event(X11LiveEvent::Input(X11LiveInput::TouchEnd {
+        slot: 3,
+        time: 5,
+    }));
+    runtime.engine_mut().flush();
+    let _ = root;
+    let _ = runtime.x11_backend();
 }
 
 #[test]

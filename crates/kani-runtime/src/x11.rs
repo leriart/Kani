@@ -27,6 +27,13 @@ pub struct X11HeadlessScreen {
     pub primary: bool,
     /// Output refresh rate in milli-Hertz (0 when unknown).
     pub refresh_mhz: u32,
+    /// RandR CRTC rotation (0=normal orientations follow RandR encoding;
+    /// 1 = rotate_0). 0 for setup-derived screens.
+    pub rotation: u16,
+    /// RandR output id (0 for setup-derived screens).
+    pub output_id: u32,
+    /// RandR CRTC id driving this output (0 for setup-derived screens).
+    pub crtc_id: u32,
 }
 
 impl Default for X11HeadlessScreen {
@@ -40,6 +47,9 @@ impl Default for X11HeadlessScreen {
             scale: 1.0,
             primary: true,
             refresh_mhz: 60_000,
+            rotation: 1,
+            output_id: 0,
+            crtc_id: 0,
         }
     }
 }
@@ -178,6 +188,10 @@ pub enum X11HeadlessAction {
     InternAtom {
         name: String,
     },
+    /// Request clipboard/primary selection text from the live session.
+    ConvertSelection {
+        selection: String,
+    },
     UpdatePanelStack {
         panel: u64,
         window: u32,
@@ -210,6 +224,10 @@ pub struct X11HeadlessBackend {
     pub extension_status: String,
     pub actions: Vec<X11HeadlessAction>,
     pub error: String,
+    /// Server keyboard map mirrored from the live session (empty = US fallback).
+    pub keyboard_map: X11RuntimeKeyboardMap,
+    /// Pending dead-key keysym awaiting its base character.
+    pub pending_dead_key: Option<u32>,
     next_atom: u32,
     next_window: u32,
     next_panel: u64,
@@ -239,6 +257,8 @@ impl X11HeadlessBackend {
             extension_status: String::new(),
             actions: Vec::new(),
             error: String::new(),
+            keyboard_map: X11RuntimeKeyboardMap::default(),
+            pending_dead_key: None,
             next_atom: 100,
             next_window: 1,
             next_panel: 1,
@@ -757,6 +777,13 @@ pub struct X11LiveSnapshot {
     pub root_properties: BTreeMap<String, String>,
     pub extension_status: String,
     pub diagnostics: Vec<String>,
+    /// Server keyboard map (empty = deterministic US fallback).
+    pub keyboard_map: X11RuntimeKeyboardMap,
+    /// RandR output properties as `"<output_id>:<property>" -> value`.
+    pub randr_output_properties: BTreeMap<String, String>,
+    /// Selection text cached by the live session.
+    pub selection_clipboard: String,
+    pub selection_primary: String,
 }
 
 impl Default for X11LiveSnapshot {
@@ -776,18 +803,26 @@ impl Default for X11LiveSnapshot {
             root_properties: BTreeMap::new(),
             extension_status: String::new(),
             diagnostics: Vec::new(),
+            keyboard_map: X11RuntimeKeyboardMap::default(),
+            randr_output_properties: BTreeMap::new(),
+            selection_clipboard: String::new(),
+            selection_primary: String::new(),
         }
     }
 }
 
-/// Input event delivered by the live X11 reader (core or XInput2 raw).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Input event delivered by the live X11 reader (core, XI2 device or raw).
+#[derive(Debug, Clone, PartialEq)]
 pub enum X11LiveInput {
     Key {
         keycode: u8,
         time: u32,
         state: u16,
         pressed: bool,
+        /// Server keysym resolved under `state` (0 = unknown).
+        keysym: u32,
+        /// Unmodified keysym (0 = unknown).
+        base_keysym: u32,
     },
     Button {
         button: u8,
@@ -807,19 +842,230 @@ pub enum X11LiveInput {
         keycode: u8,
         time: u32,
         pressed: bool,
+        state: u16,
     },
     RawButton {
         button: u8,
         time: u32,
         pressed: bool,
+        x: Option<f64>,
+        y: Option<f64>,
+        state: u16,
     },
     RawMotion {
         time: u32,
+        x: Option<f64>,
+        y: Option<f64>,
+        state: u16,
+    },
+    TouchBegin {
+        slot: u32,
+        time: u32,
+        x: Option<f64>,
+        y: Option<f64>,
+        window: u32,
+    },
+    TouchUpdate {
+        slot: u32,
+        time: u32,
+        x: Option<f64>,
+        y: Option<f64>,
+    },
+    TouchEnd {
+        slot: u32,
+        time: u32,
+    },
+    Wheel {
+        time: u32,
+        x: Option<f64>,
+        y: Option<f64>,
+        dx: f64,
+        dy: f64,
+        state: u16,
     },
     Focus {
         window: u32,
         focused: bool,
     },
+}
+
+/// Server keyboard mapping mirrored into the runtime from the live session.
+/// Levels are per-keycode keysyms from `GetKeyboardMapping`; `None` means
+/// the deterministic US fallback is in use.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct X11RuntimeKeyboardMap {
+    pub keysyms: BTreeMap<u8, Vec<u32>>,
+    /// X11 state bit selecting level 2 (AltGr), typically bit 7 (Mod5).
+    pub altgr_bit: u16,
+}
+
+/// Convert an X11 keysym to a Qt key code + text using the server keysym.
+/// Returns `(qt_key, text)`; text is empty for non-printable keysyms.
+pub fn translate_keysym_to_qt(keysym: u32, base_keysym: u32, state: u16) -> (u32, String) {
+    // Non-printable / special keys first (mirrors host qt_key_from_keysym).
+    let special = match keysym {
+        0xff1b => Some(0x0100_0000), // Escape
+        0xff09 => Some(0x0100_0001), // Tab
+        0xff08 => Some(0x0100_0003), // BackSpace
+        0xff0d | 0xff8d => Some(0x0100_0004), // Return / KP_Enter
+        0xffff | 0xff9f => Some(0x0100_0007), // Delete / KP_Delete
+        0xff63 => Some(0x0100_0006), // Insert
+        0xff50 => Some(0x0100_0010), // Home
+        0xff57 => Some(0x0100_0011), // End
+        0xff51 => Some(0x0100_0012), // Left
+        0xff52 => Some(0x0100_0013), // Up
+        0xff53 => Some(0x0100_0014), // Right
+        0xff54 => Some(0x0100_0015), // Down
+        0xff55 => Some(0x0100_0016), // Page_Up
+        0xff56 => Some(0x0100_0017), // Page_Down
+        0xffbe => Some(0x0100_0030), // F1
+        0xffbf => Some(0x0100_0031),
+        0xffc0 => Some(0x0100_0032),
+        0xffc1 => Some(0x0100_0033),
+        0xffc2 => Some(0x0100_0034),
+        0xffc3 => Some(0x0100_0035),
+        0xffc4 => Some(0x0100_0036),
+        0xffc5 => Some(0x0100_0037),
+        0xffc6 => Some(0x0100_0038),
+        0xffc7 => Some(0x0100_0039),
+        0xffc8 => Some(0x0100_003a),
+        0xffc9 => Some(0x0100_003b),
+        _ => None,
+    };
+    if let Some(code) = special {
+        return (code, String::new());
+    }
+    if let Some(ch) = keysym_to_char(keysym) {
+        let text = if state & 0x0004 != 0 && (0x61..=0x7a).contains(&(ch as u32)) {
+            String::new()
+        } else {
+            ch.to_string()
+        };
+        let key = if ch.is_ascii_alphabetic() {
+            ch.to_ascii_uppercase() as u32
+        } else if (ch as u32) < 128 {
+            ch as u32
+        } else if base_keysym != 0
+            && keysym_to_char(base_keysym).is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            keysym_to_char(base_keysym).unwrap().to_ascii_uppercase() as u32
+        } else {
+            0x0100_0000 | (ch as u32)
+        };
+        return (key, text);
+    }
+    // Dead keys and other non-printable keysyms: use the raw keysym as the
+    // Qt key; text is produced by the compose state machine when the
+    // sequence completes.
+    (keysym, String::new())
+}
+
+/// Convert an X11 keysym to a Unicode scalar (Latin-1 + Unicode keysyms +
+/// keypad digits), mirroring `kani_wayland::Keysym::to_char`.
+pub fn keysym_to_char(keysym: u32) -> Option<char> {
+    if keysym == 0 {
+        return None;
+    }
+    if (0x20..=0x7e).contains(&keysym) || (0xa0..=0xff).contains(&keysym) {
+        return char::from_u32(keysym);
+    }
+    if (0x0100_0000..=0x0110_ffff).contains(&keysym) {
+        return char::from_u32(keysym & 0x00ff_ffff);
+    }
+    match keysym {
+        0xffb0 => Some('0'),
+        0xffb1 => Some('1'),
+        0xffb2 => Some('2'),
+        0xffb3 => Some('3'),
+        0xffb4 => Some('4'),
+        0xffb5 => Some('5'),
+        0xffb6 => Some('6'),
+        0xffb7 => Some('7'),
+        0xffb8 => Some('8'),
+        0xffb9 => Some('9'),
+        0xffae => Some('.'),
+        0xffab => Some('+'),
+        0xffad => Some('-'),
+        0xffaa => Some('*'),
+        0xffaf => Some('/'),
+        _ => None,
+    }
+}
+
+/// Resolve a server keysym under an X11 state mask from the runtime mirror.
+/// Mirrors `X11KeyboardMap` level selection (shift/altgr/caps).
+pub fn keysym_from_map(map: &X11RuntimeKeyboardMap, keycode: u8, state: u16) -> Option<u32> {
+    let levels = map.keysyms.get(&keycode)?;
+    if levels.is_empty() {
+        return None;
+    }
+    let altgr = map.altgr_bit != 0 && state & map.altgr_bit != 0;
+    let shifted = state & 0x0001 != 0;
+    let locked = state & 0x0002 != 0;
+    let base = levels.first().copied().unwrap_or(0);
+    let is_alpha = matches!(base, 0x41..=0x5a | 0x61..=0x7a)
+        || (0xa0..=0xff).contains(&base);
+    let use_shift = if is_alpha { shifted ^ locked } else { shifted };
+    let index = match (altgr, use_shift) {
+        (true, true) => 3.min(levels.len().saturating_sub(1)),
+        (true, false) => 2.min(levels.len().saturating_sub(1)),
+        (false, true) => 1.min(levels.len().saturating_sub(1)),
+        (false, false) => 0,
+    };
+    let sym = levels.get(index).copied().unwrap_or(base);
+    if sym != 0 {
+        Some(sym)
+    } else {
+        None
+    }
+}
+
+/// Dead-key composition: given a dead keysym and a base character, produce
+/// the composed character when one exists (covers the common Latin accents
+/// produced by server keymaps with `dead_*` keysyms).
+pub fn compose_dead_key(dead: u32, ch: char) -> Option<char> {
+    let lower = ch.to_ascii_lowercase();
+    let composed = match (dead, lower) {
+        (0xfe50, 'a') => 'à', (0xfe50, 'e') => 'è', (0xfe50, 'i') => 'ì',
+        (0xfe50, 'o') => 'ò', (0xfe50, 'u') => 'ù', (0xfe50, '`') => '`',
+        (0xfe50, 'A') => 'À', (0xfe50, 'E') => 'È', (0xfe50, 'I') => 'Ì',
+        (0xfe50, 'O') => 'Ò', (0xfe50, 'U') => 'Ù',
+        (0xfe51, 'a') => 'á', (0xfe51, 'e') => 'é', (0xfe51, 'i') => 'í',
+        (0xfe51, 'o') => 'ó', (0xfe51, 'u') => 'ú', (0xfe51, 'y') => 'ý',
+        (0xfe51, 'A') => 'Á', (0xfe51, 'E') => 'É', (0xfe51, 'I') => 'Í',
+        (0xfe51, 'O') => 'Ó', (0xfe51, 'U') => 'Ú', (0xfe51, 'Y') => 'Ý',
+        (0xfe52, 'a') => 'â', (0xfe52, 'e') => 'ê', (0xfe52, 'i') => 'î',
+        (0xfe52, 'o') => 'ô', (0xfe52, 'u') => 'û',
+        (0xfe52, 'A') => 'Â', (0xfe52, 'E') => 'Ê', (0xfe52, 'I') => 'Î',
+        (0xfe52, 'O') => 'Ô', (0xfe52, 'U') => 'Û',
+        (0xfe53, 'a') => 'ã', (0xfe53, 'n') => 'ñ', (0xfe53, 'o') => 'õ',
+        (0xfe53, 'A') => 'Ã', (0xfe53, 'N') => 'Ñ', (0xfe53, 'O') => 'Õ',
+        (0xfe57, 'a') => 'ä', (0xfe57, 'e') => 'ë', (0xfe57, 'i') => 'ï',
+        (0xfe57, 'o') => 'ö', (0xfe57, 'u') => 'ü', (0xfe57, 'y') => 'ÿ',
+        (0xfe57, 'A') => 'Ä', (0xfe57, 'E') => 'Ë', (0xfe57, 'I') => 'Ï',
+        (0xfe57, 'O') => 'Ö', (0xfe57, 'U') => 'Ü',
+        (0xfe58, 'a') => 'å', (0xfe58, 'A') => 'Å',
+        (0xfe5b, 'c') => 'ç', (0xfe5b, 'C') => 'Ç',
+        (0xfe56, 'b') => 'ḃ', (0xfe56, 'd') => 'ḋ', (0xfe56, 'n') => 'ṅ',
+        (0xfe56, 's') => 'ṡ', (0xfe56, 't') => 'ṫ', (0xfe56, 'x') => 'ẋ',
+        (0xfe56, 'B') => 'Ḃ', (0xfe56, 'D') => 'Ḋ', (0xfe56, 'N') => 'Ṅ',
+        (0xfe56, 'S') => 'Ṡ', (0xfe56, 'T') => 'Ṫ', (0xfe56, 'X') => 'Ẋ',
+        (0xfe55, 'a') => 'ă', (0xfe55, 'g') => 'ğ', (0xfe55, 'G') => 'Ğ',
+        (0xfe55, 'A') => 'Ă',
+        (0xfe59, 'o') => 'ő', (0xfe59, 'u') => 'ű', (0xfe59, 'O') => 'Ő',
+        (0xfe59, 'U') => 'Ű',
+        (0xfe5a, 'c') => 'č', (0xfe5a, 'n') => 'ň', (0xfe5a, 'r') => 'ř',
+        (0xfe5a, 's') => 'š', (0xfe5a, 'z') => 'ž', (0xfe5a, 't') => 'ť',
+        (0xfe5a, 'C') => 'Č', (0xfe5a, 'N') => 'Ň', (0xfe5a, 'R') => 'Ř',
+        (0xfe5a, 'S') => 'Š', (0xfe5a, 'Z') => 'Ž', (0xfe5a, 'T') => 'Ť',
+        _ => return None,
+    };
+    Some(composed)
+}
+
+/// Whether a keysym starts a dead-key/compose sequence.
+pub fn is_dead_keysym(keysym: u32) -> bool {
+    (0xfe50..=0xfe93).contains(&keysym) || keysym == 0xff20 // dead_* / Multi_key
 }
 
 /// Events sent from a live X11 worker thread to the runtime.
@@ -847,6 +1093,55 @@ pub fn x11_modifier_mask(state: u16) -> InputModifiers {
         mask = mask | InputModifiers::META;
     }
     mask
+}
+
+/// Translate a keycode to `(Qt key, text)` preferring the server keymap.
+/// `map` may be empty (fallback); `keysym`/`base_keysym` are the per-event
+/// server values when known (0 = unknown, fall back to the map/US table).
+/// Dead-key composition is applied via `pending_dead` when provided.
+pub fn translate_x11_key_with_map(
+    keycode: u8,
+    state: u16,
+    keysym: u32,
+    base_keysym: u32,
+    map: Option<&X11RuntimeKeyboardMap>,
+    pending_dead: &mut Option<u32>,
+) -> (u32, String) {
+    let ctrl = state & 0x0004 != 0;
+    let (sym, base) = if keysym != 0 {
+        (keysym, if base_keysym != 0 { base_keysym } else { keysym })
+    } else if let Some(map) = map.filter(|m| !m.keysyms.is_empty()) {
+        match keysym_from_map(map, keycode, state) {
+            Some(sym) => (sym, map.keysyms.get(&keycode).and_then(|l| l.first().copied()).unwrap_or(sym)),
+            None => return translate_x11_key(keycode, state),
+        }
+    } else {
+        return translate_x11_key(keycode, state);
+    };
+    if is_dead_keysym(sym) {
+        *pending_dead = Some(sym);
+        return (sym, String::new());
+    }
+    if let Some(dead) = pending_dead.take() {
+        if let Some(ch) = keysym_to_char(sym) {
+            if let Some(composed) = compose_dead_key(dead, ch) {
+                let text = if ctrl { String::new() } else { composed.to_string() };
+                let key = if composed.is_ascii_alphabetic() {
+                    composed.to_ascii_uppercase() as u32
+                } else {
+                    0x0100_0000 | (composed as u32)
+                };
+                return (key, text);
+            }
+            // No composition: the dead key is dropped and the character
+            // passes through (matches Xlib dead-key fallback loosely).
+        }
+    }
+    let (key, mut text) = translate_keysym_to_qt(sym, base, state);
+    if ctrl && !text.is_empty() && text.chars().all(|c| c.is_ascii_alphabetic()) {
+        text.clear();
+    }
+    (key, text)
 }
 
 /// Built-in US-layout X11 keycode translation to `(Qt key code, text)`.

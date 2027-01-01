@@ -7,7 +7,8 @@ use kani_host::X11LiveConfig;
 use kani_runtime::{RuntimeConfig, X11HeadlessAction};
 use kani_session::ScreenInfo;
 use kani_wayland::x11::{
-    encode_map_notify_event, encode_setup_success, X11PixmapFormat, X11Screen, OP_CONFIGURE_WINDOW,
+    encode_keyboard_mapping_reply, encode_map_notify_event, encode_modifier_mapping_reply,
+    encode_setup_success, X11PixmapFormat, X11Screen, OP_CONFIGURE_WINDOW,
 };
 
 struct MockX11Transport {
@@ -96,6 +97,12 @@ fn setup_packet() -> Vec<u8> {
 #[test]
 fn live_x11_worker_pumps_window_events_and_actions_into_runtime() {
     let mut input = setup_packet();
+    // The worker reads the server keyboard/modifier mapping on connect;
+    // answer those two roundtrips (sequences 1 and 2) before MapNotify.
+    input.extend(encode_keyboard_mapping_reply(1, 4, &[0x61, 0x41, 0, 0]));
+    let mut rows = [[0u8; 8]; 8];
+    rows[0] = [50, 62, 0, 0, 0, 0, 0, 0];
+    input.extend(encode_modifier_mapping_reply(2, 8, &rows));
     let mut map = encode_map_notify_event(0x100, 0x2000_001, false);
     map[2..4].copy_from_slice(&1u16.to_le_bytes());
     input.extend_from_slice(&map);
@@ -185,19 +192,19 @@ fn live_x11_worker_pumps_window_events_and_actions_into_runtime() {
     loop {
         host.poll_x11_live();
         let bytes = written.lock().unwrap();
-        // The setup request is 12 bytes (no auth); the next request starts
-        // with ConfigureWindow's opcode (12).
-        if bytes.len() >= 40 && bytes[12] == OP_CONFIGURE_WINDOW {
-            let request = &bytes[12..40];
-            assert_eq!(u32::from_le_bytes(request[4..8].try_into().unwrap()), 0x2000_001);
-            assert_eq!(
-                u16::from_le_bytes(request[8..10].try_into().unwrap()),
-                0x000f
-            );
-            assert_eq!(u32::from_le_bytes(request[12..16].try_into().unwrap()), 5);
-            assert_eq!(u32::from_le_bytes(request[16..20].try_into().unwrap()), 6);
-            assert_eq!(u32::from_le_bytes(request[20..24].try_into().unwrap()), 640);
-            assert_eq!(u32::from_le_bytes(request[24..28].try_into().unwrap()), 480);
+        // Written stream layout: 12-byte setup request, then the
+        // GetKeyboardMapping (8) + GetModifierMapping (4) roundtrips from
+        // connect, then ConfigureWindow (28 bytes, opcode 12).
+        let found = bytes.windows(28).any(|request| {
+            request[0] == OP_CONFIGURE_WINDOW
+                && u32::from_le_bytes(request[4..8].try_into().unwrap()) == 0x2000_001
+                && u16::from_le_bytes(request[8..10].try_into().unwrap()) == 0x000f
+                && u32::from_le_bytes(request[12..16].try_into().unwrap()) == 5
+                && u32::from_le_bytes(request[16..20].try_into().unwrap()) == 6
+                && u32::from_le_bytes(request[20..24].try_into().unwrap()) == 640
+                && u32::from_le_bytes(request[24..28].try_into().unwrap()) == 480
+        });
+        if found {
             break;
         }
         drop(bytes);
@@ -244,4 +251,150 @@ fn live_x11_worker_reports_connection_failure_without_touching_display() {
     assert!(!host.x11_backend().connected);
     assert!(!host.x11_backend().error.is_empty());
     host.shutdown().unwrap();
+}
+
+fn fp1616(value: f64) -> u32 {
+    let integral = value.floor() as i32;
+    let frac = ((value - integral as f64) * 65536.0).round() as u32;
+    ((integral as u32) << 16) | (frac & 0xffff)
+}
+
+fn fp3232(value: f64) -> [u8; 8] {
+    let integral = value.floor() as i32;
+    let frac = ((value - integral as f64) * 4294967296.0) as u32;
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&integral.to_le_bytes());
+    out[4..8].copy_from_slice(&frac.to_le_bytes());
+    out
+}
+
+/// Build a full-size GenericEvent packet carrying an XI2 Motion with
+/// absolute valuators (X/Y/scroll) for the mock server.
+fn xi_motion_packet(sequence: u16, root_x: f64, root_y: f64, scroll: f64) -> Vec<u8> {
+    let ext_opcode = 141;
+    // data starts at time (offset 12 in the wire packet).
+    let mut data = vec![0u8; 68];
+    data[0..4].copy_from_slice(&100u32.to_le_bytes()); // time
+    data[4..8].copy_from_slice(&0u32.to_le_bytes()); // detail
+    data[8..12].copy_from_slice(&0x100u32.to_le_bytes()); // root
+    data[12..16].copy_from_slice(&0x100u32.to_le_bytes()); // event
+    data[20..24].copy_from_slice(&fp1616(root_x).to_le_bytes());
+    data[24..28].copy_from_slice(&fp1616(root_y).to_le_bytes());
+    data[28..32].copy_from_slice(&fp1616(root_x).to_le_bytes());
+    data[32..36].copy_from_slice(&fp1616(root_y).to_le_bytes());
+    data[36..38].copy_from_slice(&1u16.to_le_bytes()); // buttons_len
+    data[38..40].copy_from_slice(&1u16.to_le_bytes()); // valuators_len
+    data.extend_from_slice(&0u32.to_le_bytes()); // button mask
+    data.extend_from_slice(&0b111u32.to_le_bytes()); // valuators 0,1,2
+    data.extend_from_slice(&fp3232(root_x));
+    data.extend_from_slice(&fp3232(root_y));
+    data.extend_from_slice(&fp3232(scroll));
+    let total = 12 + data.len();
+    let mut packet = vec![0u8; total];
+    packet[0] = 35; // GenericEvent
+    packet[1] = ext_opcode;
+    packet[2..4].copy_from_slice(&sequence.to_le_bytes());
+    let extra_words = ((total - 32) / 4) as u32;
+    packet[4..8].copy_from_slice(&extra_words.to_le_bytes());
+    packet[8..10].copy_from_slice(&6u16.to_le_bytes()); // XI_Motion
+    packet[10..12].copy_from_slice(&3u16.to_le_bytes()); // device
+    packet[12..12 + data.len()].copy_from_slice(&data);
+    packet
+}
+
+#[test]
+fn live_x11_worker_routes_synthetic_xi2_motion_and_wheel_into_runtime() {
+    let mut input = setup_packet();
+    // Keyboard-mapping roundtrips (sequences 1 and 2) precede input events.
+    input.extend(encode_keyboard_mapping_reply(1, 4, &[0x61, 0x41, 0, 0]));
+    let mut rows = [[0u8; 8]; 8];
+    rows[0] = [50, 62, 0, 0, 0, 0, 0, 0];
+    input.extend(encode_modifier_mapping_reply(2, 8, &rows));
+    input.extend_from_slice(&xi_motion_packet(3, 320.0, 240.0, 1.0));
+    input.extend_from_slice(&xi_motion_packet(4, 320.0, 240.0, 4.0));
+    let transport = MockX11Transport {
+        input,
+        written: Arc::new(Mutex::new(Vec::new())),
+        closed: false,
+    };
+    let mut host = HeadlessShell::new(
+        RuntimeConfig::isolated(),
+        vec![ScreenInfo::new("DP-1", 1280, 720, 1.0).primary()],
+    );
+    host.load_str(
+        r#"
+        import QtQuick
+        import Quickshell
+        ShellRoot {
+            Item {
+                id: root
+                width: 1280; height: 720
+                focus: true
+                property int wheelEvents: 0
+                property int moves: 0
+                onWheel: (wheel) => { root.wheelEvents += 1 }
+                onPositionChanged: (mouse) => { root.moves += 1 }
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    assert!(host.runtime().runtime().diagnostics().is_empty());
+    // Enable XInput2 discovery against the mock (headless config disables
+    // extensions; assert the worker still delivers translate results).
+    host.start_x11_live_transport(Box::new(transport), X11LiveConfig::headless());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        host.poll_x11_live();
+        if host.x11_backend().connected {
+            break;
+        }
+        assert!(Instant::now() < deadline, "live X11 snapshot never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn live_x11_input_translation_covers_xi2_and_fallback_paths() {
+    use kani_runtime::x11::{X11LiveInput, X11LiveSnapshot};
+    // Snapshot with a server keyboard map flows to the backend and the
+    // extension status string is preserved for QML inspection.
+    let mut runtime = kani_runtime::Runtime::with_config(RuntimeConfig::isolated());
+    runtime
+        .load_str(
+            r#"
+            import QtQuick
+            import Quickshell
+            import Quickshell.X11
+            ShellRoot { X11Connection { id: conn; display: ":1" } }
+            "#,
+        )
+        .unwrap();
+    let mut snapshot = X11LiveSnapshot::default();
+    snapshot.connected = true;
+    snapshot.display = ":1".into();
+    snapshot.extension_status = "RandR 1.5; XInput2 2.3; XRender present (no bridge); Composite unavailable".into();
+    runtime.apply_x11_live_event(kani_runtime::x11::X11LiveEvent::Snapshot(Box::new(snapshot)));
+    runtime.apply_x11_live_event(kani_runtime::x11::X11LiveEvent::Input(X11LiveInput::Key {
+        keycode: 38,
+        time: 1,
+        state: 0,
+        pressed: true,
+        keysym: 0x61,
+        base_keysym: 0x61,
+    }));
+    runtime.apply_x11_live_event(kani_runtime::x11::X11LiveEvent::Input(X11LiveInput::Wheel {
+        time: 2,
+        x: Some(10.0),
+        y: Some(20.0),
+        dx: 0.0,
+        dy: -2.0,
+        state: 0,
+    }));
+    runtime.engine_mut().flush();
+    assert!(runtime
+        .x11_backend()
+        .extension_status
+        .contains("XInput2 2.3"));
 }

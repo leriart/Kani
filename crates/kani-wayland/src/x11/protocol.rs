@@ -35,6 +35,8 @@ pub const OP_CONVERT_SELECTION: u8 = 24;
 pub const OP_SEND_EVENT: u8 = 25;
 pub const OP_GET_INPUT_FOCUS: u8 = 43;
 pub const OP_QUERY_EXTENSION: u8 = 98;
+pub const OP_GET_KEYBOARD_MAPPING: u8 = 101;
+pub const OP_GET_MODIFIER_MAPPING: u8 = 119;
 
 // CreateWindow classes.
 pub const WINDOW_CLASS_COPY_FROM_PARENT: u16 = 0;
@@ -107,6 +109,9 @@ pub const SEND_EVENT_MASK_FOCUS_CHANGE: u32 = 0x0020_0000;
 pub const SEND_EVENT_MASK_PROPERTY_CHANGE: u32 = 0x0040_0000;
 
 // Event codes.
+pub const EVENT_SELECTION_CLEAR: u8 = 29;
+pub const EVENT_SELECTION_REQUEST: u8 = 30;
+pub const EVENT_SELECTION_NOTIFY: u8 = 31;
 pub const EVENT_KEY_PRESS: u8 = 2;
 pub const EVENT_KEY_RELEASE: u8 = 3;
 pub const EVENT_BUTTON_PRESS: u8 = 4;
@@ -1096,6 +1101,105 @@ impl GetInputFocus {
     }
 }
 
+/// `GetKeyboardMapping` request (opcode 101).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GetKeyboardMapping {
+    pub first_keycode: u8,
+    pub count: u8,
+}
+
+impl GetKeyboardMapping {
+    pub fn new(first_keycode: u8, count: u8) -> Self {
+        Self {
+            first_keycode,
+            count,
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, X11Error> {
+        finish_request(&mut vec![OP_GET_KEYBOARD_MAPPING, self.first_keycode, 2, 0, self.count, 0, 0, 0])
+    }
+}
+
+/// `GetModifierMapping` request (opcode 118).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GetModifierMapping;
+
+impl GetModifierMapping {
+    pub fn encode(&self) -> Result<Vec<u8>, X11Error> {
+        finish_request(&mut vec![OP_GET_MODIFIER_MAPPING, 0, 0, 0])
+    }
+}
+
+/// Decoded `GetKeyboardMapping` reply: `keysyms_per_keycode` keysyms per
+/// keycode, starting at `first_keycode`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyboardMappingReply {
+    pub keysyms_per_keycode: u8,
+    pub keysyms: Vec<u32>,
+}
+
+pub fn parse_keyboard_mapping_reply(
+    packet: &[u8],
+    _first_keycode: u8,
+    count: u8,
+) -> Result<KeyboardMappingReply, X11Error> {
+    check_reply_packet(packet, 32)?;
+    let keysyms_per_keycode = packet[1];
+    let expected = (keysyms_per_keycode as usize)
+        .checked_mul(count as usize)
+        .ok_or_else(|| X11Error::InvalidProtocol("keyboard mapping length overflow".into()))?;
+    if expected > 1_000_000 {
+        return Err(X11Error::InvalidProtocol(
+            "keyboard mapping reply too large".into(),
+        ));
+    }
+    // Reply: 24 bytes unused after the 8-byte header, then the keysym list.
+    let mut c = Cursor::new(&packet[8..]);
+    c.skip(24)?;
+    let mut keysyms = Vec::with_capacity(expected);
+    for _ in 0..expected {
+        keysyms.push(c.u32_le()?);
+    }
+    Ok(KeyboardMappingReply {
+        keysyms_per_keycode,
+        keysyms,
+    })
+}
+
+/// Decoded `GetModifierMapping` reply: 8 modifier slots (Shift, Lock,
+/// Control, Mod1..Mod5), `keycodes_per_modifier` keycodes each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModifierMappingReply {
+    pub keycodes_per_modifier: u8,
+    /// `keycodes[modifier_row][index]`; row 0=Shift, 1=Lock, 2=Control,
+    /// 3=Mod1, 4=Mod2, 5=Mod3, 6=Mod4, 7=Mod5.
+    pub rows: [[u8; 8]; 8],
+}
+
+pub fn parse_modifier_mapping_reply(packet: &[u8]) -> Result<ModifierMappingReply, X11Error> {
+    check_reply_packet(packet, 32)?;
+    let keycodes_per_modifier = packet[1];
+    if keycodes_per_modifier > 64 {
+        return Err(X11Error::InvalidProtocol(
+            "modifier mapping keycodes_per_modifier out of bounds".into(),
+        ));
+    }
+    let mut rows = [[0u8; 8]; 8];
+    // Reply: 24 bytes unused after the 8-byte header, then 8n keycodes.
+    let mut c = Cursor::new(&packet[8..]);
+    c.skip(24)?;
+    for row in rows.iter_mut() {
+        for slot in row.iter_mut() {
+            *slot = c.u8()?;
+        }
+    }
+    Ok(ModifierMappingReply {
+        keycodes_per_modifier,
+        rows,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Reply decoders
 // ---------------------------------------------------------------------------
@@ -1411,6 +1515,26 @@ pub enum X11Event {
         request: u8,
         first_keycode: u8,
         count: u8,
+    },
+    SelectionClear {
+        owner: Window,
+        selection: Atom,
+        time: u32,
+    },
+    SelectionRequest {
+        owner: Window,
+        requestor: Window,
+        selection: Atom,
+        target: Atom,
+        property: Atom,
+        time: u32,
+    },
+    SelectionNotify {
+        requestor: Window,
+        selection: Atom,
+        target: Atom,
+        property: Atom,
+        time: u32,
     },
     /// X11 GenericEvent (type 35), used by XInput2 raw input.
     GenericEvent {
@@ -1902,6 +2026,46 @@ fn decode_event(code: u8, detail: u8, sequence: u16, p: &[u8]) -> Result<X11Even
             first_keycode: c.u8()?,
             count: c.u8()?,
         },
+        EVENT_SELECTION_CLEAR => {
+            let time = c.u32_le()?;
+            let owner = c.u32_le()?;
+            let selection = c.u32_le()?;
+            X11Event::SelectionClear {
+                owner,
+                selection,
+                time,
+            }
+        }
+        EVENT_SELECTION_REQUEST => {
+            let time = c.u32_le()?;
+            let owner = c.u32_le()?;
+            let requestor = c.u32_le()?;
+            let selection = c.u32_le()?;
+            let target = c.u32_le()?;
+            let property = c.u32_le()?;
+            X11Event::SelectionRequest {
+                owner,
+                requestor,
+                selection,
+                target,
+                property,
+                time,
+            }
+        }
+        EVENT_SELECTION_NOTIFY => {
+            let time = c.u32_le()?;
+            let requestor = c.u32_le()?;
+            let selection = c.u32_le()?;
+            let target = c.u32_le()?;
+            let property = c.u32_le()?;
+            X11Event::SelectionNotify {
+                requestor,
+                selection,
+                target,
+                property,
+                time,
+            }
+        }
         35 => {
             // GenericEvent: bytes 0..4 are the generic length field, then
             // evtype/device-id at payload offsets 4 and 6 (wire bytes 8..12).
@@ -2251,6 +2415,85 @@ pub fn encode_get_property_reply(
     packet[12..16].copy_from_slice(&bytes_after.to_le_bytes());
     packet[16..20].copy_from_slice(&value_len.to_le_bytes());
     packet[32..32 + value.len()].copy_from_slice(value);
+    packet
+}
+
+/// Encode a `GetKeyboardMapping` reply (mock servers/tests).
+pub fn encode_keyboard_mapping_reply(
+    sequence: u16,
+    keysyms_per_keycode: u8,
+    keysyms: &[u32],
+) -> Vec<u8> {
+    let padded = keysyms.len() * 4;
+    let mut packet = vec![0u8; 32 + padded];
+    packet[0] = REPLY_PACKET;
+    packet[1] = keysyms_per_keycode;
+    // Modifier-mapping replies reuse the same slot for keycodes-per-modifier;
+    // this encoder is only for keyboard mappings.
+    packet[2..4].copy_from_slice(&sequence.to_le_bytes());
+    packet[4..8].copy_from_slice(&((padded / 4) as u32).to_le_bytes());
+    for (index, sym) in keysyms.iter().enumerate() {
+        let offset = 32 + index * 4;
+        packet[offset..offset + 4].copy_from_slice(&sym.to_le_bytes());
+    }
+    packet
+}
+
+/// Encode a `GetModifierMapping` reply (mock servers/tests).
+pub fn encode_modifier_mapping_reply(
+    sequence: u16,
+    keycodes_per_modifier: u8,
+    rows: &[[u8; 8]; 8],
+) -> Vec<u8> {
+    let padded = 64usize;
+    let mut packet = vec![0u8; 32 + padded];
+    packet[0] = REPLY_PACKET;
+    packet[1] = keycodes_per_modifier;
+    packet[2..4].copy_from_slice(&sequence.to_le_bytes());
+    packet[4..8].copy_from_slice(&((padded / 4) as u32).to_le_bytes());
+    for (row_index, row) in rows.iter().enumerate() {
+        for (slot, code) in row.iter().enumerate() {
+            packet[32 + row_index * 8 + slot] = *code;
+        }
+    }
+    packet
+}
+
+/// Encode a SelectionNotify event (mock servers/tests).
+pub fn encode_selection_notify_event(
+    requestor: Window,
+    selection: Atom,
+    target: Atom,
+    property: Atom,
+    time: u32,
+) -> [u8; 32] {
+    let mut packet = [0u8; 32];
+    packet[0] = EVENT_SELECTION_NOTIFY;
+    set_u32(&mut packet, 4, time);
+    set_u32(&mut packet, 8, requestor);
+    set_u32(&mut packet, 12, selection);
+    set_u32(&mut packet, 16, target);
+    set_u32(&mut packet, 20, property);
+    packet
+}
+
+/// Encode a SelectionRequest event (mock servers/tests).
+pub fn encode_selection_request_event(
+    owner: Window,
+    requestor: Window,
+    selection: Atom,
+    target: Atom,
+    property: Atom,
+    time: u32,
+) -> [u8; 32] {
+    let mut packet = [0u8; 32];
+    packet[0] = EVENT_SELECTION_REQUEST;
+    set_u32(&mut packet, 4, time);
+    set_u32(&mut packet, 8, owner);
+    set_u32(&mut packet, 12, requestor);
+    set_u32(&mut packet, 16, selection);
+    set_u32(&mut packet, 20, target);
+    set_u32(&mut packet, 24, property);
     packet
 }
 

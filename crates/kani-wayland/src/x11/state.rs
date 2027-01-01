@@ -91,7 +91,7 @@ impl X11Geometry {
 }
 
 /// Screen output derived from the setup screen list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct X11Output {
     pub index: usize,
     pub name: String,
@@ -103,6 +103,10 @@ pub struct X11Output {
     pub visual: VisualId,
     pub primary: bool,
     pub refresh_mhz: u32,
+    /// RandR output id (0 for setup-derived fallback outputs).
+    pub output_id: u32,
+    pub crtc_id: u32,
+    pub rotation: u16,
 }
 
 /// Atom name/id cache with both directions.
@@ -231,6 +235,10 @@ pub struct X11KeyEvent {
     pub window: Window,
     pub state: u16,
     pub pressed: bool,
+    /// Server keysym resolved under `state` (0 when unknown).
+    pub keysym: u32,
+    /// Unmodified keysym for the keycode (0 when unknown).
+    pub base_keysym: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,7 +253,7 @@ pub struct X11PointerEvent {
     pub state: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum X11InputEvent {
     KeyPress(X11KeyEvent),
     KeyRelease(X11KeyEvent),
@@ -256,13 +264,134 @@ pub enum X11InputEvent {
     FocusOut { window: Window },
     Enter { window: Window, x: i16, y: i16 },
     Leave { window: Window },
-    RawKey { keycode: u8, time: u32, pressed: bool },
-    RawButton { button: u8, time: u32, pressed: bool },
-    RawMotion { time: u32 },
+    RawKey { keycode: u8, time: u32, pressed: bool, state: u16 },
+    RawButton { button: u8, time: u32, pressed: bool, x: Option<f64>, y: Option<f64>, state: u16 },
+    RawMotion { time: u32, x: Option<f64>, y: Option<f64>, state: u16 },
+    TouchBegin { slot: u32, time: u32, x: Option<f64>, y: Option<f64>, window: Window },
+    TouchUpdate { slot: u32, time: u32, x: Option<f64>, y: Option<f64> },
+    TouchEnd { slot: u32, time: u32 },
+    Wheel { time: u32, x: Option<f64>, y: Option<f64>, dx: f64, dy: f64, state: u16 },
+}
+
+/// Server keyboard mapping parsed from `GetKeyboardMapping` /
+/// `GetModifierMapping`.  Levels are stored per X11 keycode (the server's
+/// evdev+8 numbering); translation picks shift/altgr/caps-aware entries and
+/// falls back to the deterministic US table when a keycode is absent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct X11KeyboardMap {
+    /// keycode -> keysyms by level (0=unmodified, 1=shift, 2=altgr,
+    /// 3=shift+altgr, ...).
+    pub keysyms: BTreeMap<u8, Vec<u32>>,
+    /// modifier row (0=Shift, 1=Lock, 2=Control, 3=Mod1, 4=Mod2, 5=Mod3,
+    /// 6=Mod4, 7=Mod5) -> keycodes bound to that modifier.
+    pub modifier_rows: [[u8; 8]; 8],
+    /// Bitmask of X11 state bits (Shift=0x1, Lock=0x2, Control=0x4,
+    /// Mod1=0x8, Mod2=0x10, Mod3=0x20, Mod4=0x40, Mod5=0x80) that selects
+    /// level 2 (AltGr) instead of level 1 shift.  Defaults to Mod5.
+    pub altgr_mask: u16,
+    /// Bitmask that selects level 3/4 when != 0 (defaults to Mod3).
+    pub level3_mask: u16,
+}
+
+impl X11KeyboardMap {
+    pub fn new() -> Self {
+        Self {
+            keysyms: BTreeMap::new(),
+            modifier_rows: [[0; 8]; 8],
+            altgr_mask: 0x80,
+            level3_mask: 0x20,
+        }
+    }
+
+    pub fn from_replies(
+        first_keycode: u8,
+        keyboard: &KeyboardMappingReply,
+        modifiers: &ModifierMappingReply,
+    ) -> Self {
+        let mut map = Self::new();
+        let per = keyboard.keysyms_per_keycode as usize;
+        if per > 0 {
+            for index in 0..keyboard.keysyms.len() / per {
+                let Some(code) = first_keycode.checked_add(index as u8) else {
+                    continue;
+                };
+                let start = index * per;
+                let slice = &keyboard.keysyms[start..start + per];
+                map.keysyms.insert(code, slice.to_vec());
+            }
+        }
+        map.modifier_rows = modifiers.rows;
+        map
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keysyms.is_empty()
+    }
+
+    /// X11 modifier state that corresponds to the bound keyboard modifiers.
+    /// Used to give raw XI2 events a meaningful modifier mask.
+    pub fn modifier_mask_for_keycode(&self, keycode: u8) -> u16 {
+        let mut mask = 0u16;
+        for (row, codes) in self.modifier_rows.iter().enumerate() {
+            if codes.contains(&keycode) {
+                mask |= 1u16 << row;
+            }
+        }
+        mask
+    }
+
+    /// Resolve the keysym for a keycode under an X11 `state` mask.
+    /// Level selection mirrors Xlib's `XKeycodeToKeysym` + group handling:
+    /// AltGr (Mod5 by default) selects level 2, Shift selects level 1,
+    /// CapsLock swaps shift for alphabetic keysyms, Mod3 selects levels 3/4.
+    pub fn keysym_for(&self, keycode: u8, state: u16) -> Option<u32> {
+        let levels = self.keysyms.get(&keycode)?;
+        if levels.is_empty() {
+            return None;
+        }
+        let shifted = state & 0x0001 != 0;
+        let locked = state & 0x0002 != 0;
+        let altgr = self.altgr_mask != 0 && state & self.altgr_mask != 0;
+        let level3 = self.level3_mask != 0 && state & self.level3_mask != 0;
+        let base = levels.first().copied().unwrap_or(0);
+        let is_alpha = is_alphabetic_keysym(base);
+        let use_shift = if is_alpha { shifted ^ locked } else { shifted };
+        let index = match (altgr, level3, use_shift) {
+            (true, true, true) => 5.min(levels.len().saturating_sub(1)),
+            (true, true, false) => 4.min(levels.len().saturating_sub(1)),
+            (true, false, true) => 3.min(levels.len().saturating_sub(1)),
+            (true, false, false) => 2.min(levels.len().saturating_sub(1)),
+            (false, true, true) => 5.min(levels.len().saturating_sub(1)),
+            (false, true, false) => 4.min(levels.len().saturating_sub(1)),
+            (false, false, true) => 1.min(levels.len().saturating_sub(1)),
+            (false, false, false) => 0,
+        };
+        let sym = levels.get(index).copied().unwrap_or(base);
+        if sym != 0 {
+            Some(sym)
+        } else if use_shift && altgr {
+            levels.get(1).copied().filter(|v| *v != 0)
+        } else {
+            Some(base).filter(|v| *v != 0)
+        }
+    }
+
+    /// Base (unmodified) keysym for a keycode, if known.
+    pub fn base_keysym(&self, keycode: u8) -> Option<u32> {
+        self.keysyms
+            .get(&keycode)
+            .and_then(|levels| levels.first().copied())
+            .filter(|v| *v != 0)
+    }
+}
+
+pub fn is_alphabetic_keysym(keysym: u32) -> bool {
+    matches!(keysym, 0x41..=0x5a | 0x61..=0x7a | 0xa0..=0xff | 0x0100_0000..=0x0110_ffff)
+        && !matches!(keysym, 0xff00..=0xffff)
 }
 
 /// Basic keyboard/pointer state.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct X11InputState {
     pub keys_down: BTreeSet<u8>,
     pub buttons_down: BTreeSet<u8>,
@@ -273,6 +402,12 @@ pub struct X11InputState {
     pub focus: Option<Window>,
     pub last_key: Option<X11KeyEvent>,
     pub last_pointer: Option<X11PointerEvent>,
+    /// Absolute pointer position from XI2 valuators (root coordinates).
+    pub absolute_pointer: Option<(f64, f64)>,
+    /// Last seen scroll-valuator accumulation (device valuator number -> value).
+    pub scroll_valuators: BTreeMap<u32, f64>,
+    /// Pending dead-key/compose keysym awaiting its base character.
+    pub pending_dead_key: Option<u32>,
 }
 
 /// State of one tracked X11 window.
@@ -408,10 +543,20 @@ pub enum X11Action {
     GetAtomName(Atom),
     SendEvent(SendEvent),
     SelectInput { window: Window, event_mask: u32 },
+    /// Re-read the server keyboard + modifier mapping (MappingNotify).
+    RefreshKeyboardMapping { first_keycode: u8, count: u8 },
+    /// ConvertSelection for clipboard/primary reads.
+    ConvertSelection {
+        requestor: Window,
+        selection: Atom,
+        target: Atom,
+        property: Atom,
+        time: u32,
+    },
 }
 
 /// Semantic events emitted by the X11 state machine/session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum X11SessionEvent {
     Connected,
     Disconnected,
@@ -506,6 +651,29 @@ pub enum X11SessionEvent {
         first_keycode: u8,
         count: u8,
     },
+    SelectionNotify {
+        requestor: Window,
+        selection: Atom,
+        target: Atom,
+        property: Atom,
+        time: u32,
+    },
+    SelectionRequest {
+        owner: Window,
+        requestor: Window,
+        selection: Atom,
+        target: Atom,
+        property: Atom,
+        time: u32,
+    },
+    SelectionClear {
+        owner: Window,
+        selection: Atom,
+        time: u32,
+    },
+    KeyboardMapUpdated {
+        keycodes: usize,
+    },
     Input(X11InputEvent),
     OutputsChanged {
         outputs: Vec<X11Output>,
@@ -546,6 +714,16 @@ pub struct X11State {
     pub extensions: X11ExtensionStatus,
     pub randr_timestamp: u32,
     pub randr_config_timestamp: u32,
+    pub keyboard_map: X11KeyboardMap,
+    /// RandR output properties as `"<output_id>:<property>" -> rendered value`.
+    pub randr_output_properties: BTreeMap<String, String>,
+    /// Last RandR primary output id reported by the server (0 = none).
+    pub randr_primary_output: u32,
+    /// Selection text cached from SelectionNotify + property reads.
+    pub selection_clipboard: String,
+    pub selection_primary: String,
+    /// Pending ConvertSelection tracked by property atom.
+    pub selection_pending_property: Option<Atom>,
     pending_actions: VecDeque<X11Action>,
 }
 
@@ -580,6 +758,12 @@ impl X11State {
             extensions: X11ExtensionStatus::default(),
             randr_timestamp: 0,
             randr_config_timestamp: 0,
+            keyboard_map: X11KeyboardMap::new(),
+            randr_output_properties: BTreeMap::new(),
+            randr_primary_output: 0,
+            selection_clipboard: String::new(),
+            selection_primary: String::new(),
+            selection_pending_property: None,
             pending_actions: VecDeque::new(),
         }
     }
@@ -608,6 +792,9 @@ impl X11State {
                 visual: screen.root_visual,
                 primary: screen.number == 0,
                 refresh_mhz: 0,
+                output_id: 0,
+                crtc_id: 0,
+                rotation: 1,
             })
             .collect();
         self.root = setup.root();
@@ -620,6 +807,12 @@ impl X11State {
         self.extensions = X11ExtensionStatus::default();
         self.randr_timestamp = 0;
         self.randr_config_timestamp = 0;
+        self.keyboard_map = X11KeyboardMap::new();
+        self.randr_output_properties.clear();
+        self.randr_primary_output = 0;
+        self.selection_clipboard.clear();
+        self.selection_primary.clear();
+        self.selection_pending_property = None;
         self.input = X11InputState::default();
         self.current_workspace = 0;
         self.number_of_desktops = self.number_of_desktops.max(1);
@@ -660,6 +853,39 @@ impl X11State {
 
     pub fn primary_output(&self) -> Option<&X11Output> {
         self.outputs.iter().find(|output| output.primary)
+    }
+
+    /// Install (or replace) the server keyboard mapping.
+    pub fn apply_keyboard_map(&mut self, map: X11KeyboardMap) -> Vec<X11SessionEvent> {
+        let count = map.keysyms.len();
+        let changed = self.keyboard_map != map;
+        self.keyboard_map = map;
+        if changed {
+            vec![X11SessionEvent::KeyboardMapUpdated { keycodes: count }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Record the server-reported RandR primary output id and re-mark
+    /// outputs so exactly the reported output (or none) is primary.
+    pub fn set_randr_primary(&mut self, output_id: u32) -> Vec<X11SessionEvent> {
+        self.randr_primary_output = output_id;
+        let mut changed = false;
+        for output in self.outputs.iter_mut() {
+            let primary = output_id != 0 && output.output_id == output_id;
+            if output.primary != primary {
+                output.primary = primary;
+                changed = true;
+            }
+        }
+        if changed {
+            vec![X11SessionEvent::OutputsChanged {
+                outputs: self.outputs.clone(),
+            }]
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn window(&self, id: Window) -> Option<&X11Window> {
@@ -1251,10 +1477,58 @@ impl X11State {
                 request,
                 first_keycode,
                 count,
-            } => vec![X11SessionEvent::MappingChanged {
-                request: *request,
-                first_keycode: *first_keycode,
-                count: *count,
+            } => {
+                // Keyboard/modifier mapping changed on the server: queue a
+                // fresh GetKeyboardMapping read (executed by X11Session).
+                // MappingNotify detail: 0=Modifier, 1=Keyboard, 2=Pointer.
+                if *request == 0 || *request == 1 {
+                    self.queue_action(X11Action::RefreshKeyboardMapping {
+                        first_keycode: *first_keycode,
+                        count: *count,
+                    });
+                }
+                vec![X11SessionEvent::MappingChanged {
+                    request: *request,
+                    first_keycode: *first_keycode,
+                    count: *count,
+                }]
+            }
+            X11Event::SelectionNotify {
+                requestor,
+                selection,
+                target,
+                property,
+                time,
+            } => vec![X11SessionEvent::SelectionNotify {
+                requestor: *requestor,
+                selection: *selection,
+                target: *target,
+                property: *property,
+                time: *time,
+            }],
+            X11Event::SelectionRequest {
+                owner,
+                requestor,
+                selection,
+                target,
+                property,
+                time,
+            } => vec![X11SessionEvent::SelectionRequest {
+                owner: *owner,
+                requestor: *requestor,
+                selection: *selection,
+                target: *target,
+                property: *property,
+                time: *time,
+            }],
+            X11Event::SelectionClear {
+                owner,
+                selection,
+                time,
+            } => vec![X11SessionEvent::SelectionClear {
+                owner: *owner,
+                selection: *selection,
+                time: *time,
             }],
             X11Event::GenericEvent {
                 extension,
@@ -1278,18 +1552,31 @@ impl X11State {
                             } else {
                                 self.input.keys_down.remove(&keycode);
                             }
+                            let state_mask = self.input.modifiers
+                                | self.keyboard_map.modifier_mask_for_keycode(keycode);
+                            let keysym = self
+                                .keyboard_map
+                                .keysym_for(keycode, state_mask)
+                                .unwrap_or(0);
+                            let base_keysym = self
+                                .keyboard_map
+                                .base_keysym(keycode)
+                                .unwrap_or(0);
                             let key = X11KeyEvent {
                                 keycode,
                                 time,
                                 window: 0,
-                                state: self.input.modifiers,
+                                state: state_mask,
                                 pressed,
+                                keysym,
+                                base_keysym,
                             };
                             self.input.last_key = Some(key);
-                            vec![X11SessionEvent::Input(if pressed {
-                                X11InputEvent::RawKey { keycode, time, pressed: true }
-                            } else {
-                                X11InputEvent::RawKey { keycode, time, pressed: false }
+                            vec![X11SessionEvent::Input(X11InputEvent::RawKey {
+                                keycode,
+                                time,
+                                pressed,
+                                state: state_mask,
                             })]
                         }
                         XI_RAW_BUTTON_PRESS | XI_RAW_BUTTON_RELEASE => {
@@ -1310,6 +1597,9 @@ impl X11State {
                                 button,
                                 time,
                                 pressed,
+                                x: self.input.absolute_pointer.map(|p| p.0),
+                                y: self.input.absolute_pointer.map(|p| p.1),
+                                state: self.input.modifiers,
                             })]
                         }
                         XI_RAW_MOTION => {
@@ -1317,7 +1607,17 @@ impl X11State {
                                 .get(0..4)
                                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                                 .unwrap_or(0);
-                            vec![X11SessionEvent::Input(X11InputEvent::RawMotion { time })]
+                            vec![X11SessionEvent::Input(X11InputEvent::RawMotion {
+                                time,
+                                x: self.input.absolute_pointer.map(|p| p.0),
+                                y: self.input.absolute_pointer.map(|p| p.1),
+                                state: self.input.modifiers,
+                            })]
+                        }
+                        XI_KEY_PRESS | XI_KEY_RELEASE | XI_BUTTON_PRESS
+                        | XI_BUTTON_RELEASE | XI_MOTION | XI_TOUCH_BEGIN
+                        | XI_TOUCH_UPDATE | XI_TOUCH_END => {
+                            self.handle_xi_device_event(*evtype, data)
                         }
                         _ => Vec::new(),
                     }
@@ -1325,23 +1625,167 @@ impl X11State {
                     Vec::new()
                 }
             }
-            X11Event::ExtensionEvent { code, detail, .. } => {
+            X11Event::ExtensionEvent { code, detail, data } => {
                 if self.extensions.randr_first_event == Some(*code)
                     || self
                         .extensions
                         .randr_first_event
                         .is_some_and(|first| code == &first.wrapping_add(1))
                 {
-                    vec![X11SessionEvent::RandrEvent {
+                    let mut events = vec![X11SessionEvent::RandrEvent {
                         code: *code,
                         detail: *detail,
-                    }]
+                    }];
+                    // Hotplug/output-change details trigger a RandR refresh
+                    // in the session (which re-queries primary + outputs).
+                    if let Some((kind, output)) = parse_randr_event(*code, *detail, data) {
+                        events.push(X11SessionEvent::RandrEvent {
+                            code: *code,
+                            detail: kind,
+                        });
+                        let _ = output;
+                    }
+                    events
                 } else {
                     Vec::new()
                 }
             }
             X11Event::Unknown { .. } => Vec::new(),
         }
+    }
+
+    /// Translate an XI2 (non-raw) device event into session input events.
+    /// Absolute valuators give root coordinates; valuators >= 2 are treated
+    /// as scroll axes and emitted as Wheel deltas.
+    fn handle_xi_device_event(&mut self, evtype: u16, data: &[u8]) -> Vec<X11SessionEvent> {
+        let Some(info) = parse_xi_device_event(evtype, data) else {
+            return Vec::new();
+        };
+        let state_mask = (info.modifiers & 0xff) as u16;
+        self.input.modifiers = state_mask;
+        let root_x = info.root_x.or_else(|| info.value_of(0));
+        let root_y = info.root_y.or_else(|| info.value_of(1));
+        if root_x.is_some() && root_y.is_some() {
+            self.input.absolute_pointer = Some((root_x.unwrap(), root_y.unwrap()));
+            self.input.root_pointer = (
+                root_x.unwrap().round().clamp(i16::MIN as f64, i16::MAX as f64) as i16,
+                root_y.unwrap().round().clamp(i16::MIN as f64, i16::MAX as f64) as i16,
+            );
+        }
+        // Scroll valuators: any valuator beyond X/Y is a wheel axis.  The
+        // first extra valuator is vertical, the second horizontal.
+        let mut wheel_dx = 0.0f64;
+        let mut wheel_dy = 0.0f64;
+        let mut extra_index = 0usize;
+        for (number, value) in &info.valuators {
+            if *number < 2 {
+                continue;
+            }
+            let previous = self.input.scroll_valuators.insert(*number, *value);
+            let delta = match previous {
+                Some(prev) => *value - prev,
+                None => *value,
+            };
+            if extra_index == 0 {
+                wheel_dy += delta;
+            } else {
+                wheel_dx += delta;
+            }
+            extra_index += 1;
+        }
+        let mut events = Vec::new();
+        let input = match evtype {
+            XI_KEY_PRESS | XI_KEY_RELEASE => {
+                let keycode = info.detail as u8;
+                let pressed = evtype == XI_KEY_PRESS;
+                if pressed {
+                    self.input.keys_down.insert(keycode);
+                } else {
+                    self.input.keys_down.remove(&keycode);
+                }
+                let keysym = self.keyboard_map.keysym_for(keycode, state_mask).unwrap_or(0);
+                let base_keysym = self.keyboard_map.base_keysym(keycode).unwrap_or(0);
+                let key = X11KeyEvent {
+                    keycode,
+                    time: info.time,
+                    window: info.event_window,
+                    state: state_mask,
+                    pressed,
+                    keysym,
+                    base_keysym,
+                };
+                self.input.last_key = Some(key);
+                if pressed {
+                    X11InputEvent::KeyPress(key)
+                } else {
+                    X11InputEvent::KeyRelease(key)
+                }
+            }
+            XI_BUTTON_PRESS | XI_BUTTON_RELEASE => {
+                let button = info.detail as u8;
+                let pressed = evtype == XI_BUTTON_PRESS;
+                if pressed {
+                    self.input.buttons_down.insert(button);
+                } else {
+                    self.input.buttons_down.remove(&button);
+                }
+                let pointer = X11PointerEvent {
+                    button,
+                    time: info.time,
+                    window: info.event_window,
+                    x: info.event_x.map(|v| v.round() as i16).unwrap_or(self.input.pointer.0),
+                    y: info.event_y.map(|v| v.round() as i16).unwrap_or(self.input.pointer.1),
+                    root_x: self.input.root_pointer.0,
+                    root_y: self.input.root_pointer.1,
+                    state: state_mask,
+                };
+                self.input.last_pointer = Some(pointer);
+                if pressed {
+                    X11InputEvent::ButtonPress(pointer)
+                } else {
+                    X11InputEvent::ButtonRelease(pointer)
+                }
+            }
+            XI_TOUCH_BEGIN => X11InputEvent::TouchBegin {
+                slot: info.detail,
+                time: info.time,
+                x: root_x,
+                y: root_y,
+                window: info.event_window,
+            },
+            XI_TOUCH_UPDATE => X11InputEvent::TouchUpdate {
+                slot: info.detail,
+                time: info.time,
+                x: root_x,
+                y: root_y,
+            },
+            XI_TOUCH_END => X11InputEvent::TouchEnd {
+                slot: info.detail,
+                time: info.time,
+            },
+            _ => X11InputEvent::Motion(X11PointerEvent {
+                button: 0,
+                time: info.time,
+                window: info.event_window,
+                x: info.event_x.map(|v| v.round() as i16).unwrap_or(self.input.pointer.0),
+                y: info.event_y.map(|v| v.round() as i16).unwrap_or(self.input.pointer.1),
+                root_x: self.input.root_pointer.0,
+                root_y: self.input.root_pointer.1,
+                state: state_mask,
+            }),
+        };
+        events.push(X11SessionEvent::Input(input));
+        if wheel_dx != 0.0 || wheel_dy != 0.0 {
+            events.push(X11SessionEvent::Input(X11InputEvent::Wheel {
+                time: info.time,
+                x: root_x,
+                y: root_y,
+                dx: wheel_dx,
+                dy: wheel_dy,
+                state: state_mask,
+            }));
+        }
+        events
     }
 
     fn handle_input_event(&mut self, event: &X11Event) -> X11InputEvent {
@@ -1361,6 +1805,8 @@ impl X11State {
                     window: *event,
                     state: *state,
                     pressed: true,
+                    keysym: self.keyboard_map.keysym_for(*keycode, *state).unwrap_or(0),
+                    base_keysym: self.keyboard_map.base_keysym(*keycode).unwrap_or(0),
                 };
                 self.input.last_key = Some(key);
                 X11InputEvent::KeyPress(key)
@@ -1380,6 +1826,8 @@ impl X11State {
                     window: *event,
                     state: *state,
                     pressed: false,
+                    keysym: self.keyboard_map.keysym_for(*keycode, *state).unwrap_or(0),
+                    base_keysym: self.keyboard_map.base_keysym(*keycode).unwrap_or(0),
                 };
                 self.input.last_key = Some(key);
                 X11InputEvent::KeyRelease(key)
@@ -2061,7 +2509,15 @@ impl X11Session {
                             .push(format!("XInput2 QueryVersion failed: {error}")),
                     }
                     if status.xinput2 {
-                        let masks = [(XI_ALL_DEVICES, xi_raw_event_mask())];
+                        // Hierarchical device events carry absolute valuators;
+                        // raw events are kept as a fallback for devices that
+                        // only report relative motion.  The state machine
+                        // prefers XI2 device events when both arrive so core
+                        // and XI2 are never double-dispatched.
+                        let masks = [(
+                            XI_ALL_DEVICES,
+                            xi_raw_event_mask() | xi_device_event_mask(),
+                        )];
                         if let Err(error) =
                             client.xi_select_events(info.major_opcode, root, &masks)
                         {
@@ -2135,6 +2591,12 @@ impl X11Session {
             Ok(resources) => resources,
             Err(_) => client.randr_get_screen_resources(opcode, root, false)?,
         };
+        // Server-reported primary output (RRGetOutputPrimary).  Diagnostics
+        // only on failure; output marking below falls back to first output.
+        let server_primary = client
+            .randr_get_output_primary(opcode, root)
+            .unwrap_or(0);
+        self.state.randr_primary_output = server_primary;
         let mut outputs = Vec::new();
         for output_id in &resources.outputs {
             let info = match client.randr_get_output_info(
@@ -2172,7 +2634,21 @@ impl X11Session {
                         .map(|mode| mode.refresh_mhz)
                 })
                 .unwrap_or(0);
-            let primary = outputs.is_empty();
+            let primary = if server_primary != 0 {
+                *output_id == server_primary
+            } else {
+                outputs.is_empty()
+            };
+            // Best-effort CRTC transform (rotation matrix) when RandR >= 1.3
+            // reports one; failures leave the CRTC rotation untouched.
+            let rotation = if self.state.extensions.randr_major > 1
+                || (self.state.extensions.randr_major == 1 && self.state.extensions.randr_minor >= 3)
+            {
+                let _ = client.randr_get_crtc_transform(opcode, crtc_id);
+                crtc.rotation
+            } else {
+                crtc.rotation
+            };
             outputs.push(X11Output {
                 index: outputs.len(),
                 name: if info.name.is_empty() {
@@ -2194,6 +2670,9 @@ impl X11Session {
                 visual: setup_screen.map(|s| s.root_visual).unwrap_or(0),
                 primary,
                 refresh_mhz,
+                output_id: *output_id,
+                crtc_id,
+                rotation,
             });
         }
         if outputs.is_empty() {
@@ -2202,21 +2681,205 @@ impl X11Session {
             let _ = client.flush();
             return Ok(());
         }
+        // Ensure exactly one primary: if the server primary was not among
+        // the connected outputs, fall back to the first output.
+        if !outputs.iter().any(|output| output.primary) {
+            if let Some(first) = outputs.first_mut() {
+                first.primary = true;
+            }
+        }
         let changed = self.state.outputs != outputs;
         self.state.randr_timestamp = resources.timestamp;
         self.state.randr_config_timestamp = resources.config_timestamp;
         if changed {
             self.state.outputs = outputs.clone();
-            if let Some(first) = outputs.first() {
+            if let Some(primary) = outputs.iter().find(|o| o.primary).or_else(|| outputs.first()) {
                 if let Some(screen) = self.state.screens.first_mut() {
-                    screen.width = first.geometry.width;
-                    screen.height = first.geometry.height;
+                    screen.width = primary.geometry.width;
+                    screen.height = primary.geometry.height;
                 }
             }
             self.events
                 .push_back(X11SessionEvent::OutputsChanged { outputs });
         }
         Ok(())
+    }
+
+    /// Query XRender/Composite presence for status reporting.  No rendering
+    /// or redirect bridge is implemented; results are surfaced through
+    /// [`X11ExtensionStatus`] diagnostics/summary so shells can see the gap.
+    pub fn probe_render_extensions(&mut self) -> X11ExtensionStatus {
+        let mut status = self.state.extensions.clone();
+        if let Some(client) = self.client.as_mut() {
+            match client.query_extension(EXTENSION_XRENDER) {
+                Ok(info) if info.usable() => {
+                    status.xrender = true;
+                    status.xrender_opcode = Some(info.major_opcode);
+                    status.diagnostics.push(
+                        "XRender present; no rendering bridge (status only)".to_string(),
+                    );
+                }
+                Ok(_) => status
+                    .diagnostics
+                    .push("XRender extension not present".to_string()),
+                Err(error) => status.diagnostics.push(format!(
+                    "XRender QueryExtension failed (no bridge): {error}"
+                )),
+            }
+            match client.query_extension(EXTENSION_COMPOSITE) {
+                Ok(info) if info.usable() => {
+                    status.composite = true;
+                    status.composite_opcode = Some(info.major_opcode);
+                    status.diagnostics.push(
+                        "Composite present; no redirect bridge (status only)".to_string(),
+                    );
+                }
+                Ok(_) => status
+                    .diagnostics
+                    .push("Composite extension not present".to_string()),
+                Err(error) => status.diagnostics.push(format!(
+                    "Composite QueryExtension failed (no bridge): {error}"
+                )),
+            }
+        }
+        self.state.extensions = status.clone();
+        self.events.push_back(X11SessionEvent::ExtensionsChanged {
+            status: status.clone(),
+        });
+        status
+    }
+
+    /// Read the server keyboard and modifier mapping into the state model.
+    /// On failure the deterministic fallback remains in place and an
+    /// extension diagnostic is recorded.
+    pub fn refresh_keyboard_mapping(&mut self) -> Result<X11KeyboardMap, X11Error> {
+        match self.refresh_keyboard_mapping_full() {
+            Ok(map) => Ok(map),
+            Err(error) => {
+                self.state.extensions.diagnostics.push(format!(
+                    "X11 keyboard mapping query failed (US fallback): {error}"
+                ));
+                self.handle_client_error(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Request clipboard/primary text via ConvertSelection.  The reply
+    /// arrives as SelectionNotify followed by PropertyNotify on the
+    /// requestor window; the state machine caches the resulting text.
+    pub fn request_selection_text(
+        &mut self,
+        selection_name: &str,
+        time: u32,
+    ) -> Result<(), X11Error> {
+        let selection = self.intern_atom(selection_name, false)?;
+        let target = self.intern_atom("UTF8_STRING", false)?;
+        let property = self.intern_atom("KANI_SELECTION", false)?;
+        let requestor = self.state.root.unwrap_or(0);
+        if requestor == 0 {
+            return Err(X11Error::InvalidProtocol("no root window".into()));
+        }
+        let request = ConvertSelection {
+            requestor,
+            selection,
+            target,
+            property,
+            time,
+        };
+        let result = {
+            let Some(client) = self.client.as_mut() else {
+                return Err(X11Error::ConnectionClosed);
+            };
+            client.convert_selection(&request)
+        };
+        match result {
+            Ok(_) => {
+                self.state.selection_pending_property = Some(property);
+                Ok(())
+            }
+            Err(error) => {
+                self.handle_client_error(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Cache selection text read from a property (SelectionNotify flow).
+    pub fn apply_selection_text(&mut self, selection_name: &str, text: &str) {
+        match selection_name {
+            "PRIMARY" => self.state.selection_primary = text.to_string(),
+            _ => self.state.selection_clipboard = text.to_string(),
+        }
+    }
+
+    /// Set the RandR primary output on the server.
+    pub fn set_randr_primary(&mut self, output_id: u32) -> Result<(), X11Error> {
+        let opcode = self
+            .state
+            .extensions
+            .randr_opcode
+            .ok_or(X11Error::InvalidProtocol("RandR not available".into()))?;
+        let root = self.state.root.unwrap_or(0);
+        let result = {
+            let Some(client) = self.client.as_mut() else {
+                return Err(X11Error::ConnectionClosed);
+            };
+            client.randr_set_output_primary(opcode, root, output_id)
+        };
+        match result {
+            Ok(_) => {
+                let events = self.state.set_randr_primary(output_id);
+                self.push_events(events);
+                Ok(())
+            }
+            Err(error) => {
+                self.handle_client_error(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Read one RandR output property into the state model.
+    pub fn get_randr_output_property(
+        &mut self,
+        output_id: u32,
+        property_name: &str,
+    ) -> Result<String, X11Error> {
+        let opcode = self
+            .state
+            .extensions
+            .randr_opcode
+            .ok_or(X11Error::InvalidProtocol("RandR not available".into()))?;
+        let property = self.intern_atom(property_name, false)?;
+        let result = {
+            let Some(client) = self.client.as_mut() else {
+                return Err(X11Error::ConnectionClosed);
+            };
+            client.randr_get_output_property(opcode, output_id, property, false, false, 0, 0, 4096)
+        };
+        match result {
+            Ok(reply) => {
+                let rendered = match reply.format {
+                    8 => String::from_utf8_lossy(&reply.value).trim_end_matches('\0').to_string(),
+                    32 => decode_property_u32(&reply.value)
+                        .iter()
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    _ => reply.value.len().to_string(),
+                };
+                self.state.randr_output_properties.insert(
+                    format!("{output_id}:{property_name}"),
+                    rendered.clone(),
+                );
+                Ok(rendered)
+            }
+            Err(error) => {
+                self.handle_client_error(&error);
+                Err(error)
+            }
+        }
     }
 
     pub fn allocate_id(&mut self) -> Result<Window, X11Error> {
@@ -2917,6 +3580,78 @@ impl X11Session {
                         Err(err)
                     }
                 }
+            }
+            X11Action::RefreshKeyboardMapping { .. } => {
+                // Re-read the full mapping; failures keep the previous map
+                // (and the US fallback when none was ever installed).
+                match self.refresh_keyboard_mapping_full() {
+                    Ok(_) => Ok(()),
+                    Err(err) => {
+                        self.handle_client_error(&err);
+                        Err(err)
+                    }
+                }
+            }
+            X11Action::ConvertSelection {
+                requestor,
+                selection,
+                target,
+                property,
+                time,
+            } => {
+                let request = ConvertSelection {
+                    requestor,
+                    selection,
+                    target,
+                    property,
+                    time,
+                };
+                let result = self
+                    .client
+                    .as_mut()
+                    .ok_or(X11Error::ConnectionClosed)?
+                    .convert_selection(&request);
+                match result {
+                    Ok(_) => {
+                        self.state.selection_pending_property = Some(property);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        self.handle_client_error(&err);
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    fn refresh_keyboard_mapping_full(&mut self) -> Result<X11KeyboardMap, X11Error> {
+        let (min_keycode, max_keycode) = self
+            .client()
+            .map(|client| (client.setup().min_keycode, client.setup().max_keycode))
+            .unwrap_or((8, 255));
+        let first = if min_keycode == 0 { 8 } else { min_keycode };
+        let span = max_keycode.saturating_sub(first).saturating_add(1);
+        let count = span.min(248) as u8;
+        let result = {
+            let Some(client) = self.client.as_mut() else {
+                return Err(X11Error::ConnectionClosed);
+            };
+            let keyboard = client.get_keyboard_mapping(first, count)?;
+            let modifiers = client.get_modifier_mapping()?;
+            Ok::<_, X11Error>(X11KeyboardMap::from_replies(first, &keyboard, &modifiers))
+        };
+        match result {
+            Ok(map) => {
+                let events = self.state.apply_keyboard_map(map.clone());
+                self.push_events(events);
+                Ok(map)
+            }
+            Err(error) => {
+                self.state.extensions.diagnostics.push(format!(
+                    "X11 keyboard mapping refresh failed (keeping previous map): {error}"
+                ));
+                Err(error)
             }
         }
     }

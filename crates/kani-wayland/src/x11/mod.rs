@@ -17,14 +17,16 @@ pub mod transport;
 
 pub use client::{ClientConfig, X11Client};
 pub use extensions::{
-    ExtensionInfo, RandrCrtcInfo, RandrMode, RandrOutputInfo, RandrScreenResources, RandrVersion,
-    X11ExtensionStatus, EXTENSION_RANDR, EXTENSION_XINPUT, OP_QUERY_EXTENSION,
+    ExtensionInfo, RandrCrtcInfo, RandrCrtcTransform, RandrMode, RandrOutputInfo,
+    RandrOutputProperty, RandrScreenResources, RandrVersion, XiEventInfo, X11ExtensionStatus,
+    EXTENSION_COMPOSITE, EXTENSION_RANDR, EXTENSION_XINPUT, EXTENSION_XRENDER,
+    OP_QUERY_EXTENSION,
 };
 pub use protocol::*;
 pub use state::{
     AtomCache, ConnectionPhase, EwmhAtoms, WindowType, X11Action, X11Geometry, X11InputEvent,
-    X11InputState, X11KeyEvent, X11Output, X11PointerEvent, X11Session, X11SessionEvent, X11State,
-    X11Window, X11WindowSpec,
+    X11InputState, X11KeyEvent, X11KeyboardMap, X11Output, X11PointerEvent, X11Session,
+    X11SessionEvent, X11State, X11Window, X11WindowSpec,
 };
 pub use transport::{DisplayHost, DisplayTarget, Transport, UnixStreamTransport};
 

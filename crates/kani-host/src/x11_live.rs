@@ -18,9 +18,10 @@ use kani_runtime::x11::{
     X11LiveSnapshot,
 };
 use kani_runtime::Runtime;
+use kani_runtime::x11::X11RuntimeKeyboardMap;
 use kani_wayland::x11::{
     encode_client_message_longs, ClientConfig, Transport, WindowClass, WindowType, X11Client,
-    X11Error, X11InputEvent, X11Session, X11SessionEvent, X11WindowSpec,
+    X11Error, X11InputEvent, X11KeyboardMap, X11Session, X11SessionEvent, X11WindowSpec,
 };
 
 /// Configuration for the live X11 worker.
@@ -356,6 +357,26 @@ fn worker_main(
                             let _ = event_tx.send(X11LiveEvent::Diagnostic(message));
                         }
                     }
+                    // Server keyboard map (deterministic US fallback on failure).
+                    match active.refresh_keyboard_mapping() {
+                        Ok(_) => {}
+                        Err(error) => {
+                            let message = format!(
+                                "X11 keyboard mapping unavailable (US fallback): {error}"
+                            );
+                            update_status(&status, |s| s.last_error = message.clone());
+                            let _ = event_tx.send(X11LiveEvent::Diagnostic(message));
+                        }
+                    }
+                    if config.enable_ewmh {
+                        let extensions = active.probe_render_extensions();
+                        update_status(&status, |s| {
+                            s.extension_status = extensions.summary();
+                        });
+                        for diagnostic in extensions.diagnostics.clone() {
+                            let _ = event_tx.send(X11LiveEvent::Diagnostic(diagnostic));
+                        }
+                    }
                     if reconnect_count > 0 || reconnect_attempts > 0 {
                         reconnect_count = reconnect_count.saturating_add(1);
                     }
@@ -441,6 +462,14 @@ fn worker_main(
                                 dirty_snapshot = true;
                             }
                             X11SessionEvent::Exposed { .. } => {}
+                            X11SessionEvent::SelectionNotify { .. } => {
+                                // Selection converted: re-read text lazily via
+                                // dirty snapshot (session caches clipboard).
+                                dirty_snapshot = true;
+                            }
+                            X11SessionEvent::KeyboardMapUpdated { .. } => {
+                                dirty_snapshot = true;
+                            }
                             _ => dirty_snapshot = true,
                         }
                     }
@@ -504,12 +533,16 @@ fn translate_input(input: X11InputEvent) -> Option<X11LiveInput> {
             time: key.time,
             state: key.state,
             pressed: true,
+            keysym: key.keysym,
+            base_keysym: key.base_keysym,
         },
         X11InputEvent::KeyRelease(key) => X11LiveInput::Key {
             keycode: key.keycode,
             time: key.time,
             state: key.state,
             pressed: false,
+            keysym: key.keysym,
+            base_keysym: key.base_keysym,
         },
         X11InputEvent::ButtonPress(pointer) => X11LiveInput::Button {
             button: pointer.button,
@@ -545,23 +578,78 @@ fn translate_input(input: X11InputEvent) -> Option<X11LiveInput> {
             keycode,
             time,
             pressed,
+            state,
         } => X11LiveInput::RawKey {
             keycode,
             time,
             pressed,
+            state,
         },
         X11InputEvent::RawButton {
             button,
             time,
             pressed,
+            x,
+            y,
+            state,
         } => X11LiveInput::RawButton {
             button,
             time,
             pressed,
+            x,
+            y,
+            state,
         },
-        X11InputEvent::RawMotion { time } => X11LiveInput::RawMotion { time },
+        X11InputEvent::RawMotion { time, x, y, state } => X11LiveInput::RawMotion {
+            time,
+            x,
+            y,
+            state,
+        },
+        X11InputEvent::TouchBegin {
+            slot,
+            time,
+            x,
+            y,
+            window,
+        } => X11LiveInput::TouchBegin {
+            slot,
+            time,
+            x,
+            y,
+            window,
+        },
+        X11InputEvent::TouchUpdate { slot, time, x, y } => X11LiveInput::TouchUpdate {
+            slot,
+            time,
+            x,
+            y,
+        },
+        X11InputEvent::TouchEnd { slot, time } => X11LiveInput::TouchEnd { slot, time },
+        X11InputEvent::Wheel {
+            time,
+            x,
+            y,
+            dx,
+            dy,
+            state,
+        } => X11LiveInput::Wheel {
+            time,
+            x,
+            y,
+            dx,
+            dy,
+            state,
+        },
         X11InputEvent::Enter { .. } | X11InputEvent::Leave { .. } => return None,
     })
+}
+
+fn runtime_keyboard_map(map: &X11KeyboardMap) -> X11RuntimeKeyboardMap {
+    X11RuntimeKeyboardMap {
+        keysyms: map.keysyms.clone(),
+        altgr_bit: if map.altgr_mask != 0 { map.altgr_mask } else { 0x80 },
+    }
 }
 
 fn window_type_name(window_type: WindowType) -> &'static str {
@@ -623,6 +711,9 @@ fn snapshot_from_session(
                 scale: 1.0,
                 primary: screen.number == 0,
                 refresh_mhz: 0,
+                rotation: 0,
+                output_id: 0,
+                crtc_id: 0,
             })
             .collect()
     } else {
@@ -638,6 +729,9 @@ fn snapshot_from_session(
                 scale: 1.0,
                 primary: output.primary,
                 refresh_mhz: output.refresh_mhz,
+                rotation: output.rotation,
+                output_id: output.output_id,
+                crtc_id: output.crtc_id,
             })
             .collect()
     };
@@ -707,6 +801,10 @@ fn snapshot_from_session(
         root_properties: state.root_properties.clone(),
         extension_status: state.extensions.summary(),
         diagnostics,
+        keyboard_map: runtime_keyboard_map(&state.keyboard_map),
+        randr_output_properties: state.randr_output_properties.clone(),
+        selection_clipboard: state.selection_clipboard.clone(),
+        selection_primary: state.selection_primary.clone(),
     }
 }
 
@@ -822,6 +920,9 @@ fn execute_action(session: &mut X11Session, action: X11HeadlessAction) -> Result
         X11HeadlessAction::InternAtom { name } => {
             let _ = session.intern_atom(&name, false)?;
             Ok(())
+        }
+        X11HeadlessAction::ConvertSelection { selection } => {
+            session.request_selection_text(&selection, 0)
         }
         X11HeadlessAction::UpdatePanelStack { .. }
         | X11HeadlessAction::UpdateDimensionsSlot { .. }

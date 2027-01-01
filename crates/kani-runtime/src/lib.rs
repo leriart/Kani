@@ -215,6 +215,9 @@ pub(crate) fn install_runtime_into(
                 scale: screen.scale,
                 primary: screen.primary,
                 refresh_mhz: 60_000,
+                rotation: 1,
+                output_id: 0,
+                crtc_id: 0,
             })
             .collect::<Vec<_>>();
         x11_backend.borrow_mut().set_screens(screens);
@@ -1335,6 +1338,9 @@ impl Runtime {
                     scale: screen.scale,
                     primary: screen.primary,
                     refresh_mhz: 60_000,
+                    rotation: 1,
+                    output_id: 0,
+                    crtc_id: 0,
                 })
                 .collect(),
         );
@@ -1480,6 +1486,27 @@ impl Runtime {
             backend.atoms = snapshot.atoms.clone();
             backend.root_properties = snapshot.root_properties.clone();
             backend.extension_status = snapshot.extension_status.clone();
+            if !snapshot.keyboard_map.keysyms.is_empty() {
+                backend.keyboard_map = snapshot.keyboard_map.clone();
+            }
+            if !snapshot.randr_output_properties.is_empty() {
+                backend.root_properties.extend(
+                    snapshot
+                        .randr_output_properties
+                        .iter()
+                        .map(|(key, value)| (format!("RANDR_{key}"), value.clone())),
+                );
+            }
+            if !snapshot.selection_clipboard.is_empty() {
+                backend
+                    .root_properties
+                    .insert("CLIPBOARD".to_string(), snapshot.selection_clipboard.clone());
+            }
+            if !snapshot.selection_primary.is_empty() {
+                backend
+                    .root_properties
+                    .insert("PRIMARY".to_string(), snapshot.selection_primary.clone());
+            }
             let reconnected = snapshot.reconnect_count > old_reconnect || old_reconnect > 0 && snapshot.connected && !was_connected;
             if snapshot.reconnect_count > backend.reconnect_count {
                 backend.reconnect_count = snapshot.reconnect_count;
@@ -1509,10 +1536,23 @@ impl Runtime {
                 keycode,
                 state,
                 pressed,
+                keysym,
+                base_keysym,
                 ..
             } => {
-                let (key, text) = x11::translate_x11_key(keycode, state);
                 let modifiers = x11::x11_modifier_mask(state);
+                let (key, text) = {
+                    let mut backend = self.x11.borrow_mut();
+                    let map = backend.keyboard_map.clone();
+                    x11::translate_x11_key_with_map(
+                        keycode,
+                        state,
+                        keysym,
+                        base_keysym,
+                        Some(&map),
+                        &mut backend.pending_dead_key,
+                    )
+                };
                 if pressed {
                     self.engine.key_press_with_modifiers(key, &text, modifiers);
                 } else {
@@ -1520,14 +1560,29 @@ impl Runtime {
                 }
             }
             x11::X11LiveInput::RawKey {
-                keycode, pressed, ..
+                keycode,
+                pressed,
+                state,
+                ..
             } => {
-                let (key, text) = x11::translate_x11_key(keycode, 0);
+                let modifiers = x11::x11_modifier_mask(state);
+                let (key, text) = {
+                    let mut backend = self.x11.borrow_mut();
+                    let map = backend.keyboard_map.clone();
+                    x11::translate_x11_key_with_map(
+                        keycode,
+                        state,
+                        0,
+                        0,
+                        Some(&map),
+                        &mut backend.pending_dead_key,
+                    )
+                };
                 if pressed {
-                    self.engine.key_press_with_modifiers(key, &text, InputModifiers::NONE);
+                    self.engine.key_press_with_modifiers(key, &text, modifiers);
                 } else {
                     self.engine
-                        .key_release_with_modifiers(key, &text, InputModifiers::NONE);
+                        .key_release_with_modifiers(key, &text, modifiers);
                 }
             }
             x11::X11LiveInput::Button {
@@ -1571,15 +1626,28 @@ impl Runtime {
             x11::X11LiveInput::RawButton {
                 button,
                 pressed,
+                x,
+                y,
+                state,
                 ..
             } => {
-                let (x, y) = self.x11_pointer;
+                let (px, py) = match (x, y) {
+                    (Some(px), Some(py)) => {
+                        let point = (
+                            px.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16,
+                            py.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16,
+                        );
+                        self.x11_pointer = point;
+                        point
+                    }
+                    _ => self.x11_pointer,
+                };
                 self.dispatch_x11_input(x11::X11LiveInput::Button {
                     button,
                     time: 0,
-                    x,
-                    y,
-                    state: 0,
+                    x: px,
+                    y: py,
+                    state,
                     pressed,
                 });
             }
@@ -1588,7 +1656,50 @@ impl Runtime {
                 let modifiers = x11::x11_modifier_mask(state);
                 self.engine.mouse_move(x as f64, y as f64, 0, modifiers);
             }
-            x11::X11LiveInput::RawMotion { .. } => {}
+            x11::X11LiveInput::RawMotion { x, y, state, .. } => {
+                if let (Some(px), Some(py)) = (x, y) {
+                    let point = (
+                        px.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16,
+                        py.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16,
+                    );
+                    self.x11_pointer = point;
+                    let modifiers = x11::x11_modifier_mask(state);
+                    self.engine.mouse_move(point.0 as f64, point.1 as f64, 0, modifiers);
+                }
+            }
+            x11::X11LiveInput::TouchBegin {
+                slot, x, y, ..
+            } => {
+                let (px, py) = match (x, y) {
+                    (Some(px), Some(py)) => (px, py),
+                    _ => (self.x11_pointer.0 as f64, self.x11_pointer.1 as f64),
+                };
+                self.engine
+                    .touch_begin(slot as u64, px, py, InputModifiers::NONE);
+            }
+            x11::X11LiveInput::TouchUpdate { slot, x, y, .. } => {
+                let (px, py) = match (x, y) {
+                    (Some(px), Some(py)) => (px, py),
+                    _ => (self.x11_pointer.0 as f64, self.x11_pointer.1 as f64),
+                };
+                self.engine
+                    .touch_update(slot as u64, px, py, InputModifiers::NONE);
+            }
+            x11::X11LiveInput::TouchEnd { slot, .. } => {
+                self.engine.touch_end(slot as u64);
+            }
+            x11::X11LiveInput::Wheel {
+                x, y, dx, dy, state, ..
+            } => {
+                let (px, py) = match (x, y) {
+                    (Some(px), Some(py)) => (px, py),
+                    _ => (self.x11_pointer.0 as f64, self.x11_pointer.1 as f64),
+                };
+                let modifiers = x11::x11_modifier_mask(state);
+                // XI2 scroll valuators are in lines; Qt expects 120ths.
+                self.engine
+                    .wheel(px, py, dx * 120.0, dy * 120.0, modifiers);
+            }
             x11::X11LiveInput::Focus { .. } => {}
         }
     }
