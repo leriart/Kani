@@ -8,6 +8,7 @@
 //! object model or the binding graph.
 
 mod mini;
+mod regex;
 #[cfg(feature = "quickjs")]
 mod quickjs;
 

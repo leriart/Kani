@@ -2482,6 +2482,17 @@ impl Runtime {
         names
     }
 
+    /// Raw font bytes loaded through QML `FontLoader` objects keyed by their
+    /// resolved source path, for propagation into renderer `FontStore`s.
+    pub fn loaded_fonts(&self) -> Vec<(String, Vec<u8>)> {
+        let state = self.shared.borrow();
+        state
+            .fonts
+            .iter()
+            .map(|(key, font)| (key.clone(), font.bytes.clone()))
+            .collect()
+    }
+
     /// Set the shell root directory used for relative imports/assets.
     pub fn set_shell_root(&mut self, dir: impl AsRef<Path>) {
         self.engine.set_shell_root(dir);

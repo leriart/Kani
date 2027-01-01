@@ -6936,7 +6936,12 @@ impl JsHost for Engine {
                 "createObject" => {
                     let parent = args.first().and_then(QmlValue::as_object);
                     let properties = match args.get(1) {
-                        Some(QmlValue::Map(map)) => Some(map.clone()),
+                        Some(QmlValue::Map(map)) => Some(
+                            map.iter()
+                                .filter(|(key, _)| !key.starts_with("__"))
+                                .map(|(key, value)| (key.clone(), value.clone()))
+                                .collect(),
+                        ),
                         _ => None,
                     };
                     Some(

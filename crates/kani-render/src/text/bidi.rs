@@ -22,6 +22,7 @@ pub(crate) struct BidiRun {
 struct CharInfo {
     start: usize,
     end: usize,
+    ch: char,
     class: BidiClass,
     original: BidiClass,
     level: u8,
@@ -56,6 +57,104 @@ fn next_even(level: u8) -> u8 {
 struct Embedding {
     level: u8,
     override_class: Option<BidiClass>,
+    isolate: bool,
+}
+
+/// Unicode Bidi_Paired_Bracket pairs (opening, closing). Covers the ASCII
+/// brackets plus the common BMP bracket blocks used by RTL scripts.
+fn bracket_pair(ch: char) -> Option<(char, bool)> {
+    const PAIRS: &[(char, char)] = &[
+        ('(', ')'),
+        ('[', ']'),
+        ('{', '}'),
+        ('\u{0F3A}', '\u{0F3B}'),
+        ('\u{0F3C}', '\u{0F3D}'),
+        ('\u{169B}', '\u{169C}'),
+        ('\u{2045}', '\u{2046}'),
+        ('\u{207D}', '\u{207E}'),
+        ('\u{208D}', '\u{208E}'),
+        ('\u{2308}', '\u{2309}'),
+        ('\u{230A}', '\u{230B}'),
+        ('\u{2329}', '\u{232A}'),
+        ('\u{2768}', '\u{2769}'),
+        ('\u{276A}', '\u{276B}'),
+        ('\u{276C}', '\u{276D}'),
+        ('\u{276E}', '\u{276F}'),
+        ('\u{2770}', '\u{2771}'),
+        ('\u{2772}', '\u{2773}'),
+        ('\u{2774}', '\u{2775}'),
+        ('\u{27C5}', '\u{27C6}'),
+        ('\u{27E6}', '\u{27E7}'),
+        ('\u{27E8}', '\u{27E9}'),
+        ('\u{27EA}', '\u{27EB}'),
+        ('\u{27EC}', '\u{27ED}'),
+        ('\u{27EE}', '\u{27EF}'),
+        ('\u{2983}', '\u{2984}'),
+        ('\u{2985}', '\u{2986}'),
+        ('\u{2987}', '\u{2988}'),
+        ('\u{2989}', '\u{298A}'),
+        ('\u{298B}', '\u{298C}'),
+        ('\u{298D}', '\u{298E}'),
+        ('\u{298F}', '\u{2990}'),
+        ('\u{2991}', '\u{2992}'),
+        ('\u{2993}', '\u{2994}'),
+        ('\u{2995}', '\u{2996}'),
+        ('\u{2997}', '\u{2998}'),
+        ('\u{29D8}', '\u{29D9}'),
+        ('\u{29DA}', '\u{29DB}'),
+        ('\u{29FC}', '\u{29FD}'),
+        ('\u{2E22}', '\u{2E23}'),
+        ('\u{2E24}', '\u{2E25}'),
+        ('\u{2E26}', '\u{2E27}'),
+        ('\u{2E28}', '\u{2E29}'),
+        ('\u{3008}', '\u{3009}'),
+        ('\u{300A}', '\u{300B}'),
+        ('\u{300C}', '\u{300D}'),
+        ('\u{300E}', '\u{300F}'),
+        ('\u{3010}', '\u{3011}'),
+        ('\u{3014}', '\u{3015}'),
+        ('\u{3016}', '\u{3017}'),
+        ('\u{3018}', '\u{3019}'),
+        ('\u{301A}', '\u{301B}'),
+        ('\u{FE59}', '\u{FE5A}'),
+        ('\u{FE5B}', '\u{FE5C}'),
+        ('\u{FE5D}', '\u{FE5E}'),
+        ('\u{FF08}', '\u{FF09}'),
+        ('\u{FF3B}', '\u{FF3D}'),
+        ('\u{FF5B}', '\u{FF5D}'),
+        ('\u{FF5F}', '\u{FF60}'),
+        ('\u{FF62}', '\u{FF63}'),
+    ];
+    for &(open, close) in PAIRS {
+        if ch == open {
+            return Some((close, true));
+        }
+        if ch == close {
+            return Some((open, false));
+        }
+    }
+    None
+}
+
+/// Resolves FSI isolates by scanning forward to their matching PDI and
+/// returning whether the enclosed text starts with an RTL strong character.
+fn fsi_is_rtl(infos: &[CharInfo], start: usize) -> bool {
+    let mut depth = 0usize;
+    for info in &infos[start + 1..] {
+        match info.original {
+            BidiClass::LRI | BidiClass::RLI | BidiClass::FSI => depth += 1,
+            BidiClass::PDI => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            BidiClass::L if depth == 0 => return false,
+            BidiClass::R | BidiClass::AL if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Returns the visual runs for a single paragraph (no newlines).
@@ -70,6 +169,7 @@ pub(crate) fn visual_runs(text: &str) -> Vec<BidiRun> {
             CharInfo {
                 start,
                 end: start + ch.len_utf8(),
+                ch,
                 class,
                 original: class,
                 level: 0,
@@ -96,24 +196,33 @@ pub(crate) fn visual_runs(text: &str) -> Vec<BidiRun> {
         }
     }
 
-    // X1-X9: explicit embeddings, overrides and isolates (simplified stack).
+    // X1-X9: explicit embeddings, overrides and isolates. Isolate
+    // initiators push an isolate entry; PDI pops back to the matching
+    // isolate (ignoring any embeddings still open inside it).
     let mut stack = vec![Embedding {
         level: base_level,
         override_class: None,
+        isolate: false,
     }];
-    for info in &mut infos {
+    for idx in 0..infos.len() {
+        let original = infos[idx].original;
         let top = *stack.last().unwrap();
-        info.level = top.level;
-        match info.original {
+        infos[idx].level = top.level;
+        match original {
             BidiClass::RLE | BidiClass::RLI => {
                 if stack.len() < 125 {
                     let next = next_odd(top.level);
                     stack.push(Embedding {
                         level: next,
                         override_class: None,
+                        isolate: original == BidiClass::RLI,
                     });
                 }
-                info.class = BidiClass::BN;
+                infos[idx].class = if original == BidiClass::RLI {
+                    BidiClass::ON
+                } else {
+                    BidiClass::BN
+                };
             }
             BidiClass::LRE | BidiClass::LRI => {
                 if stack.len() < 125 {
@@ -121,9 +230,30 @@ pub(crate) fn visual_runs(text: &str) -> Vec<BidiRun> {
                     stack.push(Embedding {
                         level: next,
                         override_class: None,
+                        isolate: original == BidiClass::LRI,
                     });
                 }
-                info.class = BidiClass::BN;
+                infos[idx].class = if original == BidiClass::LRI {
+                    BidiClass::ON
+                } else {
+                    BidiClass::BN
+                };
+            }
+            BidiClass::FSI => {
+                let rtl = fsi_is_rtl(&infos, idx);
+                if stack.len() < 125 {
+                    let next = if rtl {
+                        next_odd(top.level)
+                    } else {
+                        next_even(top.level)
+                    };
+                    stack.push(Embedding {
+                        level: next,
+                        override_class: None,
+                        isolate: true,
+                    });
+                }
+                infos[idx].class = BidiClass::ON;
             }
             BidiClass::RLO => {
                 if stack.len() < 125 {
@@ -131,9 +261,10 @@ pub(crate) fn visual_runs(text: &str) -> Vec<BidiRun> {
                     stack.push(Embedding {
                         level: next,
                         override_class: Some(BidiClass::R),
+                        isolate: false,
                     });
                 }
-                info.class = BidiClass::BN;
+                infos[idx].class = BidiClass::BN;
             }
             BidiClass::LRO => {
                 if stack.len() < 125 {
@@ -141,20 +272,33 @@ pub(crate) fn visual_runs(text: &str) -> Vec<BidiRun> {
                     stack.push(Embedding {
                         level: next,
                         override_class: Some(BidiClass::L),
+                        isolate: false,
                     });
                 }
-                info.class = BidiClass::BN;
+                infos[idx].class = BidiClass::BN;
             }
-            BidiClass::PDF | BidiClass::PDI => {
-                if stack.len() > 1 {
+            BidiClass::PDF => {
+                if stack.len() > 1 && !stack.last().unwrap().isolate {
                     stack.pop();
                 }
-                info.level = stack.last().unwrap().level;
-                info.class = BidiClass::BN;
+                infos[idx].level = stack.last().unwrap().level;
+                infos[idx].class = BidiClass::BN;
+            }
+            BidiClass::PDI => {
+                if stack.len() > 1 {
+                    while stack.len() > 1 {
+                        let entry = stack.pop().unwrap();
+                        if entry.isolate {
+                            break;
+                        }
+                    }
+                }
+                infos[idx].level = stack.last().unwrap().level;
+                infos[idx].class = BidiClass::ON;
             }
             _ => {
                 if let Some(over) = top.override_class {
-                    info.class = over;
+                    infos[idx].class = over;
                 }
             }
         }
@@ -232,6 +376,78 @@ pub(crate) fn visual_runs(text: &str) -> Vec<BidiRun> {
         }
     }
 
+    // N0: resolve paired brackets using the enclosed strong types and the
+    // preceding strong context.
+    {
+        let mut open_stack: Vec<(usize, char)> = Vec::new();
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for idx in 0..n {
+            if infos[idx].class != BidiClass::ON {
+                continue;
+            }
+            let Some((_pair, is_open)) = bracket_pair(infos[idx].ch) else {
+                continue;
+            };
+            if is_open {
+                if open_stack.len() < 63 {
+                    open_stack.push((idx, infos[idx].ch));
+                }
+            } else if let Some(pos) = open_stack
+                .iter()
+                .rposition(|&(open_idx, open_ch)| {
+                    open_idx < idx
+                        && infos[open_idx].level == infos[idx].level
+                        && bracket_pair(open_ch).is_some_and(|(close, open)| open && close == infos[idx].ch)
+                })
+            {
+                let (open_idx, _) = open_stack[pos];
+                open_stack.truncate(pos);
+                pairs.push((open_idx, idx));
+            }
+        }
+        for &(open_idx, close_idx) in &pairs {
+            let level = infos[open_idx].level;
+            let embedding = if level % 2 == 1 {
+                BidiClass::R
+            } else {
+                BidiClass::L
+            };
+            let opposite = if embedding == BidiClass::R {
+                BidiClass::L
+            } else {
+                BidiClass::R
+            };
+            let mut found_embedding = false;
+            let mut found_opposite = false;
+            for info in &infos[open_idx + 1..close_idx] {
+                match strong_dir(info.class) {
+                    Some(dir) if dir == embedding => found_embedding = true,
+                    Some(_) => found_opposite = true,
+                    None => {}
+                }
+            }
+            let resolved = if found_embedding {
+                Some(embedding)
+            } else if found_opposite {
+                let prev = infos[..open_idx]
+                    .iter()
+                    .rev()
+                    .find_map(|info| strong_dir(info.class));
+                if prev == Some(opposite) {
+                    Some(opposite)
+                } else {
+                    Some(embedding)
+                }
+            } else {
+                None
+            };
+            if let Some(dir) = resolved {
+                infos[open_idx].class = dir;
+                infos[close_idx].class = dir;
+            }
+        }
+    }
+
     // N1/N2: resolve neutral runs using surrounding strong directions.
     let mut i = 0;
     while i < n {
@@ -255,22 +471,25 @@ pub(crate) fn visual_runs(text: &str) -> Vec<BidiRun> {
             continue;
         }
         let start = i;
+        let run_level = infos[start].level;
         while i < n {
             let c = infos[i].class;
-            if matches!(
-                c,
-                BidiClass::ON
-                    | BidiClass::WS
-                    | BidiClass::S
-                    | BidiClass::B
-                    | BidiClass::ES
-                    | BidiClass::ET
-                    | BidiClass::CS
-                    | BidiClass::FSI
-                    | BidiClass::LRI
-                    | BidiClass::RLI
-                    | BidiClass::PDI
-            ) {
+            if infos[i].level == run_level
+                && matches!(
+                    c,
+                    BidiClass::ON
+                        | BidiClass::WS
+                        | BidiClass::S
+                        | BidiClass::B
+                        | BidiClass::ES
+                        | BidiClass::ET
+                        | BidiClass::CS
+                        | BidiClass::FSI
+                        | BidiClass::LRI
+                        | BidiClass::RLI
+                        | BidiClass::PDI
+                )
+            {
                 i += 1;
             } else {
                 break;
@@ -452,6 +671,44 @@ mod tests {
         assert_eq!(&"مرحبا 123"[runs[1].start..runs[1].end], "مرحبا ");
         assert!(runs[0].level % 2 == 0);
         assert!(runs[1].level % 2 == 1);
+    }
+
+    #[test]
+    fn paired_brackets_resolve_under_embedding_direction() {
+        assert_eq!(bracket_pair('('), Some((')', true)));
+        assert_eq!(bracket_pair(')'), Some(('(', false)));
+        assert_eq!(bracket_pair('\u{3008}'), Some(('\u{3009}', true)));
+        // N0: preceding strong L and enclosed opposite strong R makes the
+        // bracket pair resolve to the embedding direction L, so ')' stays in
+        // an LTR run instead of joining the RTL run.
+        let text = "b(\u{05D0})\u{05D2}";
+        let runs = visual_runs(text);
+        assert!(
+            runs.iter()
+                .any(|r| r.level == 0 && text[r.start..r.end].contains(')')),
+            "runs={runs:?}"
+        );
+    }
+
+    #[test]
+    fn isolates_use_matching_pdi_and_fsi_direction() {
+        // FSI scans its content: 1 then Hebrew => RTL isolate at level 1,
+        // pushing the EN digit to implicit level 2.
+        let text = "a\u{2068}1\u{05D0}\u{2069}b";
+        let runs = visual_runs(text);
+        assert!(
+            runs.iter()
+                .any(|r| r.level == 2 && &text[r.start..r.end] == "1"),
+            "runs={runs:?}"
+        );
+        // LRI inside an RTL paragraph pushes its Latin content to level 2.
+        let text = "\u{05D0}\u{2066}a\u{2069}\u{05D1}";
+        let runs = visual_runs(text);
+        assert!(
+            runs.iter()
+                .any(|r| r.level == 2 && &text[r.start..r.end] == "a"),
+            "runs={runs:?}"
+        );
     }
 
     #[test]

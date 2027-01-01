@@ -69,7 +69,8 @@ pub use hot::{
 pub use icon::{default_icon_search_paths, find_theme_icon, IconTheme};
 pub use image::{
     decode_animation_bytes, decode_image_bytes, decode_image_bytes_with_limits,
-    decode_svg_bytes_with_limits, decode_svg_bytes_with_size, generate_mip_chain,
+    decode_svg_bytes_with_diagnostics, decode_svg_bytes_with_limits, decode_svg_bytes_with_size,
+    generate_mip_chain,
     is_svg_bytes, load_animation_file, load_image_file, load_image_file_with_limits,
     resize_rgba, AnimationFrame, AnimatedImage, CacheBudget, FrameAnimation, ImageCache,
     ImageData, ImageDecodeLimits, ImageError, ImageLoader,

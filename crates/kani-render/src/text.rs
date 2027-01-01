@@ -231,6 +231,12 @@ pub struct PositionedGlyph {
     pub color: Option<Color>,
     /// Draw an underline beneath this glyph.
     pub underline: bool,
+    /// Draw a strikethrough line through this glyph.
+    pub strike: bool,
+    /// Optional rich-text background fill painted behind this glyph.
+    pub background: Option<Color>,
+    /// Index of the shaped line this glyph belongs to.
+    pub line_index: usize,
     /// Effective font size for this glyph (rich spans may override the base).
     pub font_size: f32,
 }
@@ -243,6 +249,8 @@ pub struct TextLayout {
     pub lines: usize,
     /// Width of each shaped line, used by alignment.
     pub line_widths: Vec<f32>,
+    /// Per-line horizontal alignment (rich text `text-align` / `<p align>`).
+    pub line_alignments: Vec<HorizontalAlignment>,
     /// Effective line height in pixels.
     pub line_height: f32,
     pub glyphs: Vec<PositionedGlyph>,
@@ -859,6 +867,7 @@ impl FontStore {
                 },
                 lines: line_count,
                 line_widths: Vec::new(),
+                line_alignments: vec![style.horizontal_alignment; line_count],
                 line_height,
                 glyphs: Vec::new(),
                 metrics: Some(metrics),
@@ -873,6 +882,7 @@ impl FontStore {
         let line_height = style.line_height.unwrap_or(metrics.line_height).max(0.0);
         let mut glyphs = Vec::new();
         let mut line_widths = Vec::with_capacity(lines_units.len());
+        let mut line_alignments = Vec::with_capacity(lines_units.len());
         let mut max_line_width = 0.0f32;
         for (line_index, units) in lines_units.iter().enumerate() {
             let line = line_from_units(units);
@@ -882,8 +892,14 @@ impl FontStore {
                 style,
                 &line,
                 baseline,
+                line_index,
                 Some(&mut glyphs),
             );
+            let alignment = units
+                .iter()
+                .find_map(|u| u.style.text_align)
+                .unwrap_or(style.horizontal_alignment);
+            line_alignments.push(alignment);
             line_widths.push(width);
             max_line_width = max_line_width.max(width);
         }
@@ -894,6 +910,7 @@ impl FontStore {
                 + metrics.descent,
             lines: line_count,
             line_widths,
+            line_alignments,
             line_height,
             glyphs,
             metrics: Some(metrics),
@@ -1200,6 +1217,7 @@ fn shape_styled_line(
     base: &TextStyle,
     line: &StyledLine,
     baseline: f32,
+    line_index: usize,
     mut out: Option<&mut Vec<PositionedGlyph>>,
 ) -> f32 {
     if line.text.is_empty() {
@@ -1276,6 +1294,9 @@ fn shape_styled_line(
                                 font: face,
                                 color: span_style.color,
                                 underline: span_style.underline,
+                                strike: span_style.strike,
+                                background: span_style.background,
+                                line_index,
                                 font_size: size,
                             });
                         }
@@ -1290,7 +1311,7 @@ fn shape_styled_line(
 }
 
 fn measure_styled_line(store: &mut FontStore, base: &TextStyle, line: &StyledLine) -> f32 {
-    shape_styled_line(store, base, line, 0.0, None)
+    shape_styled_line(store, base, line, 0.0, 0, None)
 }
 
 fn is_break_after_unit(unit: &StyledUnit) -> bool {
@@ -2053,10 +2074,16 @@ pub struct GlyphAtlas {
     shelf_y: u32,
     shelf_h: u32,
     dirty: bool,
+    /// Bounding box `(x, y, width, height)` of pixels dirtied since the last
+    /// upload, or `None` when clean. `dirty_full` marks a whole-page update.
+    dirty_rect: Option<(u32, u32, u32, u32)>,
+    dirty_full: bool,
     max_bytes: usize,
     peak_bytes: usize,
     evictions: u64,
     clears: u64,
+    uploaded_pixels: u64,
+    upload_count: u64,
 }
 
 /// Placement of a glyph inside the atlas plus texture coordinates.
@@ -2110,10 +2137,14 @@ impl GlyphAtlas {
             shelf_y: 0,
             shelf_h: 0,
             dirty: false,
+            dirty_rect: None,
+            dirty_full: false,
             max_bytes,
             peak_bytes: 0,
             evictions: 0,
             clears: 0,
+            uploaded_pixels: 0,
+            upload_count: 0,
         }
     }
 
@@ -2171,8 +2202,70 @@ impl GlyphAtlas {
         self.dirty
     }
 
+    /// Bounding box of the pixels changed since the last upload, or `None`
+    /// when the atlas is clean. The renderer uploads only this sub-rectangle
+    /// so inserting one new glyph does not re-upload the whole page.
+    pub fn pending_dirty_bounds(&self) -> Option<(u32, u32, u32, u32)> {
+        if !self.dirty {
+            return None;
+        }
+        if self.dirty_full {
+            return Some((0, 0, self.width, self.height));
+        }
+        self.dirty_rect
+    }
+
+    /// Cumulative atlas pixels uploaded (area of dirty rectangles passed to
+    /// [`GlyphAtlas::mark_uploaded`]).
+    pub fn uploaded_pixels(&self) -> u64 {
+        self.uploaded_pixels
+    }
+
+    /// Cumulative number of uploads/flushes.
+    pub fn upload_count(&self) -> u64 {
+        self.upload_count
+    }
+
+    fn mark_region_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.dirty = true;
+        if self.dirty_full {
+            return;
+        }
+        let (x0, y0, x1, y1) = match self.dirty_rect {
+            Some((rx, ry, rw, rh)) => (
+                rx.min(x),
+                ry.min(y),
+                (rx + rw).max(x + w),
+                (ry + rh).max(y + h),
+            ),
+            None => (x, y, x + w, y + h),
+        };
+        self.dirty_rect = Some((x0, y0, x1 - x0, y1 - y0));
+    }
+
+    fn mark_full_dirty(&mut self) {
+        self.dirty = true;
+        self.dirty_full = true;
+        self.dirty_rect = Some((0, 0, self.width, self.height));
+    }
+
     pub fn mark_uploaded(&mut self) {
+        if self.dirty {
+            let (x, y, w, h) = if self.dirty_full {
+                (0, 0, self.width, self.height)
+            } else {
+                self.dirty_rect.unwrap_or((0, 0, 0, 0))
+            };
+            self.uploaded_pixels = self.uploaded_pixels.saturating_add(w as u64 * h as u64);
+            let _ = (x, y);
+            self.upload_count = self.upload_count.saturating_add(1);
+        }
         self.dirty = false;
+        self.dirty_full = false;
+        self.dirty_rect = None;
     }
 
     fn ensure_storage(&mut self) {
@@ -2193,12 +2286,14 @@ impl GlyphAtlas {
             self.evict_all_entries();
             self.clears += 1;
             self.dirty = true;
+            self.dirty_full = false;
+            self.dirty_rect = None;
             return;
         }
         self.pixels.fill(0);
         self.evict_all_entries();
         self.clears += 1;
-        self.dirty = true;
+        self.mark_full_dirty();
     }
 
     /// Clears all entries and releases the CPU pixel allocation back to the
@@ -2211,6 +2306,8 @@ impl GlyphAtlas {
         self.shelf_y = 0;
         self.shelf_h = 0;
         self.dirty = false;
+        self.dirty_full = false;
+        self.dirty_rect = None;
         self.clears += 1;
     }
 
@@ -2281,7 +2378,7 @@ impl GlyphAtlas {
         }
         self.shelf_x += w + PAD;
         self.shelf_h = self.shelf_h.max(h + PAD);
-        self.dirty = true;
+        self.mark_region_dirty(x, y, w, h);
         let region = AtlasRegion {
             uv: [
                 x as f32 / self.width as f32,
@@ -2346,7 +2443,7 @@ impl GlyphAtlas {
         }
         self.shelf_x += w + PAD;
         self.shelf_h = self.shelf_h.max(h + PAD);
-        self.dirty = true;
+        self.mark_region_dirty(x, y, w, h);
         let region = AtlasRegion {
             uv: [
                 x as f32 / self.width as f32,

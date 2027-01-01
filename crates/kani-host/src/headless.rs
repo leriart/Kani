@@ -93,6 +93,8 @@ pub struct HeadlessShell {
     diagnostics: usize,
     gpu: Option<GpuShared>,
     renderers: BTreeMap<WindowId, Renderer>,
+    /// FontLoader keys already registered into each window renderer.
+    registered_fonts: BTreeMap<WindowId, std::collections::BTreeSet<(String, usize)>>,
     frame_dirty: bool,
     input_state: HostInputState,
     x11_live: Option<X11LiveController>,
@@ -123,6 +125,7 @@ impl HeadlessShell {
             diagnostics: 0,
             gpu: None,
             renderers: BTreeMap::new(),
+            registered_fonts: BTreeMap::new(),
             frame_dirty: true,
             input_state: HostInputState::default(),
             x11_live,
@@ -149,6 +152,7 @@ impl HeadlessShell {
             diagnostics: 0,
             gpu: None,
             renderers: BTreeMap::new(),
+            registered_fonts: BTreeMap::new(),
             frame_dirty: true,
             input_state: HostInputState::default(),
             x11_live: None,
@@ -1352,6 +1356,7 @@ impl HeadlessShell {
         let live_ids: std::collections::HashSet<WindowId> =
             self.session.windows().map(|record| record.id).collect();
         self.renderers.retain(|id, _| live_ids.contains(id));
+        self.registered_fonts.retain(|id, _| live_ids.contains(id));
 
         let gpu = match &self.gpu {
             Some(gpu) => gpu.clone(),
@@ -1361,6 +1366,7 @@ impl HeadlessShell {
                 created
             }
         };
+        let loaded_fonts = self.runtime.runtime().loaded_fonts();
         for (window, object, logical_width, logical_height, scale) in
             candidates.into_iter().take(max_windows)
         {
@@ -1396,6 +1402,15 @@ impl HeadlessShell {
                 self.renderers.insert(window, created);
             }
             let target = self.renderers.get_mut(&window).expect("renderer inserted");
+            {
+                let seen = self.registered_fonts.entry(window).or_default();
+                for (key, bytes) in &loaded_fonts {
+                    let signature = (key.clone(), bytes.len());
+                    if seen.insert(signature) {
+                        target.register_font_data(bytes.clone());
+                    }
+                }
+            }
             if target.size() != Some((render_width, render_height)) {
                 target.resize(render_width, render_height)?;
             }
@@ -1444,6 +1459,11 @@ impl HeadlessShell {
         self.renderers.get(&window)
     }
 
+    /// Mutable offscreen renderer for one window (for tests/inspection).
+    pub fn renderer_mut(&mut self, window: WindowId) -> Option<&mut Renderer> {
+        self.renderers.get_mut(&window)
+    }
+
     /// Shut down every surface and popup cleanly.
     pub fn shutdown(&mut self) -> Result<(), HostError> {
         if let Some(mut worker) = self.x11_live.take() {
@@ -1452,6 +1472,7 @@ impl HeadlessShell {
         self.release_protocol_bindings()?;
         self.session.shutdown()?;
         self.renderers.clear();
+        self.registered_fonts.clear();
         if let Some(gpu) = &self.gpu {
             gpu.set_layer_pool_limits(0, 0);
         }

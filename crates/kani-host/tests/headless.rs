@@ -170,3 +170,73 @@ fn headless_host_renders_window_scenes_offscreen_when_gpu_available() {
         Err(other) => panic!("unexpected host error: {other}"),
     }
 }
+
+#[test]
+fn headless_host_propagates_font_loader_fonts_to_renderer_font_store() {
+    fn find_font(dir: &std::path::Path, depth: usize) -> Option<std::path::PathBuf> {
+        if depth > 5 {
+            return None;
+        }
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find_font(&path, depth + 1) {
+                    return Some(found);
+                }
+            } else if matches!(
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref(),
+                Some("ttf") | Some("otf")
+            ) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let Some(font_path) = find_font(std::path::Path::new("/usr/share/fonts"), 0)
+        .or_else(|| find_font(std::path::Path::new("/usr/local/share/fonts"), 0))
+    else {
+        eprintln!("kani-host: no system font for FontLoader test");
+        return;
+    };
+    let url = format!("file://{}", font_path.display());
+    let screens = vec![ScreenInfo::new("DP-1", 200, 100, 1.0).primary()];
+    let mut host = HeadlessShell::new(RuntimeConfig::isolated(), screens);
+    host.load_str(&format!(
+        r##"
+        import QtQuick
+        Rectangle {{
+            width: 200; height: 100; color: "#101010"
+            FontLoader {{ id: loader; source: "{url}" }}
+            Text {{
+                x: 8; y: 8
+                text: "FontLoader"
+                color: "#ffffff"
+                font.family: loader.name
+                font.pixelSize: 20
+            }}
+        }}
+        "##
+    ))
+    .expect("font shell loads");
+    let loaded_fonts = host.runtime().runtime().loaded_fonts();
+    assert!(!loaded_fonts.is_empty());
+    match host.render_offscreen(1, 64) {
+        Ok(summary) => {
+            let window = summary.windows[0].window;
+            let renderer = host.renderer_mut(window).expect("renderer");
+            let baseline = kani_render::FontStore::new();
+            assert!(
+                renderer.fonts_mut().face_count() > baseline.face_count(),
+                "loaded FontLoader face should be registered in the renderer store"
+            );
+        }
+        Err(HostError::Render(err)) => {
+            eprintln!("skipping GPU font propagation test: {err}");
+        }
+        Err(other) => panic!("unexpected host error: {other}"),
+    }
+}

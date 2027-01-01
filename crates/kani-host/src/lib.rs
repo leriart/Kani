@@ -331,6 +331,24 @@ impl ShellHost {
         Ok(std::mem::take(&mut self.frames))
     }
 
+    /// Register in-memory font data (for example a QML `FontLoader` font)
+    /// with every live window renderer's font store.
+    pub fn register_font_data(&mut self, data: Vec<u8>) {
+        for surface in self.renderers.values_mut() {
+            let _ = surface.renderer.register_font_data(data.clone());
+        }
+    }
+
+    /// Synchronize fonts loaded through QML `FontLoader` into every live
+    /// renderer. Call before rendering a scene built from `runtime`.
+    pub fn sync_runtime_fonts(&mut self, fonts: &[(String, Vec<u8>)]) {
+        for surface in self.renderers.values_mut() {
+            for (_, bytes) in fonts {
+                let _ = surface.renderer.register_font_data(bytes.clone());
+            }
+        }
+    }
+
     /// Render one scene to the window's wgpu surface and queue a frame
     /// callback request.
     pub fn render_window(&mut self, window: WindowId, scene: &Scene) -> Result<RenderStats, HostError> {

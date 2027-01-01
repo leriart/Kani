@@ -734,6 +734,24 @@ impl<'a> SvgParser<'a> {
 
 /// Tessellates fill and stroke of a shape path into colored local triangles.
 pub fn tessellate(path: &ShapePath, opacity: f32) -> Vec<TriVertex> {
+    tessellate_internal(path, opacity, None)
+}
+
+/// Tessellates a path using an optional gradient for the stroke paint (SVG
+/// `stroke="url(#...)"`). Fill uses the path's own solid/gradient paint.
+pub fn tessellate_with_stroke_gradient(
+    path: &ShapePath,
+    opacity: f32,
+    stroke_gradient: &Gradient,
+) -> Vec<TriVertex> {
+    tessellate_internal(path, opacity, Some(stroke_gradient))
+}
+
+fn tessellate_internal(
+    path: &ShapePath,
+    opacity: f32,
+    stroke_gradient: Option<&Gradient>,
+) -> Vec<TriVertex> {
     let contours = flatten_path(path);
     let mut out = Vec::new();
     let fill_paint = |p: [f32; 2]| -> Option<Color> {
@@ -761,10 +779,21 @@ pub fn tessellate(path: &ShapePath, opacity: f32) -> Vec<TriVertex> {
         }
     }
     if let Some(stroke) = &path.stroke {
-        if stroke.width > 0.0 && stroke.color.a > 0.0 {
-            let color = stroke.color.with_alpha(opacity);
-            for contour in &contours {
-                tessellate_stroke(contour, stroke, color, &mut out);
+        if stroke.width > 0.0 && (stroke.color.a > 0.0 || stroke_gradient.is_some()) {
+            match stroke_gradient {
+                Some(gradient) => {
+                    let paint = |p: [f32; 2]| sample_gradient(gradient, p).with_alpha(opacity);
+                    for contour in &contours {
+                        tessellate_stroke(contour, stroke, &paint, &mut out);
+                    }
+                }
+                None => {
+                    let color = stroke.color.with_alpha(opacity);
+                    let paint = |_p: [f32; 2]| color;
+                    for contour in &contours {
+                        tessellate_stroke(contour, stroke, &paint, &mut out);
+                    }
+                }
             }
         }
     }
@@ -899,6 +928,7 @@ fn point_in_triangle(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool
     !(has_neg && has_pos)
 }
 
+#[allow(dead_code)]
 fn push_tri(out: &mut Vec<TriVertex>, a: [f32; 2], b: [f32; 2], c: [f32; 2], color: Color) {
     let rgba = color.to_array();
     for p in [a, b, c] {
@@ -909,10 +939,25 @@ fn push_tri(out: &mut Vec<TriVertex>, a: [f32; 2], b: [f32; 2], c: [f32; 2], col
     }
 }
 
+fn push_tri_paint(
+    out: &mut Vec<TriVertex>,
+    a: [f32; 2],
+    b: [f32; 2],
+    c: [f32; 2],
+    paint: &dyn Fn([f32; 2]) -> Color,
+) {
+    for p in [a, b, c] {
+        out.push(TriVertex {
+            position: p,
+            color: paint(p).to_array(),
+        });
+    }
+}
+
 fn tessellate_stroke(
     contour: &FlatContour,
     stroke: &Stroke,
-    color: Color,
+    paint: &dyn Fn([f32; 2]) -> Color,
     out: &mut Vec<TriVertex>,
 ) {
     let mut pts: Vec<[f32; 2]> = Vec::with_capacity(contour.points.len() + 1);
@@ -947,7 +992,7 @@ fn tessellate_stroke(
             } else {
                 dash_stroke.cap = stroke.cap;
             }
-            tessellate_stroke(&dash_contour, &dash_stroke, color, out);
+            tessellate_stroke(&dash_contour, &dash_stroke, paint, out);
         }
         return;
     }
@@ -987,8 +1032,8 @@ fn tessellate_stroke(
         let p1 = [a2[0] - normal[0], a2[1] - normal[1]];
         let p2 = [b2[0] + normal[0], b2[1] + normal[1]];
         let p3 = [b2[0] - normal[0], b2[1] - normal[1]];
-        push_tri(out, p0, p1, p2, color);
-        push_tri(out, p1, p3, p2, color);
+        push_tri_paint(out, p0, p1, p2, paint);
+        push_tri_paint(out, p1, p3, p2, paint);
     }
     // Joins at interior vertices (all vertices for closed paths).
     let join_range = if contour.closed {
@@ -1022,10 +1067,10 @@ fn tessellate_stroke(
         let apex = if cross > 0.0 { p } else { p };
         match stroke.join {
             LineJoin::Round => {
-                push_disc(out, p, half, color);
+                push_disc_paint(out, p, half, paint);
             }
             LineJoin::Bevel => {
-                push_tri(out, apex, p0, p1, color);
+                push_tri_paint(out, apex, p0, p1, paint);
             }
             LineJoin::Miter => {
                 // Intersect the offset edges to get the miter tip.
@@ -1040,19 +1085,19 @@ fn tessellate_stroke(
                     Some(tip)
                         if dist(tip, p) <= miter_limit + 1e-3 =>
                     {
-                        push_tri(out, p, p0, tip, color);
-                        push_tri(out, p, tip, p1, color);
+                        push_tri_paint(out, p, p0, tip, paint);
+                        push_tri_paint(out, p, tip, p1, paint);
                     }
                     _ => {
-                        push_tri(out, p, p0, p1, color);
+                        push_tri_paint(out, p, p0, p1, paint);
                     }
                 }
             }
         }
     }
     if stroke.cap == LineCap::Round && !contour.closed {
-        push_disc(out, pts[0], half, color);
-        push_disc(out, *pts.last().unwrap(), half, color);
+        push_disc_paint(out, pts[0], half, paint);
+        push_disc_paint(out, *pts.last().unwrap(), half, paint);
     }
 }
 
@@ -1258,7 +1303,12 @@ fn scanline_fill(contours: &[Vec<[f32; 2]>], rule: FillRule) -> Vec<[[f32; 2]; 3
     tris
 }
 
-fn push_disc(out: &mut Vec<TriVertex>, center: [f32; 2], radius: f32, color: Color) {
+fn push_disc_paint(
+    out: &mut Vec<TriVertex>,
+    center: [f32; 2],
+    radius: f32,
+    paint: &dyn Fn([f32; 2]) -> Color,
+) {
     if radius <= 0.0 {
         return;
     }
@@ -1274,7 +1324,7 @@ fn push_disc(out: &mut Vec<TriVertex>, center: [f32; 2], radius: f32, color: Col
             center[0] + radius * a1.cos(),
             center[1] + radius * a1.sin(),
         ];
-        push_tri(out, center, p0, p1, color);
+        push_tri_paint(out, center, p0, p1, paint);
     }
 }
 

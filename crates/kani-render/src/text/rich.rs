@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Small HTML-like rich text parser used by text layout and rendering.
 //!
-//! Supported tags: `<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<font>` (color,
-//! size, face), `<span>` with CSS `style` for weight/style/decoration/color/
-//! size/family, `<code>`, `<br>` and `<p>`/`<div>` paragraph breaks. Character
-//! entities (`&amp;`, `&lt;`, `&#x2026;`, ...) are decoded.
+//! Supported tags: `<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<s>`/`<del>`,
+//! `<mark>`, `<font>` (color, size, face), `<span>` with inline CSS `style`
+//! (weight/style/decoration/color/background-color/size/family/alignment),
+//! `<code>`, headings, `<ul>`/`<ol>`/`<li>` lists, `<blockquote>`, `<br>` and
+//! `<p>`/`<div>` paragraph breaks with block alignment. Character entities
+//! (`&amp;`, `&lt;`, `&#x2026;`, ...) are decoded.
 
-use super::TextStyle;
+use super::{HorizontalAlignment, TextStyle};
 use crate::color::Color;
 
 /// Per-span style overrides produced by rich text markup.
@@ -15,9 +17,14 @@ pub struct SpanStyle {
     pub weight: u16,
     pub italic: bool,
     pub underline: bool,
+    pub strike: bool,
     pub color: Option<Color>,
+    pub background: Option<Color>,
     pub font_size: Option<f32>,
     pub font_family: Option<String>,
+    /// Per-span/block horizontal alignment override (from `<p align>` or
+    /// `text-align` in inline CSS).
+    pub text_align: Option<HorizontalAlignment>,
 }
 
 impl SpanStyle {
@@ -26,9 +33,12 @@ impl SpanStyle {
             weight: style.weight,
             italic: style.italic,
             underline: false,
+            strike: false,
             color: None,
+            background: None,
             font_size: None,
             font_family: None,
+            text_align: None,
         }
     }
 
@@ -66,6 +76,7 @@ pub fn parse_rich_text_styled(markup: &str, base: &TextStyle) -> Vec<RichTextSpa
     let mut pending = String::new();
     let mut pending_style = state.clone();
     let mut offset = 0usize;
+    let mut lists: Vec<(bool, usize)> = Vec::new();
 
     let flush = |out: &mut Vec<RichTextSpan>,
                  pending: &mut String,
@@ -103,22 +114,80 @@ pub fn parse_rich_text_styled(markup: &str, base: &TextStyle) -> Vec<RichTextSpa
                     let mut recognized = true;
                     let mut break_before = false;
                     let mut break_after = false;
+                    let mut prefix: Option<String> = None;
                     match tag.name.as_str() {
                         "br" => {}
                         "p" | "div" => {
-                            break_before = true;
-                            break_after = !self_closing;
+                            break_before = !closing;
+                            break_after = closing || self_closing;
+                            for (key, value) in &tag.attrs {
+                                if key == "align" {
+                                    next_style.text_align = parse_align(value);
+                                }
+                            }
+                        }
+                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                            break_before = !closing;
+                            break_after = closing || self_closing;
+                            next_style.weight = 700;
+                            let scale = match tag.name.as_str() {
+                                "h1" => 2.0,
+                                "h2" => 1.6,
+                                "h3" => 1.35,
+                                "h4" => 1.2,
+                                "h5" => 1.1,
+                                _ => 1.0,
+                            };
+                            next_style.font_size = Some((base.font_size * scale).max(1.0));
+                        }
+                        "blockquote" => {
+                            break_before = !closing;
+                            break_after = closing || self_closing;
+                            next_style.italic = true;
+                        }
+                        "ul" | "ol" => {
+                            break_before = !closing;
+                            if !closing {
+                                lists.push((tag.name == "ol", 0));
+                            } else if let Some(pos) =
+                                lists.iter().rposition(|(ordered, _)| *ordered == (tag.name == "ol"))
+                            {
+                                lists.remove(pos);
+                            }
+                            break_after = closing || self_closing;
+                        }
+                        "li" => {
+                            break_before = !closing;
+                            break_after = closing || self_closing;
+                            if closing {
+                                // list item close only ends the line
+                            } else if let Some((ordered, counter)) = lists.last_mut() {
+                                if *ordered {
+                                    *counter += 1;
+                                    prefix = Some(format!("{counter}. "));
+                                } else {
+                                    prefix = Some("\u{2022} ".to_string());
+                                }
+                            }
                         }
                         "b" | "strong" => {
                             next_style.weight = 700;
                         }
-                        "i" | "em" => {
+                        "i" | "em" | "cite" | "var" => {
                             next_style.italic = true;
                         }
                         "u" | "ins" => {
                             next_style.underline = true;
                         }
-                        "code" | "pre" | "tt" => {
+                        "s" | "strike" | "del" => {
+                            next_style.strike = true;
+                        }
+                        "mark" => {
+                            if next_style.background.is_none() {
+                                next_style.background = Some(Color::rgb(255, 255, 0));
+                            }
+                        }
+                        "code" | "pre" | "tt" | "kbd" | "samp" => {
                             next_style.font_family = Some("monospace".to_string());
                         }
                         "font" => {
@@ -144,7 +213,7 @@ pub fn parse_rich_text_styled(markup: &str, base: &TextStyle) -> Vec<RichTextSpa
                                 }
                             }
                         }
-                        "span" => {
+                        "span" | "a" | "small" | "big" | "sub" | "sup" => {
                             for (key, value) in &tag.attrs {
                                 match key.as_str() {
                                     "style" => apply_css_style(value, &mut next_style, base.font_size),
@@ -153,8 +222,23 @@ pub fn parse_rich_text_styled(markup: &str, base: &TextStyle) -> Vec<RichTextSpa
                                             next_style.color = Some(color);
                                         }
                                     }
+                                    "align" => {
+                                        next_style.text_align = parse_align(value);
+                                    }
+                                    "size" if tag.name == "font" => {
+                                        if let Some(size) = parse_font_size(value, base.font_size) {
+                                            next_style.font_size = Some(size);
+                                        }
+                                    }
                                     _ => {}
                                 }
+                            }
+                            if tag.name == "small" {
+                                next_style.font_size =
+                                    Some((base.font_size * 0.85).max(1.0));
+                            } else if tag.name == "big" {
+                                next_style.font_size =
+                                    Some((base.font_size * 1.25).max(1.0));
                             }
                         }
                         _ => recognized = false,
@@ -168,8 +252,10 @@ pub fn parse_rich_text_styled(markup: &str, base: &TextStyle) -> Vec<RichTextSpa
                                 state = saved;
                             } else if matches!(
                                 tag.name.as_str(),
-                                "b" | "strong" | "i" | "em" | "u" | "ins" | "font" | "span"
-                                    | "code" | "pre" | "tt"
+                                "b" | "strong" | "i" | "em" | "u" | "ins" | "s" | "strike"
+                                    | "del" | "mark" | "font" | "span" | "code" | "pre" | "tt"
+                                    | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
+                                    | "a" | "small" | "big" | "sub" | "sup"
                             ) {
                                 state = stack
                                     .last()
@@ -180,12 +266,23 @@ pub fn parse_rich_text_styled(markup: &str, base: &TextStyle) -> Vec<RichTextSpa
                             if !ends_with_newline(&out, &pending) {
                                 pending.push('\n');
                             }
-                        } else if !self_closing {
+                        } else if !self_closing && !matches!(tag.name.as_str(), "li") {
+                            stack.push((tag.name.clone(), state.clone()));
+                            state = next_style;
+                        } else if !self_closing && matches!(tag.name.as_str(), "li") {
+                            // List item marker is emitted as its own styled text,
+                            // and the item body inherits the current style.
                             stack.push((tag.name.clone(), state.clone()));
                             state = next_style;
                         }
-                        if break_before && !ends_with_newline(&out, &pending) {
+                        if break_before
+                            && (!out.is_empty() || !pending.is_empty())
+                            && !ends_with_newline(&out, &pending)
+                        {
                             pending.push('\n');
+                        }
+                        if let Some(marker) = prefix {
+                            pending.push_str(&marker);
                         }
                         if break_after && !ends_with_newline(&out, &pending) {
                             pending.push('\n');
@@ -346,24 +443,34 @@ fn parse_color(value: &str) -> Result<Color, ()> {
 
 fn parse_font_size(value: &str, base_size: f32) -> Option<f32> {
     let trimmed = value.trim().to_ascii_lowercase();
-    let numeric = trimmed
-        .trim_end_matches("px")
-        .trim_end_matches("pt")
-        .trim();
-    let n: f32 = numeric.parse().ok()?;
+    let (numeric, scale) = if let Some(v) = trimmed.strip_suffix("px") {
+        (v, 1.0)
+    } else if let Some(v) = trimmed.strip_suffix("pt") {
+        (v, 4.0 / 3.0)
+    } else if let Some(v) = trimmed.strip_suffix("rem") {
+        (v, 16.0)
+    } else if let Some(v) = trimmed.strip_suffix("em") {
+        (v, base_size.max(1.0))
+    } else if let Some(v) = trimmed.strip_suffix('%') {
+        (v, base_size.max(1.0) / 100.0)
+    } else {
+        (trimmed.as_str(), 1.0)
+    };
+    let n: f32 = numeric.trim().parse().ok()?;
     if !n.is_finite() || n <= 0.0 {
         return None;
     }
-    if !trimmed.ends_with("px") && !trimmed.ends_with("pt") && n <= 7.0 && n.fract() == 0.0 {
+    if scale == 1.0
+        && !trimmed.ends_with("px")
+        && !trimmed.ends_with("pt")
+        && n <= 7.0
+        && n.fract() == 0.0
+    {
         const SIZES: [f32; 7] = [10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0];
         let idx = (n.round() as usize).clamp(1, 7) - 1;
         return Some(SIZES[idx]);
     }
-    if trimmed.ends_with("pt") {
-        Some(n * 4.0 / 3.0)
-    } else {
-        Some(n.max(base_size * 0.1))
-    }
+    Some((n * scale).max(base_size * 0.1))
 }
 
 fn apply_css_style(value: &str, style: &mut SpanStyle, base_size: f32) {
@@ -388,16 +495,39 @@ fn apply_css_style(value: &str, style: &mut SpanStyle, base_size: f32) {
             "font-style" => {
                 if val.eq_ignore_ascii_case("italic") || val.eq_ignore_ascii_case("oblique") {
                     style.italic = true;
+                } else if val.eq_ignore_ascii_case("normal") {
+                    style.italic = false;
                 }
             }
             "text-decoration" | "text-decoration-line" => {
-                if val.to_ascii_lowercase().contains("underline") {
-                    style.underline = true;
+                let lower = val.to_ascii_lowercase();
+                if lower.contains("none") {
+                    style.underline = false;
+                    style.strike = false;
+                } else {
+                    if lower.contains("underline") {
+                        style.underline = true;
+                    }
+                    if lower.contains("line-through") {
+                        style.strike = true;
+                    }
                 }
             }
             "color" => {
                 if let Ok(color) = parse_color(val) {
                     style.color = Some(color);
+                }
+            }
+            "background" | "background-color" => {
+                if val.eq_ignore_ascii_case("transparent") || val.eq_ignore_ascii_case("none") {
+                    style.background = None;
+                } else if let Ok(color) = parse_color(val) {
+                    style.background = Some(color);
+                }
+            }
+            "text-align" | "align" => {
+                if let Some(align) = parse_align(val) {
+                    style.text_align = Some(align);
                 }
             }
             "font-size" => {
@@ -416,8 +546,43 @@ fn apply_css_style(value: &str, style: &mut SpanStyle, base_size: f32) {
                     style.font_family = Some(family.to_string());
                 }
             }
+            "font" => {
+                // Minimal font shorthand: style/weight/size/family.
+                let tokens: Vec<&str> = val.split_whitespace().collect();
+                for (i, tok) in tokens.iter().enumerate() {
+                    if let Some(size) = parse_font_size(tok, base_size) {
+                        style.font_size = Some(size);
+                        if let Some(family) = tokens.get(i + 1) {
+                            let family = family
+                                .split(',')
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .trim_matches(|c| c == '"' || c == '\'');
+                            if !family.is_empty() {
+                                style.font_family = Some(family.to_string());
+                            }
+                        }
+                        break;
+                    }
+                    if tok.eq_ignore_ascii_case("italic") || tok.eq_ignore_ascii_case("oblique") {
+                        style.italic = true;
+                    } else if tok.eq_ignore_ascii_case("bold") || tok.eq_ignore_ascii_case("700") {
+                        style.weight = 700;
+                    }
+                }
+            }
             _ => {}
         }
+    }
+}
+
+fn parse_align(value: &str) -> Option<HorizontalAlignment> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "left" | "start" | "justify" => Some(HorizontalAlignment::Left),
+        "center" | "middle" => Some(HorizontalAlignment::Center),
+        "right" | "end" => Some(HorizontalAlignment::Right),
+        _ => None,
     }
 }
 

@@ -41,6 +41,7 @@ use crate::shader::{validate_user_shader, MAX_USER_UNIFORM_VECTORS, MAX_USER_UNI
 use crate::shape::{tessellate, TriVertex};
 use crate::stats::{current_rss_bytes, RenderStats};
 use crate::text::{
+    PositionedGlyph,
     rasterize_color_glyph, rasterize_glyph, ColorGlyphCache, FontStore, GlyphAtlas, GlyphCache,
     GlyphCacheKey, HorizontalAlignment, VerticalAlignment,
 };
@@ -2527,25 +2528,66 @@ impl Renderer {
             if state.atlas.is_dirty() && state.atlas.pixels().len() >= atlas_expected {
                 let aw = state.atlas.width();
                 let ah = state.atlas.height();
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &state.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    state.atlas.pixels(),
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(aw * 4),
-                        rows_per_image: Some(ah),
-                    },
-                    wgpu::Extent3d {
-                        width: aw,
-                        height: ah,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                if let Some((rx, ry, rw, rh)) = state.atlas.pending_dirty_bounds() {
+                    if rw > 0 && rh > 0 {
+                        let w = rw.min(aw);
+                        let h = rh.min(ah);
+                        let origin = wgpu::Origin3d { x: rx.min(aw - 1), y: ry.min(ah - 1), z: 0 };
+                        let src = state.atlas.pixels();
+                        if origin.x == 0 && origin.y == 0 && w == aw && h == ah {
+                            self.queue.write_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &state.texture,
+                                    mip_level: 0,
+                                    origin,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                src,
+                                wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(aw * 4),
+                                    rows_per_image: Some(ah),
+                                },
+                                wgpu::Extent3d {
+                                    width: w,
+                                    height: h,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                        } else {
+                            // Upload only the dirty sub-rectangle; crop rows
+                            // into a compact staging buffer so bytes_per_row
+                            // matches the write extent.
+                            let mut cropped = Vec::with_capacity((w * h * 4) as usize);
+                            let ox = origin.x as usize;
+                            let oy = origin.y as usize;
+                            for row in 0..h as usize {
+                                let start = ((oy + row) * aw as usize + ox) * 4;
+                                let end = start + w as usize * 4;
+                                cropped.extend_from_slice(&src[start..end]);
+                            }
+                            self.queue.write_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &state.texture,
+                                    mip_level: 0,
+                                    origin,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                &cropped,
+                                wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(w * 4),
+                                    rows_per_image: Some(h),
+                                },
+                                wgpu::Extent3d {
+                                    width: w,
+                                    height: h,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                        }
+                    }
+                }
                 state.atlas.mark_uploaded();
             }
         }
@@ -3696,16 +3738,81 @@ impl Renderer {
                 if layout.glyphs.is_empty() {
                     return Ok(());
                 }
-                let offset_x = match style.horizontal_alignment {
-                    HorizontalAlignment::Left => 0.0,
-                    HorizontalAlignment::Center => (r.size[0] - layout.width) * 0.5,
-                    HorizontalAlignment::Right => r.size[0] - layout.width,
-                };
                 let offset_y = match style.vertical_alignment {
                     VerticalAlignment::Top => 0.0,
                     VerticalAlignment::Center => (r.size[1] - layout.height) * 0.5,
                     VerticalAlignment::Bottom => r.size[1] - layout.height,
                 };
+                let line_offset_x = |g: &PositionedGlyph| -> f32 {
+                    let line_index = g
+                        .line_index
+                        .min(layout.line_widths.len().saturating_sub(1));
+                    let line_width = layout
+                        .line_widths
+                        .get(line_index)
+                        .copied()
+                        .unwrap_or(layout.width);
+                    let align = layout
+                        .line_alignments
+                        .get(line_index)
+                        .copied()
+                        .unwrap_or(style.horizontal_alignment);
+                    match align {
+                        HorizontalAlignment::Left => 0.0,
+                        HorizontalAlignment::Center => (r.size[0] - line_width) * 0.5,
+                        HorizontalAlignment::Right => r.size[0] - line_width,
+                    }
+                };
+                let make_text_rect = |local_x: f32,
+                                      local_y: f32,
+                                      width: f32,
+                                      height: f32,
+                                      color: Color|
+                 -> RectInstance {
+                    let world = r.transform.transform_point([local_x, local_y]);
+                    RectInstance {
+                        matrix: r.transform.linear(),
+                        translation: world,
+                        size: [width, height],
+                        color: color.with_alpha(effective_opacity).to_array(),
+                        clip,
+                        aux: [0.0; 4],
+                        grad0: [0.0; 4],
+                        grad1: [0.0; 4],
+                        stops: [[0.0; 4]; 4],
+                        stop_pos: [0.0; 4],
+                        border_color: [0.0; 4],
+                    }
+                };
+                let mut backgrounds: Vec<RectInstance> = Vec::new();
+                for g in &layout.glyphs {
+                    if let Some(bg) = g.background {
+                        let size = if g.font_size > 0.0 { g.font_size } else { style.font_size };
+                        let local_x = g.x + line_offset_x(g);
+                        let local_y = g.y + offset_y - size * 0.85;
+                        backgrounds.push(make_text_rect(
+                            local_x,
+                            local_y,
+                            g.advance.max(1.0) + style.letter_spacing.max(0.0),
+                            size * 1.15,
+                            bg,
+                        ));
+                    }
+                }
+                if !backgrounds.is_empty() {
+                    match &mut builder.pending {
+                        Pending::Rects(existing) => existing.extend(backgrounds),
+                        _ => {
+                            flush_pending(
+                                &mut builder.pending,
+                                &mut builder.commands,
+                                &mut builder.buffer_bytes,
+                                &mut builder.vertex_data,
+                            );
+                            builder.pending = Pending::Rects(backgrounds);
+                        }
+                    }
+                }
                 let mut underlines: Vec<RectInstance> = Vec::new();
                 for g in &layout.glyphs {
                     let size = if g.font_size > 0.0 {
@@ -3713,6 +3820,7 @@ impl Renderer {
                     } else {
                         style.font_size
                     };
+                    let offset_x = line_offset_x(g);
                     let (base_x, sub_x) = if style.subpixel {
                         let q = ((g.x + offset_x) * 4.0).round() as i32;
                         let base_q = q - q.rem_euclid(4);
@@ -3854,20 +3962,24 @@ impl Renderer {
                     if g.underline {
                         let thickness = (size * 0.06).max(1.0);
                         let underline_y = g.y + offset_y + size * 0.12;
-                        let world = world_point([base_x, underline_y]);
-                        underlines.push(RectInstance {
-                            matrix: r.transform.linear(),
-                            translation: world,
-                            size: [g.advance.max(1.0), thickness],
-                            color: text_color,
-                            clip,
-                            aux: [0.0; 4],
-                            grad0: [0.0; 4],
-                            grad1: [0.0; 4],
-                            stops: [[0.0; 4]; 4],
-                            stop_pos: [0.0; 4],
-                            border_color: [0.0; 4],
-                        });
+                        underlines.push(make_text_rect(
+                            base_x,
+                            underline_y,
+                            g.advance.max(1.0),
+                            thickness,
+                            glyph_color,
+                        ));
+                    }
+                    if g.strike {
+                        let thickness = (size * 0.06).max(1.0);
+                        let strike_y = g.y + offset_y - size * 0.3;
+                        underlines.push(make_text_rect(
+                            base_x,
+                            strike_y,
+                            g.advance.max(1.0),
+                            thickness,
+                            glyph_color,
+                        ));
                     }
                 }
                 if !underlines.is_empty() {

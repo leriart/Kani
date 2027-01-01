@@ -1516,3 +1516,163 @@ fn recorder_covers_all_bridge_calls() {
     let cleared = rec.to_scene_image().unwrap();
     assert_eq!(cleared.pixels.iter().filter(|b| **b != 0).count(), 0);
 }
+
+#[test]
+fn partial_clear_rect_erases_only_the_region() {
+    let mut c = Canvas::new(24, 24).unwrap();
+    c.set_fill_css("#ff0000");
+    c.fill_rect(0.0, 0.0, 24.0, 24.0);
+    c.set_fill_css("#0000ff");
+    c.fill_rect(8.0, 0.0, 16.0, 24.0);
+    c.clear_rect(6.0, 6.0, 12.0, 12.0);
+    let image = img(&mut c);
+    // Left red region survives, blue region survives outside the hole.
+    assert!(is_color(pixel(&image, 2, 12), [255, 0, 0, 255], 2));
+    assert!(is_color(pixel(&image, 20, 12), [0, 0, 255, 255], 2));
+    // The middle is truly transparent even though it crossed both draws.
+    assert_eq!(pixel(&image, 10, 10)[3], 0);
+    assert_eq!(pixel(&image, 16, 16)[3], 0);
+    // clearRect respects the current clip and transform.
+    c.save();
+    c.begin_path();
+    c.rect(0.0, 0.0, 4.0, 24.0);
+    c.clip();
+    c.clear_rect(0.0, 0.0, 10.0, 24.0);
+    c.restore();
+    let image = img(&mut c);
+    assert_eq!(pixel(&image, 2, 2)[3], 0);
+    assert!(is_color(pixel(&image, 20, 2), [0, 0, 255, 255], 2));
+}
+
+#[test]
+fn composite_modes_match_porter_duff_pixels() {
+    // multiply / screen
+    let mut c = Canvas::new(10, 10).unwrap();
+    c.set_fill_css("#ff0000");
+    c.fill_rect(0.0, 0.0, 10.0, 10.0);
+    c.set_global_composite_operation("multiply");
+    c.set_fill_css("#00ff00");
+    c.fill_rect(0.0, 0.0, 10.0, 10.0);
+    assert!(is_color(pixel(&img(&mut c), 5, 5), [0, 0, 0, 255], 3));
+
+    let mut c = Canvas::new(10, 10).unwrap();
+    c.set_fill_css("#ff0000");
+    c.fill_rect(0.0, 0.0, 10.0, 10.0);
+    c.set_global_composite_operation("screen");
+    c.set_fill_css("#00ff00");
+    c.fill_rect(0.0, 0.0, 10.0, 10.0);
+    assert!(is_color(pixel(&img(&mut c), 5, 5), [255, 255, 0, 255], 3));
+
+    // destination-over leaves overlapping destination, fills transparent area.
+    let mut c = Canvas::new(20, 10).unwrap();
+    c.set_fill_css("#ff0000");
+    c.fill_rect(0.0, 0.0, 10.0, 10.0);
+    c.set_global_composite_operation("destination-over");
+    c.set_fill_css("#0000ff");
+    c.fill_rect(5.0, 0.0, 15.0, 10.0);
+    let image = img(&mut c);
+    assert!(is_color(pixel(&image, 2, 5), [255, 0, 0, 255], 2));
+    assert!(is_color(pixel(&image, 7, 5), [255, 0, 0, 255], 2));
+    assert!(is_color(pixel(&image, 15, 5), [0, 0, 255, 255], 2));
+
+    // xor clears the overlap.
+    let mut c = Canvas::new(20, 10).unwrap();
+    c.set_fill_css("#ff0000");
+    c.fill_rect(0.0, 0.0, 10.0, 10.0);
+    c.set_global_composite_operation("xor");
+    c.set_fill_css("#0000ff");
+    c.fill_rect(5.0, 0.0, 15.0, 10.0);
+    let image = img(&mut c);
+    assert!(is_color(pixel(&image, 2, 5), [255, 0, 0, 255], 2));
+    assert_eq!(pixel(&image, 7, 5)[3], 0);
+    assert!(is_color(pixel(&image, 15, 5), [0, 0, 255, 255], 2));
+
+    // source-out keeps source only where destination was transparent.
+    let mut c = Canvas::new(20, 10).unwrap();
+    c.set_fill_css("#ff0000");
+    c.fill_rect(0.0, 0.0, 10.0, 10.0);
+    c.set_global_composite_operation("source-out");
+    c.set_fill_css("#0000ff");
+    c.fill_rect(5.0, 0.0, 15.0, 10.0);
+    let image = img(&mut c);
+    assert_eq!(pixel(&image, 2, 5)[3], 0);
+    assert_eq!(pixel(&image, 7, 5)[3], 0);
+    assert!(is_color(pixel(&image, 15, 5), [0, 0, 255, 255], 2));
+
+    // destination-atop keeps destination under source and source outside it.
+    let mut c = Canvas::new(20, 10).unwrap();
+    c.set_fill_css("#ff0000");
+    c.fill_rect(0.0, 0.0, 10.0, 10.0);
+    c.set_global_composite_operation("destination-atop");
+    c.set_fill_css("#0000ff");
+    c.fill_rect(5.0, 0.0, 15.0, 10.0);
+    let image = img(&mut c);
+    assert_eq!(pixel(&image, 2, 5)[3], 0);
+    assert!(is_color(pixel(&image, 7, 5), [255, 0, 0, 255], 2));
+    assert!(is_color(pixel(&image, 15, 5), [0, 0, 255, 255], 2));
+}
+
+#[test]
+fn gradient_and_pattern_text_and_antialiased_edges() {
+    // Anti-aliased diagonal edge has intermediate alpha values.
+    let mut c = Canvas::new(20, 20).unwrap();
+    c.set_fill_css("#ff0000");
+    c.begin_path();
+    c.move_to(0.0, 0.0);
+    c.line_to(20.0, 0.0);
+    c.line_to(0.0, 20.0);
+    c.close_path();
+    c.fill();
+    let image = img(&mut c);
+    assert!(image
+        .pixels
+        .chunks_exact(4)
+        .any(|p| p[3] > 0 && p[3] < 255));
+
+    // Gradient fillText.
+    let mut c = Canvas::new_with_fonts(80, 30, kani_canvas::CanvasLimits::default(), FontStore::empty()).unwrap();
+    c.set_font("bold 24px sans-serif");
+    let g = c.create_linear_gradient(0.0, 0.0, 26.0, 0.0).unwrap();
+    c.add_color_stop(g, 0.0, "#ff0000");
+    c.add_color_stop(g, 1.0, "#0000ff");
+    c.set_fill_style(CanvasStyle::Gradient(g));
+    c.fill_text("AB", 2.0, 24.0);
+    let image = img(&mut c);
+    let reds = image
+        .pixels
+        .chunks_exact(4)
+        .filter(|p| p[0] > 150 && p[2] < 100 && p[3] > 0)
+        .count();
+    let blues = image
+        .pixels
+        .chunks_exact(4)
+        .filter(|p| p[2] > 150 && p[0] < 100 && p[3] > 0)
+        .count();
+    assert!(reds > 0 && blues > 0, "reds={reds} blues={blues}");
+
+    // Pattern fill for text and stroke.
+    let checker = checker_image();
+    let pattern = c.create_pattern(&checker, Repetition::Repeat).unwrap();
+    c.set_fill_style(CanvasStyle::Pattern(pattern));
+    c.fill_text("AB", 2.0, 24.0);
+    let image = img(&mut c);
+    let colored = image
+        .pixels
+        .chunks_exact(4)
+        .filter(|p| p[3] > 0 && (p[0] != p[1] || p[1] != p[2]))
+        .count();
+    assert!(colored > 0, "pattern text should be colored");
+
+    let mut c = Canvas::new(40, 20).unwrap();
+    let checker = checker_image();
+    let pattern = c.create_pattern(&checker, Repetition::Repeat).unwrap();
+    c.set_stroke_style(CanvasStyle::Pattern(pattern));
+    c.set_line_width(6.0);
+    c.begin_path();
+    c.move_to(2.0, 10.0);
+    c.line_to(38.0, 10.0);
+    c.stroke();
+    let image = img(&mut c);
+    assert!(image.pixels.chunks_exact(4).any(|p| p[0] > 200 && p[3] > 200));
+    assert!(image.pixels.chunks_exact(4).any(|p| p[2] > 200 && p[3] > 200));
+}

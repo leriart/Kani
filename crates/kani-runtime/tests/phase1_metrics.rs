@@ -383,6 +383,10 @@ fn font_loader_loads_local_fonts_and_reports_errors() {
     assert_eq!(name, "TestFont");
     assert_eq!(runtime.font_bytes("TestFont"), Some(font_bytes.clone()));
     assert!(runtime.loaded_font_names().contains(&"TestFont".to_string()));
+    assert!(runtime
+        .loaded_fonts()
+        .iter()
+        .any(|(_, bytes)| bytes == &font_bytes));
 
     assert_eq!(property_number(&runtime, missing, "status"), 3.0);
     assert_eq!(property_number(&runtime, root, "missingStatus"), 3.0);
