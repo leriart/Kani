@@ -1415,6 +1415,16 @@ fn clear_object_parser(registry: &StreamRegistry, engine: &Engine, object: Objec
     }
 }
 
+/// Finish the parser attached to `object` without discarding buffered
+/// complete lines. Used on disconnect: bytes already received (and possibly
+/// already split into `pending_lines`) must still reach QML handlers, and a
+/// trailing partial chunk is flushed by the parser's own `finish`.
+fn finish_object_parser(engine: &mut Engine, registry: &StreamRegistry, object: ObjectId) {
+    if let Some(parser) = active_parser(engine, object) {
+        finish_stream_target(engine, registry, parser);
+    }
+}
+
 fn deliver_process_output(
     engine: &mut Engine,
     registry: &StreamRegistry,
@@ -2286,7 +2296,12 @@ fn poll_socket(
                 if let Some(connection) = old {
                     drop(connection);
                 }
-                clear_object_parser(registry, engine, object);
+                // Drain complete lines queued for immediate delivery before
+                // finishing the parser, so data received in the same poll
+                // batch as Disconnected is not discarded by the time-sliced
+                // drain.
+                drain_pending_split_lines(engine, registry);
+                finish_object_parser(engine, registry, object);
                 update_socket_props(
                     engine,
                     object,
