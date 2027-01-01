@@ -1212,6 +1212,48 @@ fn build_window_entry(
             right: 0,
         };
     }
+    let mask = engine
+        .get_property(object, "mask")
+        .ok()
+        .and_then(|value| value.as_object())
+        .and_then(|region| {
+            let rects = engine
+                .get_property(region, "rects")
+                .ok()
+                .and_then(|value| match value {
+                    QmlValue::Array(items) => Some(items),
+                    _ => None,
+                })
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            QmlValue::Map(map) => {
+                                let x = map.get("x").and_then(QmlValue::as_f64).unwrap_or(0.0) as i32;
+                                let y = map.get("y").and_then(QmlValue::as_f64).unwrap_or(0.0) as i32;
+                                let w = map
+                                    .get("width")
+                                    .or_else(|| map.get("w"))
+                                    .and_then(QmlValue::as_f64)
+                                    .unwrap_or(0.0) as i32;
+                                let h = map
+                                    .get("height")
+                                    .or_else(|| map.get("h"))
+                                    .and_then(QmlValue::as_f64)
+                                    .unwrap_or(0.0) as i32;
+                                Some((x, y, w, h))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if rects.is_empty() {
+                None
+            } else {
+                Some(kani_shell::window::Region::from_rects(rects))
+            }
+        });
     let spec = WindowSpec {
         layer,
         namespace: namespace.clone(),
@@ -1226,7 +1268,7 @@ fn build_window_entry(
         background: background.clone(),
         focusable,
         visible,
-        mask: None,
+        mask,
     };
     let role = classify_role(engine, object, &namespace);
     let id_name = engine.object(object).and_then(|obj| obj.id_name.clone());

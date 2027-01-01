@@ -105,17 +105,16 @@ fn api_parity_coverage_does_not_regress() {
     eprintln!(
         "Quickshell 0.3.2 API coverage: types {present_types}/{total_types}, members {present_members}/{total_members}"
     );
-    // Baseline after Phase 1; raise these as later phases land.
+    // Baseline after Phase 5 (part 2): full Quickshell 0.3.2 API matrix.
     assert!(total_types == 145);
-    assert!(present_types >= 75, "type coverage regressed: {present_types}/{total_types}");
+    assert!(present_types >= 145, "type coverage regressed: {present_types}/{total_types}");
     assert!(
-        present_members >= 454,
+        present_members >= 1373,
         "member coverage regressed: {present_members}/{total_members}"
     );
 }
 
 #[test]
-#[ignore = "Phase 5 acceptance: every Quickshell 0.3.2 exported type is registered"]
 fn every_quickshell_type_is_registered() {
     let api = fixture();
     let runtime = Runtime::new();

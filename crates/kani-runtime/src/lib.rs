@@ -15,19 +15,26 @@
 //! See `README.md` for the list of stubs and known limitations.
 
 pub mod advanced;
+mod greetd;
 pub mod io;
 pub mod ipc;
+mod parity;
+mod parity_meta;
+mod platform;
 pub mod qt;
 pub mod qt_controls;
 pub mod qt_dialogs;
 pub mod qt_effects;
 pub mod qt_multimedia;
 pub mod qt_kirigami;
+pub mod qsmenu;
 pub mod quickshell;
+mod quickshell_advanced;
 mod services;
 pub mod state;
 pub mod types;
 pub mod x11;
+pub mod widgets;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -138,6 +145,12 @@ impl Runtime {
         qt_kirigami::install_kirigami(&mut engine);
         advanced::install_advanced_types(&mut engine);
         x11::install_x11_types(&mut engine);
+        parity::install_parity_types(&mut engine);
+        quickshell_advanced::install_quickshell_advanced_types(&mut engine);
+        qsmenu::install_qsmenu_types(&mut engine);
+        widgets::install_widget_types(&mut engine);
+        greetd::install_greetd_types(&mut engine);
+        platform::install_platform_types(&mut engine);
 
         quickshell::register_variants_hooks(&mut engine, shared.clone());
         io::register_io_hooks(&mut engine, shared.clone());
@@ -154,6 +167,13 @@ impl Runtime {
         let ipc_pending = Rc::new(RefCell::new(HashSet::new()));
         ipc::install_ipc_hooks(&mut engine, ipc.clone(), ipc_pending.clone());
         advanced::register_advanced_hooks(&mut engine, shared.clone());
+        parity::register_parity_hooks(&mut engine, shared.clone());
+        qsmenu::install_desktop_bridge(&mut engine, &shared);
+        qsmenu::register_qsmenu_hooks(&mut engine, shared.clone());
+        quickshell_advanced::register_quickshell_advanced_hooks(&mut engine, shared.clone());
+        platform::register_platform_hooks(&mut engine, shared.clone());
+        widgets::register_widget_hooks(&mut engine, shared.clone());
+        greetd::register_greetd_hooks(&mut engine, shared.clone());
 
         // Object destruction must clean every engine-keyed map so repeated
         // create/destroy/reload cycles return to their baseline size.
@@ -746,7 +766,8 @@ impl Runtime {
                 .collect(),
         );
         self.shared.borrow_mut().screens = screens;
-        let value = self.shared.borrow().screens_qml();
+        let screens = self.shared.borrow().screens.clone();
+        let value = quickshell_advanced::build_screens_value(&mut self.engine, &screens);
         let _ = self.engine.set_property(self.quickshell, "screens", value);
     }
 
