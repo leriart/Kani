@@ -503,10 +503,17 @@ pub fn screens_from_outputs(client: &WaylandClient) -> Vec<ScreenInfo> {
             .name
             .clone()
             .unwrap_or_else(|| format!("output-{}", index + 1));
-        let (width, height) = output.mode.unwrap_or((1920, 1080));
-        let width = width.max(1) as u32;
-        let height = height.max(1) as u32;
-        let scale = (output.scale.max(1)) as f32;
+        // Logical screen size derives from the physical mode, transform and
+        // integer/fractional scale; fall back to the raw mode if unknown.
+        let (width, height) = output
+            .logical_size()
+            .or_else(|| {
+                output
+                    .mode
+                    .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32))
+            })
+            .unwrap_or((1920, 1080));
+        let scale = output.effective_scale().max(1.0);
         let mut screen = ScreenInfo::new(name, width, height, scale);
         if index == 0 || !any_primary {
             screen = screen.primary();

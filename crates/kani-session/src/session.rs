@@ -88,6 +88,10 @@ pub struct WindowRecord {
     /// Animation work paused (wallpaper/visualizer under fullscreen/Game Mode).
     pub paused: bool,
     pub frames_presented: u64,
+    /// Content changed since the last presented frame.
+    pub dirty: bool,
+    /// A frame callback request is currently outstanding.
+    pub frame_pending: bool,
 }
 
 impl WindowRecord {
@@ -279,6 +283,8 @@ pub struct Session<B: WindowBackend = EventLoop> {
     presentation: PresentationState,
     stats: SessionStats,
     next_window_id: u64,
+    focused_window: Option<WindowId>,
+    focused_popup: Option<PopupId>,
 }
 
 impl Session<EventLoop> {
@@ -313,7 +319,71 @@ impl<B: WindowBackend> Session<B> {
             presentation: PresentationState::default(),
             stats: SessionStats::default(),
             next_window_id: 1,
+            focused_window: None,
+            focused_popup: None,
         }
+    }
+
+    /// Window that last received compositor keyboard focus (via injected
+    /// `KeyboardEnter` events in the headless backend).
+    pub fn focused_window(&self) -> Option<WindowId> {
+        self.focused_window
+    }
+
+    /// Popup that last received keyboard focus.
+    pub fn focused_popup(&self) -> Option<PopupId> {
+        self.focused_popup
+    }
+
+    /// Mark a window's content dirty so the next present schedules a frame.
+    pub fn mark_dirty(&mut self, window: WindowId) -> Result<(), SessionError> {
+        let record = self
+            .windows
+            .get_mut(&window)
+            .ok_or(SessionError::UnknownWindow(window))?;
+        record.dirty = true;
+        Ok(())
+    }
+
+    /// Windows marked dirty since their last presented frame.
+    pub fn dirty_windows(&self) -> Vec<WindowId> {
+        self.windows
+            .values()
+            .filter(|record| record.dirty && record.visible && record.surface.is_some())
+            .map(|record| record.id)
+            .collect()
+    }
+
+    /// Schedule a frame callback for a dirty window.
+    ///
+    /// Returns `true` when a frame callback request was emitted. Clean windows
+    /// are skipped unless `force` is requested via [`Session::present_window`].
+    pub fn schedule_present(&mut self, window: WindowId) -> Result<bool, SessionError> {
+        let record = self
+            .windows
+            .get(&window)
+            .ok_or(SessionError::UnknownWindow(window))?;
+        if !record.dirty {
+            return Ok(false);
+        }
+        self.present_window(window)
+    }
+
+    /// Request a frame callback for a window regardless of its dirty flag.
+    pub fn present_window(&mut self, window: WindowId) -> Result<bool, SessionError> {
+        let surface = self
+            .windows
+            .get(&window)
+            .ok_or(SessionError::UnknownWindow(window))?
+            .surface
+            .ok_or(SessionError::WindowNotMapped(window))?;
+        let requested = self.backend.request_frame(surface)?;
+        if let Some(record) = self.windows.get_mut(&window) {
+            if requested {
+                record.frame_pending = true;
+            }
+        }
+        Ok(requested)
     }
 
     pub fn backend(&self) -> &B {
@@ -508,6 +578,20 @@ impl<B: WindowBackend> Session<B> {
         self.popups.len()
     }
 
+    /// Window that owns `popup`.
+    pub fn window_for_popup(&self, popup: PopupId) -> Option<WindowId> {
+        self.popups.get(&popup).map(|record| record.parent)
+    }
+
+    /// Open popups attached to `parent`.
+    pub fn popups_for_parent(&self, parent: WindowId) -> Vec<PopupId> {
+        self.popups
+            .values()
+            .filter(|record| record.parent == parent)
+            .map(|record| record.id)
+            .collect()
+    }
+
     fn allocate_window_id(&mut self) -> WindowId {
         let id = WindowId(self.next_window_id);
         self.next_window_id += 1;
@@ -549,6 +633,8 @@ impl<B: WindowBackend> Session<B> {
                 visible: false,
                 paused: false,
                 frames_presented: 0,
+                dirty: true,
+                frame_pending: false,
             },
         );
         if let Err(err) = self.sync_window(id) {
@@ -630,6 +716,9 @@ impl<B: WindowBackend> Session<B> {
         }
         self.keys.remove(&record.key);
         self.windows.remove(&id);
+        if self.focused_window == Some(id) {
+            self.focused_window = None;
+        }
         Ok(())
     }
 
@@ -731,6 +820,7 @@ impl<B: WindowBackend> Session<B> {
             record.surface = None;
             record.visible = false;
             record.paused = paused;
+            record.frame_pending = false;
             return Ok(());
         }
 
@@ -774,6 +864,10 @@ impl<B: WindowBackend> Session<B> {
             }
             let new_surface = self.backend.create_surface(spec.clone())?;
             self.stats.surfaces_created += 1;
+            if let Some(record) = self.windows.get_mut(&id) {
+                record.dirty = true;
+                record.frame_pending = false;
+            }
             let default_region = InputRegion::for_namespace(spec.namespace_class(), 1, 1);
             if region != default_region {
                 self.backend.set_input_region(new_surface, region.clone())?;
@@ -783,12 +877,18 @@ impl<B: WindowBackend> Session<B> {
             if old_spec != spec {
                 self.backend.reload_surface(existing, spec.clone())?;
                 self.stats.surfaces_reloaded += 1;
+                if let Some(record) = self.windows.get_mut(&id) {
+                    record.dirty = true;
+                }
                 let default_region = InputRegion::for_namespace(spec.namespace_class(), 1, 1);
                 if region != default_region {
                     self.backend.set_input_region(existing, region.clone())?;
                 }
             } else if region != old_region {
                 self.backend.set_input_region(existing, region.clone())?;
+                if let Some(record) = self.windows.get_mut(&id) {
+                    record.dirty = true;
+                }
             }
         }
 
@@ -856,6 +956,9 @@ impl<B: WindowBackend> Session<B> {
         self.backend.close_popup(popup)?;
         self.popups.remove(&popup);
         self.stats.popups_closed += 1;
+        if self.focused_popup == Some(popup) {
+            self.focused_popup = None;
+        }
         Ok(())
     }
 
@@ -917,7 +1020,13 @@ impl<B: WindowBackend> Session<B> {
             .ok_or(SessionError::UnknownWindow(window))?
             .surface
             .ok_or(SessionError::WindowNotMapped(window))?;
-        self.backend.request_frame(surface).map_err(SessionError::from)
+        let requested = self.backend.request_frame(surface).map_err(SessionError::from)?;
+        if requested {
+            if let Some(record) = self.windows.get_mut(&window) {
+                record.frame_pending = true;
+            }
+        }
+        Ok(requested)
     }
 
     /// Drain protocol actions produced by backend calls since the last drain
@@ -938,10 +1047,41 @@ impl<B: WindowBackend> Session<B> {
                 if self.popups.remove(popup).is_some() {
                     self.stats.popups_closed += 1;
                 }
+                if self.focused_popup == Some(*popup) {
+                    self.focused_popup = None;
+                }
             }
+            CompositorEvent::KeyboardEnter { target } => {
+                match target {
+                    kani_wayland::FocusTarget::Surface(surface) => {
+                        self.focused_window = self.window_for_surface(*surface);
+                        self.focused_popup = None;
+                    }
+                    kani_wayland::FocusTarget::Popup(popup) => {
+                        self.focused_popup = Some(*popup);
+                    }
+                }
+            }
+            CompositorEvent::KeyboardLeave { target } => match target {
+                kani_wayland::FocusTarget::Surface(surface) => {
+                    if let Some(window) = self.window_for_surface(*surface) {
+                        if self.focused_window == Some(window) {
+                            self.focused_window = None;
+                        }
+                    }
+                }
+                kani_wayland::FocusTarget::Popup(popup) => {
+                    if self.focused_popup == Some(*popup) {
+                        self.focused_popup = None;
+                    }
+                }
+            },
             CompositorEvent::LayerClosed { surface }
             | CompositorEvent::XdgToplevelClose { surface } => {
                 if let Some(window) = self.window_for_surface(*surface) {
+                    if self.focused_window == Some(window) {
+                        self.focused_window = None;
+                    }
                     let ids: Vec<PopupId> = self
                         .popups
                         .values()
@@ -951,6 +1091,9 @@ impl<B: WindowBackend> Session<B> {
                     for id in ids {
                         self.popups.remove(&id);
                         self.stats.popups_closed += 1;
+                        if self.focused_popup == Some(id) {
+                            self.focused_popup = None;
+                        }
                     }
                 }
             }
@@ -966,6 +1109,8 @@ impl<B: WindowBackend> Session<B> {
                     if let Some(window) = self.window_for_surface(*surface) {
                         if let Some(record) = self.windows.get_mut(&window) {
                             record.frames_presented += 1;
+                            record.frame_pending = false;
+                            record.dirty = false;
                         }
                         self.stats.frames_presented += 1;
                     }
@@ -973,6 +1118,9 @@ impl<B: WindowBackend> Session<B> {
                 Action::DestroyPopup { popup } => {
                     if self.popups.remove(popup).is_some() {
                         self.stats.popups_closed += 1;
+                    }
+                    if self.focused_popup == Some(*popup) {
+                        self.focused_popup = None;
                     }
                 }
                 _ => {}

@@ -29,10 +29,13 @@ pub enum WindowRole {
     Utility,
     /// Floating window alias with utility protocol role.
     Floating,
+    /// Modal session-lock overlay (ext-session-lock surface rendered as an
+    /// overlay layer window in the shell host).
+    SessionLock,
 }
 
 impl WindowRole {
-    pub const ALL: [WindowRole; 9] = [
+    pub const ALL: [WindowRole; 10] = [
         WindowRole::Bar,
         WindowRole::Dock,
         WindowRole::Wallpaper,
@@ -42,6 +45,7 @@ impl WindowRole {
         WindowRole::Popup,
         WindowRole::Utility,
         WindowRole::Floating,
+        WindowRole::SessionLock,
     ];
 
     /// Default namespace for the role.
@@ -55,6 +59,7 @@ impl WindowRole {
             WindowRole::Notch => "notch",
             WindowRole::Popup => "popup",
             WindowRole::Utility | WindowRole::Floating => "utility",
+            WindowRole::SessionLock => "session-lock",
         }
     }
 
@@ -70,10 +75,14 @@ impl WindowRole {
             WindowRole::Popup => "popup",
             WindowRole::Utility => "utility",
             WindowRole::Floating => "floating",
+            WindowRole::SessionLock => "session-lock",
         }
     }
 
     pub fn from_namespace(namespace: &str) -> Option<Self> {
+        if namespace.trim().eq_ignore_ascii_case("session-lock") {
+            return Some(WindowRole::SessionLock);
+        }
         match NamespaceClass::from_namespace(namespace) {
             NamespaceClass::Panel => Some(WindowRole::Bar),
             NamespaceClass::Dock => Some(WindowRole::Dock),
@@ -185,6 +194,16 @@ pub fn region_to_input_region(region: &kani_shell::window::Region) -> InputRegio
     }
 }
 
+/// How a surface's exclusive zone is interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ExclusionMode {
+    /// Normal layer-shell behaviour: positive zones reserve screen space.
+    #[default]
+    Normal,
+    /// Ignore requested exclusive zones (`exclusive_zone = 0`).
+    Ignore,
+}
+
 /// Full configuration of one logical window owned by the session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowConfig {
@@ -201,6 +220,8 @@ pub struct WindowConfig {
     pub size: Option<(u32, u32)>,
     pub margins: Margins,
     pub exclusive_zone: Option<i32>,
+    /// Whether `exclusive_zone` is honoured or ignored.
+    pub exclusion_mode: ExclusionMode,
     pub keyboard_interactivity: KeyboardInteractivity,
     pub focusable: bool,
     /// Requested visibility (before fullscreen/Game Mode gates).
@@ -307,6 +328,15 @@ impl WindowConfig {
                 KeyboardInteractivity::Exclusive,
                 true,
             ),
+            WindowRole::SessionLock => (
+                "session-lock",
+                Layer::Overlay,
+                Anchors::ALL,
+                Some((0, 0)),
+                Some(0),
+                KeyboardInteractivity::Exclusive,
+                true,
+            ),
         };
         Self {
             role,
@@ -319,6 +349,7 @@ impl WindowConfig {
             size,
             margins: Margins::ZERO,
             exclusive_zone,
+            exclusion_mode: ExclusionMode::Normal,
             keyboard_interactivity: keyboard,
             focusable,
             visible: true,
@@ -367,6 +398,10 @@ impl WindowConfig {
 
     pub fn with_exclusive_zone(self, zone: Option<i32>) -> Self {
         self.builder(|c| c.exclusive_zone = zone)
+    }
+
+    pub fn with_exclusion_mode(self, mode: ExclusionMode) -> Self {
+        self.builder(|c| c.exclusion_mode = mode)
     }
 
     pub fn with_keyboard_interactivity(self, mode: KeyboardInteractivity) -> Self {
@@ -424,6 +459,7 @@ impl WindowConfig {
         cfg.size = spec.size;
         cfg.margins = spec.margins;
         cfg.exclusive_zone = spec.exclusive_zone;
+        cfg.exclusion_mode = ExclusionMode::Normal;
         cfg.keyboard_interactivity = spec.keyboard_interactivity;
         cfg.scale = Some(spec.scale);
         cfg
@@ -444,12 +480,32 @@ impl WindowConfig {
             anchors: self.anchors,
             size: self.size,
             margins: self.margins,
-            exclusive_zone: self.exclusive_zone.map(normalize_exclusive_zone),
+            exclusive_zone: self.effective_exclusive_zone(),
             keyboard_interactivity: self.keyboard_interactivity,
             output: self.screen.clone(),
             scale,
             xdg: self.xdg,
         }
+    }
+
+    /// Exclusive zone after applying [`ExclusionMode`] and normalizing
+    /// Kabuto's negative alias to the layer-shell range.
+    pub fn effective_exclusive_zone(&self) -> Option<i32> {
+        match self.exclusion_mode {
+            ExclusionMode::Ignore => Some(0),
+            ExclusionMode::Normal => self.exclusive_zone.map(normalize_exclusive_zone),
+        }
+    }
+
+    /// Whether the compositor may give keyboard focus to this window.
+    pub const fn accepts_keyboard_focus(&self) -> bool {
+        self.focusable && self.keyboard_interactivity.accepts_keyboard_focus()
+    }
+
+    /// Whether the configured anchors accept a positive exclusive zone.
+    pub fn reserves_exclusive_zone(&self) -> bool {
+        matches!(self.effective_exclusive_zone(), Some(zone) if zone > 0)
+            && self.anchors.supports_positive_exclusive_zone()
     }
 
     /// Input region that will be applied to the surface, considering masks
@@ -517,7 +573,8 @@ pub fn resolve_input_region(
         | WindowRole::Dock
         | WindowRole::Notch
         | WindowRole::Utility
-        | WindowRole::Floating => {
+        | WindowRole::Floating
+        | WindowRole::SessionLock => {
             let class = NamespaceClass::from_namespace(namespace);
             if class.click_through_by_default() {
                 InputRegion::Empty

@@ -60,7 +60,7 @@ pub enum InputRegion {
 }
 
 impl InputRegion {
-    /// Build a region from rectangles, dropping empty ones.
+    /// Build a region from explicit rectangles, dropping empty ones.
     pub fn from_rects(rects: impl IntoIterator<Item = Rect>) -> Self {
         let rects: Vec<Rect> = rects.into_iter().filter(|r| !r.is_empty()).collect();
         if rects.is_empty() {
@@ -176,6 +176,115 @@ impl InputRegion {
         match self {
             InputRegion::Rects(rects) => rects,
             _ => &[],
+        }
+    }
+
+    /// True when the region covers the whole `width` x `height` surface.
+    pub fn is_full(&self, width: u32, height: u32) -> bool {
+        match self {
+            InputRegion::Full => true,
+            InputRegion::Empty => width == 0 || height == 0,
+            InputRegion::Rects(rects) => {
+                rects.len() == 1
+                    && rects[0]
+                        == Rect::new(0, 0, width as i32, height as i32)
+            }
+        }
+    }
+
+    /// Union with another region (within `bounds` when provided).
+    pub fn union(&self, other: &InputRegion) -> InputRegion {
+        match (self, other) {
+            (InputRegion::Full, _) | (_, InputRegion::Full) => InputRegion::Full,
+            (InputRegion::Empty, r) | (r, InputRegion::Empty) => r.clone(),
+            (InputRegion::Rects(a), InputRegion::Rects(b)) => {
+                let mut rects = a.clone();
+                rects.extend(b.iter().copied());
+                InputRegion::from_rects(rects)
+            }
+        }
+    }
+
+    /// Translate every rectangle by `(dx, dy)`.
+    pub fn translated(&self, dx: i32, dy: i32) -> InputRegion {
+        match self {
+            InputRegion::Full => InputRegion::Full,
+            InputRegion::Empty => InputRegion::Empty,
+            InputRegion::Rects(rects) => InputRegion::from_rects(rects.iter().map(|r| {
+                Rect::new(r.x.saturating_add(dx), r.y.saturating_add(dy), r.width, r.height)
+            })),
+        }
+    }
+
+    /// Scale rectangle coordinates/sizes by a logical-to-logical factor.
+    pub fn scaled(&self, factor: f64) -> InputRegion {
+        if !factor.is_finite() || factor <= 0.0 {
+            return InputRegion::Empty;
+        }
+        match self {
+            InputRegion::Full => InputRegion::Full,
+            InputRegion::Empty => InputRegion::Empty,
+            InputRegion::Rects(rects) => InputRegion::from_rects(rects.iter().map(|r| {
+                let x = (r.x as f64 * factor).round() as i32;
+                let y = (r.y as f64 * factor).round() as i32;
+                let w = (r.width as f64 * factor).round().max(1.0) as i32;
+                let h = (r.height as f64 * factor).round().max(1.0) as i32;
+                Rect::new(x, y, w, h)
+            })),
+        }
+    }
+
+    /// Clip to the surface bounds `width` x `height`.
+    pub fn clipped(&self, width: u32, height: u32) -> InputRegion {
+        if width == 0 || height == 0 {
+            return InputRegion::Empty;
+        }
+        match self {
+            InputRegion::Full => InputRegion::Full,
+            InputRegion::Empty => InputRegion::Empty,
+            InputRegion::Rects(rects) => {
+                let mut clipped = Vec::new();
+                for r in rects {
+                    let x0 = r.x.max(0);
+                    let y0 = r.y.max(0);
+                    let x1 = (r.x.saturating_add(r.width)).min(width as i32);
+                    let y1 = (r.y.saturating_add(r.height)).min(height as i32);
+                    if x1 > x0 && y1 > y0 {
+                        clipped.push(Rect::new(x0, y0, x1 - x0, y1 - y0));
+                    }
+                }
+                InputRegion::from_rects(clipped)
+            }
+        }
+    }
+
+    /// Bounding box `(x, y, width, height)` of explicit rects.
+    pub fn bounds(&self) -> Option<Rect> {
+        let rects = self.rects();
+        let first = rects.first()?;
+        let mut min_x = first.x;
+        let mut min_y = first.y;
+        let mut max_x = first.x + first.width;
+        let mut max_y = first.y + first.height;
+        for r in rects.iter().skip(1) {
+            min_x = min_x.min(r.x);
+            min_y = min_y.min(r.y);
+            max_x = max_x.max(r.x + r.width);
+            max_y = max_y.max(r.y + r.height);
+        }
+        Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+    }
+
+    /// Point hit test with an offset parent origin.
+    pub fn contains_rect(&self, rect: Rect) -> bool {
+        match self {
+            InputRegion::Full => true,
+            InputRegion::Empty => false,
+            InputRegion::Rects(_) => {
+                // A rectangle is contained when its centre is inside for
+                // axis-aligned masks; empty rectangles are never contained.
+                !rect.is_empty() && self.contains(rect.x + rect.width / 2, rect.y + rect.height / 2)
+            }
         }
     }
 }

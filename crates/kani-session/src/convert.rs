@@ -7,12 +7,43 @@ use kani_shell::window::{
     PopupWindow, WindowSpec as ShellWindowSpec,
 };
 use kani_wayland::{
-    Anchors, InputRegion, KeyboardInteractivity, Layer, Margins, PopupSpec, SurfaceId, WindowSpec,
+    Anchors, ConstraintAdjustment, Gravity as PopupGravity, InputRegion, KeyboardInteractivity,
+    Layer, Margins, PopupSpec, SurfaceId, WindowSpec, Anchor as PopupAnchor,
 };
 
 use crate::model::{
-    normalize_exclusive_zone, region_to_input_region, WindowConfig, WindowRole,
+    normalize_exclusive_zone, region_to_input_region, ExclusionMode, WindowConfig, WindowRole,
 };
+
+/// Convert the Quickshell `Gravity` enum to the xdg-positioner anchor point.
+pub fn popup_anchor_from_gravity(gravity: Gravity) -> PopupAnchor {
+    match gravity {
+        Gravity::None => PopupAnchor::None,
+        Gravity::Top => PopupAnchor::Top,
+        Gravity::Bottom => PopupAnchor::Bottom,
+        Gravity::Left => PopupAnchor::Left,
+        Gravity::Right => PopupAnchor::Right,
+        Gravity::TopLeft => PopupAnchor::TopLeft,
+        Gravity::TopRight => PopupAnchor::TopRight,
+        Gravity::BottomLeft => PopupAnchor::BottomLeft,
+        Gravity::BottomRight => PopupAnchor::BottomRight,
+    }
+}
+
+/// Convert the Quickshell `Gravity` enum to xdg-positioner popup gravity.
+pub fn popup_gravity_from_gravity(gravity: Gravity) -> PopupGravity {
+    match gravity {
+        Gravity::None => PopupGravity::None,
+        Gravity::Top => PopupGravity::Top,
+        Gravity::Bottom => PopupGravity::Bottom,
+        Gravity::Left => PopupGravity::Left,
+        Gravity::Right => PopupGravity::Right,
+        Gravity::TopLeft => PopupGravity::TopLeft,
+        Gravity::TopRight => PopupGravity::TopRight,
+        Gravity::BottomLeft => PopupGravity::BottomLeft,
+        Gravity::BottomRight => PopupGravity::BottomRight,
+    }
+}
 
 pub fn layer_from_shell(layer: ShellLayer) -> Layer {
     match layer {
@@ -136,18 +167,46 @@ pub fn floating_to_wayland(floating: &FloatingWindow) -> WindowSpec {
 /// Convert a shell `PopupSpec` (with anchor rect/gravity/offset/grab) into a
 /// `kani_wayland::PopupSpec` attached to `parent`.
 ///
-/// `kani-wayland`'s positioner currently uses a fixed anchor/gravity, so the
-/// anchor rect origin plus offsets becomes the popup position; gravity is
-/// approximated rather than passed as an xdg anchor/gravity pair.
+/// Both the full xdg-positioner description (anchor rect, anchor point,
+/// gravity, offset, slide/flip/resize constraint adjustment) and the legacy
+/// `position` offset are populated.
 pub fn popup_spec_from_shell(parent: SurfaceId, spec: &ShellPopupSpec) -> PopupSpec {
     let position = popup_position(spec);
-    PopupSpec {
+    let mut popup = PopupSpec {
         parent,
         width: spec.width,
         height: spec.height,
         position,
         grab: spec.grab,
+        focusable: spec.focusable,
+        anchor_rect: (
+            spec.anchor_x,
+            spec.anchor_y,
+            spec.anchor_width,
+            spec.anchor_height,
+        ),
+        anchor: popup_anchor_from_gravity(spec.anchor_gravity),
+        gravity: popup_gravity_from_gravity(spec.popup_gravity),
+        offset: (spec.offset_x, spec.offset_y),
+        constraint_adjustment: ConstraintAdjustment::SLIDE_X
+            | ConstraintAdjustment::SLIDE_Y
+            | ConstraintAdjustment::FLIP_X
+            | ConstraintAdjustment::FLIP_Y
+            | ConstraintAdjustment::RESIZE_X
+            | ConstraintAdjustment::RESIZE_Y,
+        reactive: false,
+    };
+    if popup.anchor == PopupAnchor::None
+        && popup.gravity == PopupGravity::None
+        && popup.anchor_rect == (0, 0, 0, 0)
+    {
+        // Preserve the legacy fixed anchor/gravity pair for specs that do not
+        // specify any xdg anchor data.
+        popup.anchor = PopupAnchor::BottomLeft;
+        popup.gravity = PopupGravity::BottomRight;
+        popup.offset = position;
     }
+    popup
 }
 
 /// Convert a `PopupWindow` to the Wayland popup spec.
@@ -185,6 +244,10 @@ pub fn window_config_from_panel(panel: &PanelWindow, screen: Option<&str>) -> Wi
     config.focusable = panel.focusable;
     config.visible = panel.visible;
     config.mask = Some(input);
+    config.exclusion_mode = match panel.exclusion_mode {
+        kani_shell::window::ExclusionMode::Normal => ExclusionMode::Normal,
+        kani_shell::window::ExclusionMode::Ignore => ExclusionMode::Ignore,
+    };
     config
 }
 

@@ -9,7 +9,7 @@ use kani_engine::{ManifestSessionPlan, ObjectId, ShellRuntime};
 use kani_render::{RenderStats, Renderer, Scene};
 use kani_runtime::RuntimeConfig;
 use kani_session::{
-    PopupRequest, ScreenInfo, Session, WindowId, WindowRole,
+    PopupRequest, ScreenInfo, Session, SessionPlan, SessionProtocolContract, WindowId, WindowRole,
 };
 use kani_wayland::{CompositorEvent, EventLoop};
 
@@ -57,6 +57,7 @@ pub struct HeadlessShell {
     plan: ManifestSessionPlan,
     window_objects: BTreeMap<WindowId, ObjectId>,
     popup_ids: Vec<kani_wayland::PopupId>,
+    protocol_contract: SessionProtocolContract,
     manifest_windows: usize,
     ticks: u32,
     root_type: String,
@@ -78,6 +79,7 @@ impl HeadlessShell {
             plan: ManifestSessionPlan::default(),
             window_objects: BTreeMap::new(),
             popup_ids: Vec::new(),
+            protocol_contract: SessionProtocolContract::default(),
             manifest_windows: 0,
             ticks: 0,
             root_type: "?".into(),
@@ -97,6 +99,7 @@ impl HeadlessShell {
             plan: ManifestSessionPlan::default(),
             window_objects: BTreeMap::new(),
             popup_ids: Vec::new(),
+            protocol_contract: SessionProtocolContract::default(),
             manifest_windows: 0,
             ticks: 0,
             root_type: "?".into(),
@@ -265,6 +268,34 @@ impl HeadlessShell {
         &self.popup_ids
     }
 
+    pub fn protocol_contract(&self) -> &SessionProtocolContract {
+        &self.protocol_contract
+    }
+
+    pub fn protocol_contract_mut(&mut self) -> &mut SessionProtocolContract {
+        &mut self.protocol_contract
+    }
+
+    /// Apply the session/security protocol contract (lock surfaces, screen
+    /// corners, ...) through the existing session plan model and reconcile.
+    pub fn apply_protocol_contract(
+        &mut self,
+        contract: SessionProtocolContract,
+    ) -> Result<Vec<WindowId>, HostError> {
+        self.protocol_contract = contract;
+        let plan: SessionPlan = self.protocol_contract.to_host_plan();
+        self.session.set_screens(self.screens.clone());
+        let ids = self.session.apply_plan(&plan)?;
+        self.window_objects.clear();
+        Ok(ids)
+    }
+
+    /// Mark one window dirty so the next present schedules a frame callback.
+    pub fn invalidate_window(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.session.mark_dirty(window)?;
+        Ok(())
+    }
+
     /// Advance the QML runtime by `dt_ms`, flush bindings and drive one
     /// deterministic frame callback across every visible mapped window.
     pub fn tick(&mut self, dt_ms: f64) {
@@ -272,6 +303,38 @@ impl HeadlessShell {
         self.runtime.flush();
         self.ticks += 1;
         self.present_frame();
+    }
+
+    /// Tick using dirty/present scheduling: only dirty visible windows get a
+    /// frame callback request in this pass. If no window is dirty, a regular
+    /// tick still presents visible windows to match the continuous demo loop.
+    pub fn tick_dirty(&mut self, dt_ms: f64) {
+        self.runtime.tick(dt_ms);
+        self.runtime.flush();
+        self.ticks += 1;
+        let mut targets = self.session.dirty_windows();
+        if targets.is_empty() {
+            targets = self
+                .session
+                .windows()
+                .filter(|record| record.visible)
+                .filter_map(|record| {
+                    if record.surface.is_some() {
+                        Some(record.id)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+        }
+        for window in targets {
+            let _ = self.session.present_window(window);
+            if let Some(surface) = self.session.window(window).and_then(|r| r.surface) {
+                let _ = self
+                    .session
+                    .inject_event(CompositorEvent::FrameDone { surface });
+            }
+        }
     }
 
     /// Run `ticks` deterministic steps of 16 ms each.

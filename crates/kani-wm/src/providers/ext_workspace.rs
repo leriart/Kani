@@ -398,6 +398,14 @@ pub struct ExtWorkspaceProvider {
 }
 
 impl ExtWorkspaceProvider {
+    /// Explicit live entry point matching the other WM providers. The
+    /// ext-workspace protocol arrives through the Wayland registry rather than
+    /// a Unix socket, so connecting simply prepares the provider to receive
+    /// `ExtWorkspaceEvent`s from the registry glue.
+    pub fn connect(screens: Vec<Screen>) -> Self {
+        Self::new(screens)
+    }
+
     pub fn new(screens: Vec<Screen>) -> Self {
         Self {
             adapter: ExtWorkspaceAdapter::new(screens),

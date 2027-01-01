@@ -37,6 +37,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 use crate::handle::SurfaceHandle;
 use crate::input::{InputRegion, Rect};
 use crate::pointer::{AxisSource as InputAxisSource, PointerAxis, TouchEvent};
+use crate::popup::{
+    Anchor, ConstraintAdjustment, Gravity, Positioner,
+};
 use crate::scale::ScaleState;
 use crate::spec::{
     Anchors, KeyboardInteractivity, Layer, ResolvedSpec, SurfaceKind, WindowSpec,
@@ -367,7 +370,7 @@ impl ClientState {
                         xdg_wm_base::XdgWmBase,
                         ClientState,
                         _,
-                    >(qh, 1..=1, ())?);
+                    >(qh, 1..=6, ())?);
                 }
                 "wp_fractional_scale_manager_v1" => {
                     self.fractional_manager = Some(globals.bind::<
@@ -779,8 +782,50 @@ impl WaylandClient {
             | Action::InputMethodRequest(_)
             | Action::ClipboardRequest(_)
             | Action::ClipboardSelectionChanged { .. } => {}
+            Action::RepositionPopup {
+                popup,
+                token,
+                positioner,
+            } => {
+                self.reposition_live_popup(popup, token, &positioner);
+            }
+            Action::PopupRepositioned { .. } => {}
         }
         Ok(())
+    }
+
+    fn reposition_live_popup(&mut self, popup: PopupId, token: u32, spec: &Positioner) {
+        let Some(xdg_popup) = self
+            .state
+            .popups
+            .get(&popup)
+            .map(|live| live.xdg_popup.clone())
+        else {
+            return;
+        };
+        if xdg_popup.version() < 3 {
+            return;
+        }
+        let Some(wm_base) = self.state.xdg_wm_base.clone() else {
+            return;
+        };
+        let parent_size = self
+            .state
+            .model
+            .popup(popup)
+            .and_then(|p| self.state.model.surface(p.parent))
+            .map(|surface| {
+                if surface.logical_size == (0, 0) {
+                    (surface.resolved.width.max(1), surface.resolved.height.max(1))
+                } else {
+                    surface.logical_size
+                }
+            })
+            .unwrap_or((1, 1));
+        let positioner = wm_base.create_positioner(&self.qh, ());
+        configure_positioner(&positioner, spec, parent_size);
+        xdg_popup.reposition(&positioner, token);
+        positioner.destroy();
     }
 
     fn create_live_surface(
@@ -1113,17 +1158,24 @@ impl WaylandClient {
             .unwrap_or((1, 1));
 
         let positioner = wm_base.create_positioner(&self.qh, ());
-        positioner.set_size(spec.width.max(1) as i32, spec.height.max(1) as i32);
-        positioner.set_anchor_rect(0, 0, parent_width, parent_height);
-        positioner.set_anchor(xdg_positioner::Anchor::BottomLeft);
-        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
-        positioner.set_constraint_adjustment(
-            xdg_positioner::ConstraintAdjustment::SlideX
-                | xdg_positioner::ConstraintAdjustment::SlideY
-                | xdg_positioner::ConstraintAdjustment::FlipX
-                | xdg_positioner::ConstraintAdjustment::FlipY,
+        let mut popup_positioner = spec.positioner();
+        // Preserve the legacy plain-position popup contract for callers that
+        // only set `PopupSpec.position`.
+        if popup_positioner.anchor_rect == (0, 0, 0, 0)
+            && popup_positioner.anchor == Anchor::None
+            && popup_positioner.gravity == Gravity::None
+        {
+            popup_positioner = Positioner::new(spec.width, spec.height)
+                .with_anchor_rect(0, 0, parent_width as u32, parent_height as u32)
+                .with_anchor(Anchor::BottomLeft)
+                .with_gravity(Gravity::BottomRight)
+                .with_offset(spec.position.0, spec.position.1);
+        }
+        configure_positioner(
+            &positioner,
+            &popup_positioner,
+            (parent_width.max(1) as u32, parent_height.max(1) as u32),
         );
-        positioner.set_offset(spec.position.0, spec.position.1);
 
         let xdg_parent = if parent_layer.is_some() {
             None
@@ -1227,6 +1279,92 @@ impl WaylandClient {
         }
         wl_surface.commit();
         Ok(())
+    }
+}
+
+fn wire_anchor(anchor: Anchor) -> xdg_positioner::Anchor {
+    match anchor {
+        Anchor::None => xdg_positioner::Anchor::None,
+        Anchor::Top => xdg_positioner::Anchor::Top,
+        Anchor::Bottom => xdg_positioner::Anchor::Bottom,
+        Anchor::Left => xdg_positioner::Anchor::Left,
+        Anchor::Right => xdg_positioner::Anchor::Right,
+        Anchor::TopLeft => xdg_positioner::Anchor::TopLeft,
+        Anchor::BottomLeft => xdg_positioner::Anchor::BottomLeft,
+        Anchor::TopRight => xdg_positioner::Anchor::TopRight,
+        Anchor::BottomRight => xdg_positioner::Anchor::BottomRight,
+    }
+}
+
+fn wire_gravity(gravity: Gravity) -> xdg_positioner::Gravity {
+    match gravity {
+        Gravity::None => xdg_positioner::Gravity::None,
+        Gravity::Top => xdg_positioner::Gravity::Top,
+        Gravity::Bottom => xdg_positioner::Gravity::Bottom,
+        Gravity::Left => xdg_positioner::Gravity::Left,
+        Gravity::Right => xdg_positioner::Gravity::Right,
+        Gravity::TopLeft => xdg_positioner::Gravity::TopLeft,
+        Gravity::BottomLeft => xdg_positioner::Gravity::BottomLeft,
+        Gravity::TopRight => xdg_positioner::Gravity::TopRight,
+        Gravity::BottomRight => xdg_positioner::Gravity::BottomRight,
+    }
+}
+
+fn wire_adjustment(adjustment: ConstraintAdjustment) -> xdg_positioner::ConstraintAdjustment {
+    let mut flags = xdg_positioner::ConstraintAdjustment::empty();
+    if adjustment.contains(ConstraintAdjustment::SLIDE_X) {
+        flags |= xdg_positioner::ConstraintAdjustment::SlideX;
+    }
+    if adjustment.contains(ConstraintAdjustment::SLIDE_Y) {
+        flags |= xdg_positioner::ConstraintAdjustment::SlideY;
+    }
+    if adjustment.contains(ConstraintAdjustment::FLIP_X) {
+        flags |= xdg_positioner::ConstraintAdjustment::FlipX;
+    }
+    if adjustment.contains(ConstraintAdjustment::FLIP_Y) {
+        flags |= xdg_positioner::ConstraintAdjustment::FlipY;
+    }
+    if adjustment.contains(ConstraintAdjustment::RESIZE_X) {
+        flags |= xdg_positioner::ConstraintAdjustment::ResizeX;
+    }
+    if adjustment.contains(ConstraintAdjustment::RESIZE_Y) {
+        flags |= xdg_positioner::ConstraintAdjustment::ResizeY;
+    }
+    flags
+}
+
+fn configure_positioner(
+    positioner: &xdg_positioner::XdgPositioner,
+    spec: &Positioner,
+    parent_size: (u32, u32),
+) {
+    positioner.set_size(
+        spec.size.0.max(1) as i32,
+        spec.size.1.max(1) as i32,
+    );
+    let (ax, ay, aw, ah) = spec.anchor_rect;
+    let (parent_w, parent_h) = spec
+        .parent_size
+        .unwrap_or((parent_size.0.max(1), parent_size.1.max(1)));
+    // An empty anchor rect behaves like the legacy full-parent anchor rect.
+    let (ax, ay, aw, ah) = if aw == 0 && ah == 0 {
+        (ax, ay, parent_w, parent_h)
+    } else {
+        (ax, ay, aw, ah)
+    };
+    positioner.set_anchor_rect(ax, ay, aw.max(1) as i32, ah.max(1) as i32);
+    positioner.set_anchor(wire_anchor(spec.anchor));
+    positioner.set_gravity(wire_gravity(spec.gravity));
+    positioner.set_constraint_adjustment(wire_adjustment(spec.constraint_adjustment));
+    positioner.set_offset(spec.offset.0, spec.offset.1);
+    if positioner.version() >= 3 {
+        if spec.reactive {
+            positioner.set_reactive();
+        }
+        positioner.set_parent_size(parent_w as i32, parent_h as i32);
+        if let Some(serial) = spec.parent_configure {
+            positioner.set_parent_configure(serial);
+        }
     }
 }
 
@@ -1497,10 +1635,10 @@ impl Dispatch<wl_output::WlOutput, OutputUdata> for ClientState {
         let output = data.0;
         match event {
             wl_output::Event::Geometry {
-                x: _,
-                y: _,
-                physical_width: _,
-                physical_height: _,
+                x,
+                y,
+                physical_width,
+                physical_height,
                 subpixel: _,
                 make,
                 model,
@@ -1510,12 +1648,24 @@ impl Dispatch<wl_output::WlOutput, OutputUdata> for ClientState {
                     WEnum::Value(value) => value as u32,
                     WEnum::Unknown(value) => value,
                 };
+                state.model.handle_event(CompositorEvent::OutputPosition {
+                    output,
+                    x,
+                    y,
+                });
                 state.model.handle_event(CompositorEvent::OutputGeometry {
                     output,
                     make,
                     model,
                     transform,
                 });
+                if physical_width > 0 && physical_height > 0 {
+                    state.model.handle_event(CompositorEvent::OutputPhysicalSize {
+                        output,
+                        width: physical_width,
+                        height: physical_height,
+                    });
+                }
             }
             wl_output::Event::Mode {
                 flags: _,
@@ -1802,21 +1952,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
     }
 }
 
-impl Dispatch<wl_surface::WlSurface, SurfaceRef> for ClientState {
-    fn event(
-        _state: &mut Self,
-        _proxy: &wl_surface::WlSurface,
-        _event: wl_surface::Event,
-        _data: &SurfaceRef,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-        // Output enter/leave, preferred buffer scale/transform are advisory;
-        // the state machine already consumes wl_output scale and fractional
-        // preferred scale events.
-    }
-}
-
 impl Dispatch<wl_callback::WlCallback, CallbackUdata> for ClientState {
     fn event(
         state: &mut Self,
@@ -1835,6 +1970,33 @@ impl Dispatch<wl_callback::WlCallback, CallbackUdata> for ClientState {
                 .handle_event(CompositorEvent::FrameDone {
                     surface: data.surface,
                 });
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, SurfaceRef> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        data: &SurfaceRef,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // Output enter/leave are advisory; preferred buffer scale/transform
+        // feed the scale model when available (wl_surface v6).
+        match event {
+            wl_surface::Event::PreferredBufferScale { factor } => {
+                if let SurfaceRef::Surface(surface) = data {
+                    state
+                        .model
+                        .handle_event(CompositorEvent::PreferredBufferScale {
+                            surface: *surface,
+                            factor,
+                        });
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1976,6 +2138,14 @@ impl Dispatch<xdg_popup::XdgPopup, PopupUdata> for ClientState {
                 state
                     .model
                     .handle_event(CompositorEvent::PopupDone { popup: data.0 });
+            }
+            xdg_popup::Event::Repositioned { token } => {
+                state
+                    .model
+                    .handle_event(CompositorEvent::PopupRepositioned {
+                        popup: data.0,
+                        token,
+                    });
             }
             _ => {}
         }

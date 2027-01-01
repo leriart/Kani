@@ -35,6 +35,8 @@ pub mod ime;
 pub mod input;
 pub mod pointer;
 pub mod pool;
+pub mod popup;
+pub mod protocols;
 pub mod scale;
 pub mod spec;
 pub mod state;
@@ -65,6 +67,24 @@ pub use pointer::{
     TouchState,
 };
 pub use pool::{AcquiredSlot, PoolSlot, SurfaceKey, SurfacePool};
+pub use popup::{
+    Anchor, ConstraintAdjustment, ConstraintSolution, Gravity, PopupGeometry, PopupRect,
+    Positioner,
+};
+pub use protocols::{
+    BackgroundEffect, BackgroundEffectAction, BackgroundEffectCapabilities, BackgroundEffectId,
+    BackgroundEffectState, CaptureAction, CaptureBufferInfo, CaptureDamage, CaptureError,
+    CaptureEvent, CaptureFrameInfo, CaptureId, CapturePhase, CaptureProtocol, CaptureRequest,
+    CaptureState, CaptureTarget, GlobalShortcut, GlobalShortcutAction, GlobalShortcutError,
+    GlobalShortcutId, GlobalShortcutPhase, GlobalShortcutSignal, GlobalShortcutsState, IdleInhibitAction,
+    IdleInhibitState, IdleInhibitor, IdleInhibitorId, IdleMonitorAction, IdleMonitorState,
+    IdleNotification, IdleNotificationId, IdlePhase, LockAction, LockError, LockSurfaceId,
+    LockSurfaceSpec, LockSurfaceState, ResizeEdge, ScreenCorner, ScreenCornerSpec,
+    ScreenCornerState, SessionLockPhase, SessionLockState, SessionProtocols,
+    ShortcutInhibitAction, ShortcutInhibitError, ShortcutInhibitState, ShortcutInhibitor,
+    ShortcutInhibitorId, ToplevelConfigure, ToplevelState, WindowControlAction,
+    WindowControlError, WindowControlState,
+};
 pub use scale::{ScaleSnapshot, ScaleState, configured_size, xdg_configured_size};
 pub use xkb::{
     KeyChord, KeyOutput, Keysym, Modifiers, XkbError, XkbKeymap, XkbState, keysym_from_name,

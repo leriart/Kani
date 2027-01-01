@@ -21,6 +21,9 @@ use crate::pointer::{
 };
 use crate::pool::{SurfaceKey, SurfacePool};
 use crate::xkb::{KeyOutput, XkbError, XkbState};
+use crate::popup::{
+    Anchor, ConstraintAdjustment, ConstraintSolution, Gravity, PopupRect, Positioner,
+};
 use crate::scale::{ScaleSnapshot, ScaleState, configured_size, xdg_configured_size};
 use crate::spec::{
     NamespaceClass, ResolvedSpec, SpecError, SurfaceKind, WindowSpec,
@@ -95,7 +98,14 @@ pub struct OutputInfo {
     pub model: String,
     pub transform: u32,
     pub scale: i32,
+    /// Synthetic/output-reported fractional scale in 1/120 units.
+    pub fractional_scale: Option<u32>,
+    /// Logical layout position on the compositor canvas.
+    pub position: (i32, i32),
+    /// Physical size in millimetres, when advertised.
+    pub physical_size: Option<(i32, i32)>,
     pub mode: Option<(i32, i32)>,
+    pub refresh_mhz: Option<i32>,
     pub done: bool,
 }
 
@@ -109,9 +119,57 @@ impl OutputInfo {
             model: String::new(),
             transform: 0,
             scale: 1,
+            fractional_scale: None,
+            position: (0, 0),
+            physical_size: None,
             mode: None,
+            refresh_mhz: None,
             done: false,
         }
+    }
+
+    /// Physical mode size in pixels (before transform/scale).
+    pub fn physical_size(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.mode?;
+        if w <= 0 || h <= 0 {
+            None
+        } else {
+            Some((w as u32, h as u32))
+        }
+    }
+
+    /// Effective scale factor, preferring a fractional-scale numerator.
+    pub fn effective_scale(&self) -> f32 {
+        if let Some(numerator) = self.fractional_scale {
+            if numerator > 0 {
+                return numerator as f32 / 120.0;
+            }
+        }
+        self.scale.max(1) as f32
+    }
+
+    /// True for 90/270/flipped rotations where width and height swap.
+    pub fn swaps_axes(&self) -> bool {
+        matches!(self.transform, 1 | 3 | 5 | 7)
+    }
+
+    /// Logical mode size in surface-local pixels, accounting for rotation and
+    /// integer/fractional scale.
+    pub fn logical_size(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.mode?;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let (w, h) = if self.swaps_axes() {
+            (h as f64, w as f64)
+        } else {
+            (w as f64, h as f64)
+        };
+        let scale = self.effective_scale().max(0.01) as f64;
+        Some((
+            (w / scale).round().max(1.0) as u32,
+            (h / scale).round().max(1.0) as u32,
+        ))
     }
 }
 
@@ -147,6 +205,8 @@ pub struct SurfaceState {
     pub scale: ScaleState,
     pub input_region: InputRegion,
     pub pending_frame: bool,
+    /// Content changed since the last presented frame callback.
+    pub dirty: bool,
     pub focused: bool,
     pub bound_output: Option<OutputId>,
     pub frames_presented: u64,
@@ -175,10 +235,25 @@ pub struct PopupSpec {
     pub parent: SurfaceId,
     pub width: u32,
     pub height: u32,
-    /// Positioner anchor offset relative to the parent.
+    /// Legacy anchor offset relative to the parent, used by callers that only
+    /// provide a plain position.
     pub position: (i32, i32),
     /// Request an xdg_popup grab (menus) after mapping.
     pub grab: bool,
+    /// Whether the popup accepts keyboard focus.
+    pub focusable: bool,
+    /// Anchor rectangle in parent-local coordinates `(x, y, width, height)`.
+    pub anchor_rect: (i32, i32, u32, u32),
+    /// Anchor point on `anchor_rect`.
+    pub anchor: Anchor,
+    /// Preferred growth direction.
+    pub gravity: Gravity,
+    /// Additional offset added to the resolved geometry.
+    pub offset: (i32, i32),
+    /// Constraint adjustment policy (slide/flip/resize).
+    pub constraint_adjustment: ConstraintAdjustment,
+    /// Reactive popups are repositioned by the compositor on parent resize.
+    pub reactive: bool,
 }
 
 impl PopupSpec {
@@ -189,7 +264,74 @@ impl PopupSpec {
             height,
             position: (0, 0),
             grab: false,
+            focusable: true,
+            anchor_rect: (0, 0, 0, 0),
+            anchor: Anchor::None,
+            gravity: Gravity::None,
+            offset: (0, 0),
+            constraint_adjustment: ConstraintAdjustment::DEFAULT,
+            reactive: false,
         }
+    }
+
+    pub fn with_anchor_rect(mut self, x: i32, y: i32, width: u32, height: u32) -> Self {
+        self.anchor_rect = (x, y, width, height);
+        self
+    }
+
+    pub fn with_anchor(mut self, anchor: Anchor) -> Self {
+        self.anchor = anchor;
+        self
+    }
+
+    pub fn with_gravity(mut self, gravity: Gravity) -> Self {
+        self.gravity = gravity;
+        self
+    }
+
+    pub fn with_offset(mut self, x: i32, y: i32) -> Self {
+        self.offset = (x, y);
+        self
+    }
+
+    pub fn with_constraint_adjustment(mut self, adjustment: ConstraintAdjustment) -> Self {
+        self.constraint_adjustment = adjustment;
+        self
+    }
+
+    pub fn with_reactive(mut self, reactive: bool) -> Self {
+        self.reactive = reactive;
+        self
+    }
+
+    pub fn with_focusable(mut self, focusable: bool) -> Self {
+        self.focusable = focusable;
+        self
+    }
+
+    pub fn with_grab(mut self, grab: bool) -> Self {
+        self.grab = grab;
+        self
+    }
+
+    /// Build the wire-level positioner description for this popup.
+    pub fn positioner(&self) -> Positioner {
+        Positioner {
+            size: (self.width, self.height),
+            anchor_rect: self.anchor_rect,
+            anchor: self.anchor,
+            gravity: self.gravity,
+            offset: self.offset,
+            constraint_adjustment: self.constraint_adjustment,
+            reactive: self.reactive,
+            parent_size: None,
+            parent_configure: None,
+        }
+    }
+
+    /// Solve the popup geometry against `bounds` using the positioner rules.
+    pub fn resolve_geometry(&self, bounds: PopupRect) -> ConstraintSolution {
+        self.positioner().resolve(bounds)
     }
 }
 
@@ -203,6 +345,15 @@ pub struct PopupState {
     pub geometry: Option<(i32, i32, u32, u32)>,
     pub focused: bool,
     pub grabbed: bool,
+    /// Latest positioner used for creation or repositioning.
+    pub positioner: Positioner,
+    /// Last locally solved constraint solution, if resolved.
+    pub constraint_solution: Option<ConstraintSolution>,
+    /// Reposition token awaiting `xdg_popup.repositioned`.
+    pub pending_reposition: Option<u32>,
+    /// Most recently acknowledged reposition token.
+    pub last_reposition_token: Option<u32>,
+    pub reposition_count: u64,
 }
 
 /// Events that can be injected into [`CompositorState`].
@@ -233,6 +384,16 @@ pub enum CompositorEvent {
         model: String,
         transform: u32,
     },
+    OutputPosition {
+        output: OutputId,
+        x: i32,
+        y: i32,
+    },
+    OutputPhysicalSize {
+        output: OutputId,
+        width: i32,
+        height: i32,
+    },
     OutputMode {
         output: OutputId,
         width: i32,
@@ -241,6 +402,14 @@ pub enum CompositorEvent {
     OutputScale {
         output: OutputId,
         factor: i32,
+    },
+    OutputFractionalScale {
+        output: OutputId,
+        numerator: u32,
+    },
+    OutputRefresh {
+        output: OutputId,
+        refresh_mhz: i32,
     },
     OutputDone {
         output: OutputId,
@@ -272,6 +441,10 @@ pub enum CompositorEvent {
     FractionalScalePreferred {
         surface: SurfaceId,
         numerator: u32,
+    },
+    PreferredBufferScale {
+        surface: SurfaceId,
+        factor: i32,
     },
     FrameDone {
         surface: SurfaceId,
@@ -345,6 +518,10 @@ pub enum CompositorEvent {
     TextInput(TextInputEvent),
     InputMethod(InputMethodEvent),
     Clipboard(ClipboardEvent),
+    PopupRepositioned {
+        popup: PopupId,
+        token: u32,
+    },
 }
 
 /// Side effects produced by [`CompositorState`] for the real client.
@@ -430,6 +607,15 @@ pub enum Action {
         selection: SelectionKind,
         owner: SelectionOwner,
     },
+    RepositionPopup {
+        popup: PopupId,
+        token: u32,
+        positioner: Positioner,
+    },
+    PopupRepositioned {
+        popup: PopupId,
+        token: u32,
+    },
 }
 
 /// Errors from state-machine operations.
@@ -441,6 +627,7 @@ pub enum StateError {
     SurfaceDestroyed(SurfaceId),
     PopupRequiresParent,
     PopupParentNotActive(SurfaceId),
+    PopupNotMapped(PopupId),
     Spec(SpecError),
 }
 
@@ -456,6 +643,9 @@ impl std::fmt::Display for StateError {
             }
             StateError::PopupParentNotActive(id) => {
                 write!(f, "popup parent surface {} is not active", id.0)
+            }
+            StateError::PopupNotMapped(id) => {
+                write!(f, "popup {} is not mapped", id.0)
             }
             StateError::Spec(err) => write!(f, "invalid window spec: {err}"),
         }
@@ -499,6 +689,7 @@ pub struct CompositorState {
     config: StateConfig,
     pool: SurfacePool,
     next_popup_id: u64,
+    next_reposition_token: u32,
     surfaces: BTreeMap<SurfaceId, SurfaceState>,
     popups: BTreeMap<PopupId, PopupState>,
     outputs: BTreeMap<OutputId, OutputInfo>,
@@ -536,6 +727,7 @@ impl CompositorState {
             config,
             pool,
             next_popup_id: 1,
+            next_reposition_token: 1,
             surfaces: BTreeMap::new(),
             popups: BTreeMap::new(),
             outputs: BTreeMap::new(),
@@ -864,6 +1056,7 @@ impl CompositorState {
             scale,
             input_region: input_region.clone(),
             pending_frame: false,
+            dirty: true,
             focused: false,
             bound_output,
             frames_presented: 0,
@@ -948,6 +1141,7 @@ impl CompositorState {
         self.pool.rekey(id, new_key);
         record.reloads += 1;
         record.phase = SurfacePhase::Reloading;
+        record.dirty = true;
         record.bound_output = new_bound_output;
         record.scale.base_scale = resolved.scale;
         if let Some(output) = new_bound_output.and_then(|oid| self.outputs.get(&oid)) {
@@ -1053,12 +1247,63 @@ impl CompositorState {
         record.input_region = region.clone();
         self.input_router
             .set_region(FocusTarget::Surface(id), region.clone());
+        record.dirty = true;
         self.actions.push(Action::SetInputRegion {
             surface: id,
             region,
         });
         self.actions.push(Action::CommitSurface { surface: id });
         Ok(())
+    }
+
+    /// Mark a surface's content dirty and schedule a frame callback.
+    ///
+    /// Returns `true` when a new frame callback was requested.
+    pub fn mark_dirty(&mut self, surface: SurfaceId) -> Result<bool, StateError> {
+        let Some(record) = self.surfaces.get_mut(&surface) else {
+            return Err(StateError::UnknownSurface(surface));
+        };
+        if matches!(record.phase, SurfacePhase::Closed | SurfacePhase::Destroyed) {
+            return Err(StateError::SurfaceDestroyed(surface));
+        }
+        record.dirty = true;
+        self.request_frame(surface)
+    }
+
+    /// Request an xdg popup reposition with a fresh token.
+    pub fn reposition_popup(
+        &mut self,
+        popup: PopupId,
+        positioner: Positioner,
+    ) -> Result<u32, StateError> {
+        let record = self
+            .popups
+            .get_mut(&popup)
+            .ok_or(StateError::UnknownPopup(popup))?;
+        if record.phase == PopupPhase::Closed {
+            return Err(StateError::PopupNotMapped(popup));
+        }
+        if record.phase != PopupPhase::Mapped {
+            return Err(StateError::PopupNotMapped(popup));
+        }
+        let token = self.next_reposition_token;
+        self.next_reposition_token = self.next_reposition_token.wrapping_add(1).max(1);
+        record.positioner = positioner.clone();
+        record.pending_reposition = Some(token);
+        record.spec.width = positioner.size.0;
+        record.spec.height = positioner.size.1;
+        record.spec.anchor_rect = positioner.anchor_rect;
+        record.spec.anchor = positioner.anchor;
+        record.spec.gravity = positioner.gravity;
+        record.spec.offset = positioner.offset;
+        record.spec.constraint_adjustment = positioner.constraint_adjustment;
+        record.spec.reactive = positioner.reactive;
+        self.actions.push(Action::RepositionPopup {
+            popup,
+            token,
+            positioner,
+        });
+        Ok(token)
     }
 
     /// Permanently destroy the pool slot of a closed/destroyed surface.
@@ -1088,6 +1333,11 @@ impl CompositorState {
             geometry: None,
             focused: false,
             grabbed: false,
+            positioner: spec.positioner(),
+            constraint_solution: None,
+            pending_reposition: None,
+            last_reposition_token: None,
+            reposition_count: 0,
         };
         self.popups.insert(id, popup);
         self.actions.push(Action::CreatePopup {
@@ -1265,6 +1515,20 @@ impl CompositorState {
                     info.transform = transform;
                 }
             }
+            CompositorEvent::OutputPosition { output, x, y } => {
+                if let Some(info) = self.outputs.get_mut(&output) {
+                    info.position = (x, y);
+                }
+            }
+            CompositorEvent::OutputPhysicalSize {
+                output,
+                width,
+                height,
+            } => {
+                if let Some(info) = self.outputs.get_mut(&output) {
+                    info.physical_size = Some((width, height));
+                }
+            }
             CompositorEvent::OutputMode {
                 output,
                 width,
@@ -1272,6 +1536,23 @@ impl CompositorState {
             } => {
                 if let Some(info) = self.outputs.get_mut(&output) {
                     info.mode = Some((width, height));
+                }
+            }
+            CompositorEvent::OutputFractionalScale { output, numerator } => {
+                if let Some(info) = self.outputs.get_mut(&output) {
+                    info.fractional_scale = if numerator == 0 {
+                        None
+                    } else {
+                        Some(numerator)
+                    };
+                }
+            }
+            CompositorEvent::OutputRefresh {
+                output,
+                refresh_mhz,
+            } => {
+                if let Some(info) = self.outputs.get_mut(&output) {
+                    info.refresh_mhz = Some(refresh_mhz);
                 }
             }
             CompositorEvent::OutputScale { output, factor } => {
@@ -1389,6 +1670,33 @@ impl CompositorState {
                     return;
                 }
                 record.scale.set_fractional_preferred(numerator);
+                record.dirty = true;
+                let scale = record.scale;
+                let mapped = record.mapped;
+                self.actions.push(Action::UpdateScale {
+                    surface,
+                    scale,
+                });
+                if mapped {
+                    if self.config.shm_fallback {
+                        self.actions.push(Action::AttachBuffer {
+                            surface,
+                            size: scale.buffer_size(),
+                        });
+                        self.actions.push(Action::CommitSurface { surface });
+                    }
+                    let _ = self.request_frame(surface);
+                }
+            }
+            CompositorEvent::PreferredBufferScale { surface, factor } => {
+                let Some(record) = self.surfaces.get_mut(&surface) else {
+                    return;
+                };
+                if matches!(record.phase, SurfacePhase::Closed | SurfacePhase::Destroyed) {
+                    return;
+                }
+                record.scale.set_preferred_buffer_scale(factor);
+                record.dirty = true;
                 let scale = record.scale;
                 let mapped = record.mapped;
                 self.actions.push(Action::UpdateScale {
@@ -1414,6 +1722,7 @@ impl CompositorState {
                     return;
                 }
                 record.pending_frame = false;
+                record.dirty = false;
                 record.frames_presented += 1;
                 let snapshot = record.scale.snapshot();
                 self.actions.push(Action::FrameReady {
@@ -1514,6 +1823,7 @@ impl CompositorState {
                 record.phase = PopupPhase::Mapped;
                 record.geometry = Some((x, y, width, height));
                 let grab = record.spec.grab && !record.grabbed;
+                let focusable = record.spec.focusable;
                 if grab {
                     record.grabbed = true;
                 }
@@ -1521,6 +1831,9 @@ impl CompositorState {
                 self.actions.push(Action::CommitPopup { popup });
                 if grab {
                     self.actions.push(Action::GrabPopup { popup });
+                    if focusable {
+                        self.set_keyboard_focus(FocusTarget::Popup(popup));
+                    }
                 }
             }
             CompositorEvent::PopupDone { popup } => {
@@ -1609,6 +1922,21 @@ impl CompositorState {
                     }
                 }
             }
+            CompositorEvent::PopupRepositioned { popup, token } => {
+                let Some(record) = self.popups.get_mut(&popup) else {
+                    return;
+                };
+                if record.phase == PopupPhase::Closed {
+                    return;
+                }
+                if record.pending_reposition != Some(token) && record.last_reposition_token != Some(token) {
+                    return;
+                }
+                record.pending_reposition = None;
+                record.last_reposition_token = Some(token);
+                record.reposition_count += 1;
+                self.actions.push(Action::PopupRepositioned { popup, token });
+            }
         }
     }
 
@@ -1633,6 +1961,7 @@ impl CompositorState {
         record.last_serial = Some(serial);
         record.phase = SurfacePhase::Mapped;
         record.mapped = true;
+        record.dirty = true;
         let scale = record.scale;
         let kind = record.kind;
 
@@ -1674,6 +2003,7 @@ impl CompositorState {
         record.last_serial = Some(serial);
         record.phase = SurfacePhase::Mapped;
         record.mapped = true;
+        record.dirty = true;
         let scale = record.scale;
         self.actions.push(Action::AckXdgConfigure { surface, serial });
         self.actions.push(Action::UpdateScale { surface, scale });

@@ -36,6 +36,7 @@ pub mod error;
 pub mod model;
 pub mod provider;
 pub mod providers;
+pub mod quickshell;
 pub mod registry;
 pub mod service;
 
@@ -57,5 +58,9 @@ pub use providers::hyprland::HyprlandProvider;
 pub use providers::i3::I3Provider;
 pub use providers::niri::NiriProvider;
 pub use providers::static_provider::StaticProvider;
+pub use quickshell::{
+    ToplevelAction, ToplevelHandle, ToplevelManager, ToplevelManagerSignal, WindowManager,
+    WindowManagerSignal,
+};
 pub use registry::{ProviderRegistry, WmEnvironment};
 pub use service::{normalize_snapshot, ListenerId, ServiceEvent, WindowManagerService};

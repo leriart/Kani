@@ -17,6 +17,8 @@ pub struct ScaleState {
     /// Fractional preferred scale numerator (denominator 120), if the
     /// compositor sent `wp_fractional_scale_v1.preferred_scale`.
     pub fractional: Option<u32>,
+    /// Integer `wl_surface.preferred_buffer_scale` hint, if advertised.
+    pub preferred_buffer_scale: Option<i32>,
     /// Logical (surface-local) size in pixels.
     pub logical_size: (u32, u32),
 }
@@ -32,14 +34,21 @@ impl ScaleState {
             },
             output_scale: 1,
             fractional: None,
+            preferred_buffer_scale: None,
             logical_size: (0, 0),
         }
+    }
+
+    /// Update from `wl_surface.preferred_buffer_scale`.
+    pub fn set_preferred_buffer_scale(&mut self, factor: i32) {
+        self.preferred_buffer_scale = if factor > 0 { Some(factor) } else { None };
     }
 
     /// Effective scale used to size the buffer.
     ///
     /// A fractional preferred scale takes precedence; otherwise the larger of
-    /// the requested base scale and the output integer scale wins.
+    /// the requested base scale, the output integer scale and the surface
+    /// preferred buffer scale wins.
     pub fn effective_scale(&self) -> f32 {
         if let Some(numerator) = self.fractional {
             if numerator > 0 {
@@ -47,7 +56,8 @@ impl ScaleState {
             }
         }
         let output = self.output_scale.max(1) as f32;
-        self.base_scale.max(output).max(1.0)
+        let preferred = self.preferred_buffer_scale.unwrap_or(1).max(1) as f32;
+        self.base_scale.max(output).max(preferred).max(1.0)
     }
 
     /// True when a fractional scale is active.
@@ -98,6 +108,45 @@ impl ScaleState {
         }
     }
 
+    /// Source rect for `wp_viewport.set_source` when fractional scaling uses
+    /// a larger backing buffer than the logical destination. By convention the
+    /// whole backing buffer is sampled.
+    pub fn viewport_source_size(&self) -> Option<(i32, i32)> {
+        if self.viewport_destination().is_none() {
+            return None;
+        }
+        let (w, h) = self.buffer_size();
+        if w == 0 || h == 0 {
+            None
+        } else {
+            Some((w as i32, h as i32))
+        }
+    }
+
+    /// Convert logical surface units to physical buffer pixels.
+    pub fn logical_to_physical(&self, logical: f32) -> f32 {
+        logical * self.effective_scale()
+    }
+
+    /// Convert physical buffer pixels to logical surface units.
+    pub fn physical_to_logical(&self, physical: f32) -> f32 {
+        physical / self.effective_scale()
+    }
+
+    /// Convert a logical point/size to buffer pixels using the rounded buffer
+    /// allocation rules.
+    pub fn logical_size_to_buffer(&self, logical: (u32, u32)) -> (u32, u32) {
+        let scale = self.effective_scale() as f64;
+        let axis = |value: u32| -> u32 {
+            if value == 0 {
+                0
+            } else {
+                ((value as f64 * scale).round() as u32).max(1)
+            }
+        };
+        (axis(logical.0), axis(logical.1))
+    }
+
     /// Update the compositor's fractional preferred scale.
     ///
     /// A zero numerator clears the fractional override.
@@ -126,6 +175,7 @@ impl ScaleState {
             effective_scale: self.effective_scale(),
             buffer_scale: self.buffer_scale(),
             buffer_size: self.buffer_size(),
+            viewport_source_size: self.viewport_source_size(),
             viewport_destination: self.viewport_destination(),
             fractional: self.uses_fractional(),
         }
@@ -139,6 +189,7 @@ pub struct ScaleSnapshot {
     pub effective_scale: f32,
     pub buffer_scale: i32,
     pub buffer_size: (u32, u32),
+    pub viewport_source_size: Option<(i32, i32)>,
     pub viewport_destination: Option<(i32, i32)>,
     pub fractional: bool,
 }
