@@ -795,6 +795,17 @@ impl Runtime {
         );
         self.shared.borrow_mut().screens = screens;
         let screens = self.shared.borrow().screens.clone();
+        // Replace the previous ShellScreen object set instead of leaking old
+        // screen objects across output hotplug cycles.
+        if let Ok(QmlValue::Array(previous)) = self.engine.get_property(self.quickshell, "screens") {
+            for item in previous {
+                if let QmlValue::Object(id) = item {
+                    if self.engine.type_name(id) == Some("ShellScreen") {
+                        self.engine.destroy_object(id);
+                    }
+                }
+            }
+        }
         let value = quickshell_advanced::build_screens_value(&mut self.engine, &screens);
         let _ = self.engine.set_property(self.quickshell, "screens", value);
     }

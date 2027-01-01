@@ -1530,7 +1530,10 @@ impl Engine {
                 .with_property("letterSpacing", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("wordSpacing", PropertyKind::Real, QmlValue::Number(0.0))
                 .with_property("underline", PropertyKind::Bool, QmlValue::Bool(false))
-                .with_property("strikeout", PropertyKind::Bool, QmlValue::Bool(false)))
+                .with_property("strikeout", PropertyKind::Bool, QmlValue::Bool(false))
+                .with_property("hintingPreference", PropertyKind::Int, QmlValue::Number(0.0))
+                .with_property("kerning", PropertyKind::Bool, QmlValue::Bool(true))
+                .with_property("preferShaping", PropertyKind::Bool, QmlValue::Bool(true)))
         } else if prefix == "border" {
             Rc::new(TypeMetadata::new("Border")
                 .with_property("width", PropertyKind::Real, QmlValue::Number(0.0))

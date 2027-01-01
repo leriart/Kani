@@ -66,7 +66,16 @@ fn screen_maps(runtime: &Runtime) -> Vec<BTreeMap<String, QmlValue>> {
             .into_iter()
             .map(|item| match item {
                 QmlValue::Map(map) => map,
-                other => panic!("expected screen map, got {other:?}"),
+                QmlValue::Object(id) => {
+                    let mut map = BTreeMap::new();
+                    if let Some(object) = runtime.engine().object(id) {
+                        for property in &object.properties {
+                            map.insert(property.name.clone(), property.value.clone());
+                        }
+                    }
+                    map
+                }
+                other => panic!("expected screen map/object, got {other:?}"),
             })
             .collect(),
         other => panic!("expected screens array, got {other:?}"),

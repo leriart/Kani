@@ -486,9 +486,9 @@ fn install_enum_object(engine: &mut Engine, name: &str, entries: &[(&str, f64)])
     if engine.types().get(name).is_none() {
         engine.register_type(qml_runtime::TypeMetadata::new(name));
     }
-    // Preserve earlier service/runtime enum maps (for example GreetdState)
-    // when the parity metadata pass revisits the same namespace.
-    if engine.global_value(name).is_some() {
+    // GreetdState is consumed as a QML enum map by the service contract;
+    // other enums use the richer singleton object with toString().
+    if name == "GreetdState" && engine.global_value(name).is_some() {
         return;
     }
     let object = engine.create_object(name, None);

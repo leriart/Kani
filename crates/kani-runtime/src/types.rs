@@ -1405,6 +1405,9 @@ pub fn register_qtquick_types(engine: &mut Engine) {
             ("wordSpacing", PropertyKind::Real, QmlValue::Number(0.0)),
             ("underline", PropertyKind::Bool, QmlValue::Bool(false)),
             ("strikeout", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("hintingPreference", PropertyKind::Var, QmlValue::Number(0.0)),
+            ("kerning", PropertyKind::Bool, QmlValue::Bool(true)),
+            ("preferShaping", PropertyKind::Bool, QmlValue::Bool(true)),
             ("features", PropertyKind::List, QmlValue::Array(Vec::new())),
         ],
     );
@@ -2695,6 +2698,9 @@ pub(crate) fn default_font_map() -> QmlValue {
     map.insert("letterSpacing".into(), QmlValue::Number(0.0));
     map.insert("wordSpacing".into(), QmlValue::Number(0.0));
     map.insert("capitalization".into(), QmlValue::Number(0.0));
+    map.insert("hintingPreference".into(), QmlValue::Number(0.0));
+    map.insert("kerning".into(), QmlValue::Bool(true));
+    map.insert("preferShaping".into(), QmlValue::Bool(true));
     QmlValue::Map(map)
 }
 
