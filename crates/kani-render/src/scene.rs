@@ -403,6 +403,16 @@ impl Effect {
     }
 }
 
+/// Offscreen alpha mask attached to a node (QML `MultiEffect.maskSource` /
+/// `ShaderEffectSource`-style capture). The mask scene is rendered into a
+/// layer with the node's transform origin and its alpha multiplies the node's
+/// rendered output. `invert` inverts the mask alpha.
+#[derive(Clone, Debug)]
+pub struct MaskDef {
+    pub scene: Scene,
+    pub invert: bool,
+}
+
 /// What a node paints.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeKind {
@@ -457,6 +467,8 @@ pub struct Node {
     pub visible: bool,
     /// Optional offscreen effect applied to this node and its subtree.
     pub effect: Option<Effect>,
+    /// Optional offscreen alpha mask applied after the effect.
+    pub mask: Option<Box<MaskDef>>,
     /// Size in local pixels, used by rects/images/shaders and as the default
     /// clip bounds.
     pub size: [f32; 2],
@@ -474,18 +486,20 @@ impl Node {
             z: 0,
             visible: true,
             effect: None,
+            mask: None,
             size: [0.0, 0.0],
         }
     }
 }
 
+#[derive(Clone, Debug)]
 struct Slot {
     generation: u32,
     node: Option<Node>,
 }
 
 /// Arena-backed scene graph.
-#[derive(Default)]
+#[derive(Default, Clone, Debug)]
 pub struct Scene {
     slots: Vec<Slot>,
     roots: Vec<NodeId>,
@@ -672,6 +686,21 @@ impl Scene {
         }
     }
 
+    /// Attaches or clears an offscreen alpha mask on a node.
+    pub fn set_mask(&mut self, id: NodeId, mask: Option<MaskDef>) -> bool {
+        let Some(slot) = self.slots.get_mut(id.index()) else {
+            return false;
+        };
+        if slot.generation != id.generation {
+            return false;
+        }
+        if let Some(node) = slot.node.as_mut() {
+            node.mask = mask.map(Box::new);
+            true
+        } else {
+            false
+        }
+    }
     pub fn set_shape_paths(&mut self, id: NodeId, paths: Vec<ShapePath>) -> bool {
         match self.node_mut(id) {
             Some(n) => match &mut n.kind {
@@ -977,6 +1006,7 @@ impl<'a> ResolveCtx<'a, '_> {
             z: node.z,
             depth,
             effect: node.effect.as_ref(),
+            mask: node.mask.as_deref(),
         });
 
         if node.children.is_empty() {
@@ -1013,6 +1043,8 @@ pub struct ResolvedNode<'a> {
     pub depth: usize,
     /// Offscreen effect attached to this node, if any.
     pub effect: Option<&'a Effect>,
+    /// Offscreen alpha mask attached to this node, if any.
+    pub mask: Option<&'a MaskDef>,
 }
 
 impl ResolvedNode<'_> {

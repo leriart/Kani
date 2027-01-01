@@ -75,14 +75,17 @@ pub use image::{
     ImageData, ImageDecodeLimits, ImageError, ImageLoader,
 };
 pub use scene::{
-    Affine2D, Border, ClipRect, Effect, ImageFit, ImageSource, Node, NodeId, NodeKind, RectF,
-    Scene, Transform,
+    Affine2D, Border, ClipRect, Effect, ImageFit, ImageSource, MaskDef, Node, NodeId, NodeKind,
+    RectF, Scene, Transform,
 };
 pub use shape::{
-    flatten_path, parse_svg_path, tessellate, ear_clip, FlatContour, LineCap, LineJoin,
+    ear_clip, flatten_path, parse_svg_path, tessellate, FillRule, FlatContour, LineCap, LineJoin,
     PathCommand, ShapePath, Stroke, TriVertex,
 };
-pub use shader::{validate_user_shader, validate_wgsl, ShaderError, ValidatedShader};
+pub use shader::{
+    looks_like_glsl, translate_glsl_fragment, validate_user_shader, validate_wgsl, GlslUniform,
+    GlslUniformKind, ShaderError, TranslatedGlsl, ValidatedShader,
+};
 pub use stats::{current_rss_bytes, RenderStats};
 pub use text::{
     parse_rich_text, parse_rich_text_styled, rich_text_plain, rasterize_color_glyph,

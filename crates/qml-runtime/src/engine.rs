@@ -3473,6 +3473,45 @@ impl Engine {
         Ok(value)
     }
 
+    /// Invoke a callable value (for example a callback stored by a native
+    /// object such as `Canvas.requestAnimationFrame`) on behalf of the host.
+    pub fn invoke_callable(
+        &mut self,
+        callback: QmlValue,
+        args: Vec<QmlValue>,
+    ) -> Result<QmlValue, RuntimeError> {
+        let mut js = self
+            .js
+            .take()
+            .ok_or_else(|| RuntimeError::message("js evaluator missing"))?;
+        self.js_reentry = js.fork();
+        let result = js.invoke_callable(self, callback, args);
+        self.js_reentry = None;
+        self.js = Some(js);
+        result.map_err(RuntimeError::from)
+    }
+
+    /// Invoke a callable value with `object` as the active QML scope so that
+    /// unqualified property names in the callback resolve on that object.
+    pub fn invoke_callable_in_scope(
+        &mut self,
+        object: ObjectId,
+        callback: QmlValue,
+        args: Vec<QmlValue>,
+    ) -> Result<QmlValue, RuntimeError> {
+        let mut js = self
+            .js
+            .take()
+            .ok_or_else(|| RuntimeError::message("js evaluator missing"))?;
+        self.js_reentry = js.fork();
+        self.scope_stack.push(object);
+        let result = js.invoke_callable(self, callback, args);
+        self.scope_stack.pop();
+        self.js_reentry = None;
+        self.js = Some(js);
+        result.map_err(RuntimeError::from)
+    }
+
     pub(crate) fn eval_constant(
         &mut self,
         scope_object: ObjectId,

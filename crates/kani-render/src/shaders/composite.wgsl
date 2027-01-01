@@ -7,7 +7,7 @@ struct CompositeParams {
     // x: brightness, y: contrast, z: saturation, w: colorization amount
     adjust: vec4<f32>,
     colorization: vec4<f32>,
-    // x: shadow_present (1 = sample/bind shadow), yzw: reserved
+    // x: shadow_present, y: mask_present, z: mask_invert, w: reserved
     flags: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> params: CompositeParams;
@@ -15,6 +15,8 @@ struct CompositeParams {
 @group(1) @binding(1) var content_samp: sampler;
 @group(2) @binding(0) var shadow_tex: texture_2d<f32>;
 @group(2) @binding(1) var shadow_samp: sampler;
+@group(3) @binding(0) var mask_tex: texture_2d<f32>;
+@group(3) @binding(1) var mask_samp: sampler;
 
 struct VsOut {
     @builtin(position) position: vec4<f32>,
@@ -61,6 +63,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else {
             result = vec4<f32>(0.0);
         }
+    }
+    if (params.flags.y > 0.5) {
+        let mask_sample = textureSample(mask_tex, mask_samp, in.uv);
+        var factor = clamp(mask_sample.a, 0.0, 1.0);
+        if (params.flags.z > 0.5) {
+            factor = 1.0 - factor;
+        }
+        result = vec4<f32>(result.rgb * factor, result.a * factor);
     }
     if (result.a <= 1e-4) {
         discard;

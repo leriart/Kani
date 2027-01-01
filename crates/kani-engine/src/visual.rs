@@ -349,14 +349,22 @@ pub fn register_visual_types(engine: &mut Engine) {
         .with_signal("sourceChanged", &[]);
     engine.register_type(relay);
 
-    // ---- Canvas placeholder ----------------------------------------------
+    // ---- Canvas 2D --------------------------------------------------------
     let canvas = visual_base(TypeMetadata::new("Canvas"))
         .with_property("antialiasing", PropertyKind::Bool, QmlValue::Bool(false))
         .with_property("renderTarget", PropertyKind::Int, QmlValue::Number(0.0))
         .with_property("renderStrategy", PropertyKind::Int, QmlValue::Number(0.0))
+        .with_property("tileSize", PropertyKind::Real, QmlValue::Number(0.0))
+        .with_property("canvasSize", PropertyKind::Var, QmlValue::Undefined)
+        .with_property("available", PropertyKind::Bool, QmlValue::Bool(false))
+        .with_property("isDirty", PropertyKind::Bool, QmlValue::Bool(false))
         .with_signal("paint", &[])
-        .with_method("requestPaint", &[], "Request repaint (placeholder)")
-        .with_method("getContext", &["contextId"], "Canvas context placeholder");
+        .with_signal("paintRequested", &[])
+        .with_method("requestPaint", &[], "Request repaint")
+        .with_method("markDirty", &["rect"], "Mark a dirty region")
+        .with_method("getContext", &["contextId"], "Return the Canvas 2D context")
+        .with_method("requestAnimationFrame", &["callback"], "Schedule a frame callback")
+        .with_method("cancelAnimationFrame", &["id"], "Cancel a frame callback");
     engine.register_type(canvas);
 
     let mouse_area = visual_base(TypeMetadata::new("MouseArea"))
@@ -368,5 +376,6 @@ pub fn register_visual_types(engine: &mut Engine) {
 pub fn new_visual_engine() -> Engine {
     let mut engine = Engine::new_lenient();
     register_visual_types(&mut engine);
+    kani_runtime::types::install_canvas_hooks(&mut engine);
     engine
 }

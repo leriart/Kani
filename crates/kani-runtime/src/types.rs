@@ -562,16 +562,30 @@ pub fn register_qtquick_types(engine: &mut Engine) {
             ("antialiasing", PropertyKind::Bool, QmlValue::Bool(false)),
             ("renderStrategy", PropertyKind::Int, QmlValue::Number(0.0)),
             ("renderTarget", PropertyKind::Int, QmlValue::Number(0.0)),
+            ("tileSize", PropertyKind::Real, QmlValue::Number(0.0)),
             ("available", PropertyKind::Bool, QmlValue::Bool(false)),
             ("canvasSize", PropertyKind::Var, QmlValue::Undefined),
+            ("isDirty", PropertyKind::Bool, QmlValue::Bool(false)),
         ],
     );
     mutate_type(engine, "Canvas", |meta| {
-        meta.methods.push(qml_runtime::MethodMeta {
-            name: "requestPaint".into(),
-            params: vec![],
-            description: "Request a repaint".into(),
-        });
+        for name in ["requestPaint", "markDirty", "getContext", "requestAnimationFrame", "cancelAnimationFrame"] {
+            if !meta.methods.iter().any(|m| m.name == name) {
+                meta.methods.push(qml_runtime::MethodMeta {
+                    name: name.into(),
+                    params: vec![],
+                    description: format!("Canvas 2D {name}"),
+                });
+            }
+        }
+        for name in ["paint", "paintRequested"] {
+            if !meta.signals.iter().any(|s| s.name == name) {
+                meta.signals.push(qml_runtime::SignalMeta {
+                    name: name.into(),
+                    params: vec![],
+                });
+            }
+        }
     });
     with_props(
         engine,
@@ -613,10 +627,10 @@ pub fn register_qtquick_types(engine: &mut Engine) {
             ("shadowVerticalOffset", PropertyKind::Real, QmlValue::Number(0.0)),
             ("shadowScale", PropertyKind::Real, QmlValue::Number(1.0)),
             ("colorization", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("colorizationColor", PropertyKind::Color, QmlValue::String("transparent".into())),
+            ("colorizationColor", PropertyKind::Color, QmlValue::String("#ffffff".into())),
             ("brightness", PropertyKind::Real, QmlValue::Number(0.0)),
             ("contrast", PropertyKind::Real, QmlValue::Number(0.0)),
-            ("saturation", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("saturation", PropertyKind::Real, QmlValue::Number(1.0)),
             ("maskEnabled", PropertyKind::Bool, QmlValue::Bool(false)),
             ("maskSource", PropertyKind::Var, QmlValue::Undefined),
             ("paddingRect", PropertyKind::Var, QmlValue::Undefined),
@@ -1797,8 +1811,875 @@ pub fn register_qtquick_native_hooks(engine: &mut Engine) {
         );
         let _ = engine.set_property(object, "date", QmlValue::Map(date));
     });
+    install_canvas_hooks(engine);
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Canvas 2D host objects and paint scheduling
+// ---------------------------------------------------------------------------
+
+const CANVAS_CTX_STYLE_PROPS: &[&str] = &[
+    "fillStyle",
+    "strokeStyle",
+    "globalAlpha",
+    "globalCompositeOperation",
+    "lineWidth",
+    "lineCap",
+    "lineJoin",
+    "miterLimit",
+    "lineDash",
+    "lineDashOffset",
+    "shadowBlur",
+    "shadowColor",
+    "shadowOffsetX",
+    "shadowOffsetY",
+    "font",
+    "textAlign",
+    "textBaseline",
+    "direction",
+    "imageSmoothingEnabled",
+];
+
+fn cv_default_ctx_props() -> BTreeMap<String, QmlValue> {
+    let mut m = BTreeMap::new();
+    m.insert("fillStyle".into(), QmlValue::String("black".into()));
+    m.insert("strokeStyle".into(), QmlValue::String("black".into()));
+    m.insert("globalAlpha".into(), QmlValue::Number(1.0));
+    m.insert("globalCompositeOperation".into(), QmlValue::String("source-over".into()));
+    m.insert("lineWidth".into(), QmlValue::Number(1.0));
+    m.insert("lineCap".into(), QmlValue::String("butt".into()));
+    m.insert("lineJoin".into(), QmlValue::String("miter".into()));
+    m.insert("miterLimit".into(), QmlValue::Number(10.0));
+    m.insert("lineDash".into(), QmlValue::Array(Vec::new()));
+    m.insert("lineDashOffset".into(), QmlValue::Number(0.0));
+    m.insert("shadowBlur".into(), QmlValue::Number(0.0));
+    m.insert("shadowColor".into(), QmlValue::String("transparent".into()));
+    m.insert("shadowOffsetX".into(), QmlValue::Number(0.0));
+    m.insert("shadowOffsetY".into(), QmlValue::Number(0.0));
+    m.insert("font".into(), QmlValue::String("10px sans-serif".into()));
+    m.insert("textAlign".into(), QmlValue::String("start".into()));
+    m.insert("textBaseline".into(), QmlValue::String("alphabetic".into()));
+    m.insert("direction".into(), QmlValue::String("inherit".into()));
+    m.insert("imageSmoothingEnabled".into(), QmlValue::Bool(true));
+    m
+}
+
+fn cv_default_state() -> BTreeMap<String, QmlValue> {
+    let mut m = BTreeMap::new();
+    m.insert("version".into(), QmlValue::Number(0.0));
+    m.insert("painted_version".into(), QmlValue::Number(-1.0));
+    m.insert("requested".into(), QmlValue::Bool(true));
+    m.insert("dirty".into(), QmlValue::Bool(true));
+    m.insert("frame".into(), QmlValue::Number(0.0));
+    m.insert(
+        "transform".into(),
+        QmlValue::Array(vec![
+            QmlValue::Number(1.0),
+            QmlValue::Number(0.0),
+            QmlValue::Number(0.0),
+            QmlValue::Number(1.0),
+            QmlValue::Number(0.0),
+            QmlValue::Number(0.0),
+        ]),
+    );
+    m.insert("stack".into(), QmlValue::Array(Vec::new()));
+    m.insert("path".into(), QmlValue::Array(Vec::new()));
+    m.insert("display".into(), QmlValue::Array(Vec::new()));
+    m.insert("raf".into(), QmlValue::Array(Vec::new()));
+    m.insert("next_raf".into(), QmlValue::Number(1.0));
+    m
+}
+
+fn cv_get_state(engine: &Engine, canvas: ObjectId) -> BTreeMap<String, QmlValue> {
+    match engine.get_property(canvas, "__canvas") {
+        Ok(QmlValue::Map(m)) => m,
+        _ => cv_default_state(),
+    }
+}
+
+fn cv_set_state(engine: &mut Engine, canvas: ObjectId, state: BTreeMap<String, QmlValue>) {
+    let _ = engine.set_property(canvas, "__canvas", QmlValue::Map(state));
+}
+
+fn cv_num(map: &BTreeMap<String, QmlValue>, key: &str, default: f64) -> f64 {
+    match map.get(key) {
+        Some(QmlValue::Number(n)) if n.is_finite() => *n,
+        Some(QmlValue::Bool(b)) => {
+            if *b { 1.0 } else { 0.0 }
+        }
+        _ => default,
+    }
+}
+
+fn cv_array(map: &BTreeMap<String, QmlValue>, key: &str) -> Vec<QmlValue> {
+    match map.get(key) {
+        Some(QmlValue::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn cv_arg_num(args: &[QmlValue], i: usize, default: f64) -> f64 {
+    args.get(i).and_then(QmlValue::as_f64).unwrap_or(default)
+}
+
+fn cv_arg_bool(args: &[QmlValue], i: usize, default: bool) -> bool {
+    match args.get(i) {
+        Some(QmlValue::Bool(b)) => *b,
+        Some(QmlValue::Number(n)) => *n != 0.0,
+        _ => default,
+    }
+}
+
+fn cv_arg_string(args: &[QmlValue], i: usize) -> String {
+    args.get(i).map(QmlValue::to_js_string).unwrap_or_default()
+}
+
+fn cv_transform(engine: &Engine, _ctx: ObjectId, canvas: ObjectId) -> [f64; 6] {
+    let state = cv_get_state(engine, canvas);
+    let defaults = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut out = defaults;
+    if let Some(QmlValue::Array(items)) = state.get("transform") {
+        if items.len() == 6 {
+            for (i, item) in items.iter().enumerate() {
+                let v = item.as_f64().unwrap_or(defaults[i]);
+                out[i] = if v.is_finite() { v } else { defaults[i] };
+            }
+        }
+    }
+    out
+}
+
+fn cv_set_transform(engine: &mut Engine, canvas: ObjectId, m: [f64; 6]) {
+    let mut state = cv_get_state(engine, canvas);
+    state.insert(
+        "transform".into(),
+        QmlValue::Array(m.iter().map(|v| QmlValue::Number(*v)).collect()),
+    );
+    cv_set_state(engine, canvas, state);
+}
+
+fn cv_mul_transform(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+fn cv_style_snapshot(engine: &Engine, ctx: ObjectId) -> QmlValue {
+    let mut style = BTreeMap::new();
+    for prop in CANVAS_CTX_STYLE_PROPS {
+        let value = engine
+            .get_property(ctx, prop)
+            .unwrap_or_else(|_| QmlValue::Undefined);
+        style.insert((*prop).to_string(), value);
+    }
+    QmlValue::Map(style)
+}
+
+fn cv_push_command(
+    engine: &mut Engine,
+    canvas: ObjectId,
+    mut command: BTreeMap<String, QmlValue>,
+) {
+    let mut state = cv_get_state(engine, canvas);
+    let mut display = cv_array(&state, "display");
+    display.push(QmlValue::Map(std::mem::take(&mut command)));
+    state.insert("display".into(), QmlValue::Array(display));
+    let version = cv_num(&state, "version", 0.0) + 1.0;
+    state.insert("version".into(), QmlValue::Number(version));
+    state.insert("dirty".into(), QmlValue::Bool(true));
+    cv_set_state(engine, canvas, state);
+}
+
+fn cv_ctx_path(engine: &Engine, canvas: ObjectId) -> Vec<QmlValue> {
+    let state = cv_get_state(engine, canvas);
+    cv_array(&state, "path")
+}
+
+fn cv_set_ctx_path(engine: &mut Engine, canvas: ObjectId, path: Vec<QmlValue>) {
+    let mut state = cv_get_state(engine, canvas);
+    state.insert("path".into(), QmlValue::Array(path));
+    cv_set_state(engine, canvas, state);
+}
+
+fn cv_push_path(engine: &mut Engine, canvas: ObjectId, op: BTreeMap<String, QmlValue>) {
+    let mut path = cv_ctx_path(engine, canvas);
+    path.push(QmlValue::Map(op));
+    cv_set_ctx_path(engine, canvas, path);
+}
+
+fn cv_image_source(value: Option<&QmlValue>, engine: &Engine) -> QmlValue {
+    match value {
+        Some(QmlValue::String(s)) => QmlValue::String(s.clone()),
+        Some(QmlValue::Object(id)) => match engine.get_property(*id, "source") {
+            Ok(QmlValue::String(s)) => QmlValue::String(s),
+            _ => match engine.get_property(*id, "__source") {
+                Ok(QmlValue::String(s)) => QmlValue::String(s),
+                _ => QmlValue::String(String::new()),
+            },
+        },
+        Some(QmlValue::Map(m)) => m
+            .get("source")
+            .cloned()
+            .unwrap_or_else(|| QmlValue::String(String::new())),
+        _ => QmlValue::String(String::new()),
+    }
+}
+
+fn cv_register_gradient_type(engine: &mut Engine) {
+    if engine.types().get("CanvasGradient").is_none() {
+        let meta = TypeMetadata::new("CanvasGradient");
+        engine.register_type(meta);
+    }
+    if engine.types().get("CanvasContext2D").is_none() {
+        let mut meta = TypeMetadata::new("CanvasContext2D");
+        for (name, kind, default) in [
+            ("fillStyle", PropertyKind::Var, QmlValue::String("black".into())),
+            ("strokeStyle", PropertyKind::Var, QmlValue::String("black".into())),
+            ("globalAlpha", PropertyKind::Real, QmlValue::Number(1.0)),
+            ("globalCompositeOperation", PropertyKind::String, QmlValue::String("source-over".into())),
+            ("lineWidth", PropertyKind::Real, QmlValue::Number(1.0)),
+            ("lineCap", PropertyKind::String, QmlValue::String("butt".into())),
+            ("lineJoin", PropertyKind::String, QmlValue::String("miter".into())),
+            ("miterLimit", PropertyKind::Real, QmlValue::Number(10.0)),
+            ("lineDash", PropertyKind::Var, QmlValue::Array(Vec::new())),
+            ("lineDashOffset", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("shadowBlur", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("shadowColor", PropertyKind::String, QmlValue::String("transparent".into())),
+            ("shadowOffsetX", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("shadowOffsetY", PropertyKind::Real, QmlValue::Number(0.0)),
+            ("font", PropertyKind::String, QmlValue::String("10px sans-serif".into())),
+            ("textAlign", PropertyKind::String, QmlValue::String("start".into())),
+            ("textBaseline", PropertyKind::String, QmlValue::String("alphabetic".into())),
+            ("direction", PropertyKind::String, QmlValue::String("inherit".into())),
+            ("imageSmoothingEnabled", PropertyKind::Bool, QmlValue::Bool(true)),
+        ] {
+            meta = meta.with_property(name, kind, default);
+        }
+        engine.register_type(meta);
+    }
+    if engine.types().get("CanvasPattern").is_none() {
+        engine.register_type(TypeMetadata::new("CanvasPattern"));
+    }
+}
+
+fn cv_create_gradient(
+    engine: &mut Engine,
+    kind: &str,
+    coords: &[f64],
+) -> ObjectId {
+    cv_register_gradient_type(engine);
+    let grad = engine.create_object("CanvasGradient", None);
+    let _ = engine.add_native_property(
+        grad,
+        "__gradient",
+        PropertyKind::Var,
+        QmlValue::Map(BTreeMap::new()),
+        false,
+    );
+    let mut map = BTreeMap::new();
+    map.insert("kind".into(), QmlValue::String(kind.into()));
+    map.insert(
+        "coords".into(),
+        QmlValue::Array(coords.iter().map(|v| QmlValue::Number(*v)).collect()),
+    );
+    map.insert("stops".into(), QmlValue::Array(Vec::new()));
+    let _ = engine.set_property(grad, "__gradient", QmlValue::Map(map));
+    engine.register_native_method(grad, "addColorStop", move |engine, object, args| {
+        let offset = cv_arg_num(args, 0, 0.0);
+        let color = cv_arg_string(args, 1);
+        let mut gradient = match engine.get_property(object, "__gradient") {
+            Ok(QmlValue::Map(m)) => m,
+            _ => BTreeMap::new(),
+        };
+        let mut stops = cv_array(&gradient, "stops");
+        let mut stop = BTreeMap::new();
+        stop.insert("offset".into(), QmlValue::Number(offset.clamp(0.0, 1.0)));
+        stop.insert("color".into(), QmlValue::String(color));
+        stops.push(QmlValue::Map(stop));
+        gradient.insert("stops".into(), QmlValue::Array(stops));
+        let _ = engine.set_property(object, "__gradient", QmlValue::Map(gradient));
+        Ok(QmlValue::Undefined)
+    });
+    grad
+}
+
+const CANVAS_CONTEXT_METHODS: &[&str] = &[
+    "save",
+    "restore",
+    "reset",
+    "scale",
+    "rotate",
+    "translate",
+    "transform",
+    "setTransform",
+    "resetTransform",
+    "setLineDash",
+    "getLineDash",
+    "beginPath",
+    "closePath",
+    "moveTo",
+    "lineTo",
+    "quadraticCurveTo",
+    "bezierCurveTo",
+    "arc",
+    "arcTo",
+    "ellipse",
+    "rect",
+    "roundRect",
+    "fill",
+    "stroke",
+    "clip",
+    "fillRect",
+    "strokeRect",
+    "clearRect",
+    "fillText",
+    "strokeText",
+    "measureText",
+    "drawImage",
+    "createLinearGradient",
+    "createRadialGradient",
+    "createPattern",
+    "createImageData",
+    "getImageData",
+    "putImageData",
+    "isPointInPath",
+];
+
+fn cv_install_context(engine: &mut Engine, canvas: ObjectId) -> ObjectId {
+    cv_register_gradient_type(engine);
+    let ctx = engine.create_object("CanvasContext2D", Some(canvas));
+    let _ = engine.add_native_property(
+        ctx,
+        "__canvas_id",
+        PropertyKind::Var,
+        QmlValue::Number(canvas.0 as f64),
+        true,
+    );
+    for method in CANVAS_CONTEXT_METHODS {
+        let method_name = (*method).to_string();
+        engine.register_native_method(ctx, *method, move |engine, object, args| {
+            cv_handle_context_method(engine, canvas, object, &method_name, args)
+        });
+    }
+    let _ = engine.set_property(canvas, "__context", QmlValue::Object(ctx));
+    // Default context properties are already installed by type metadata; sync
+    // the hidden transform/path state.
+    let mut state = cv_get_state(engine, canvas);
+    state.insert("path".into(), QmlValue::Array(Vec::new()));
+    cv_set_state(engine, canvas, state);
+    ctx
+}
+
+fn cv_handle_context_method(
+    engine: &mut Engine,
+    canvas: ObjectId,
+    ctx: ObjectId,
+    method: &str,
+    args: &[QmlValue],
+) -> Result<QmlValue, qml_runtime::JsError> {
+    match method {
+        "save" => {
+            let mut state = cv_get_state(engine, canvas);
+            let mut props = BTreeMap::new();
+            for prop in CANVAS_CTX_STYLE_PROPS {
+                if let Ok(v) = engine.get_property(ctx, prop) {
+                    props.insert((*prop).to_string(), v);
+                }
+            }
+            let mut entry = BTreeMap::new();
+            entry.insert("transform".into(), state.get("transform").cloned().unwrap_or(QmlValue::Undefined));
+            entry.insert("props".into(), QmlValue::Map(props));
+            let mut stack = cv_array(&state, "stack");
+            stack.push(QmlValue::Map(entry));
+            state.insert("stack".into(), QmlValue::Array(stack));
+            cv_set_state(engine, canvas, state);
+            let mut cmd = BTreeMap::new();
+            cmd.insert("kind".into(), QmlValue::String("save".into()));
+            cv_push_command(engine, canvas, cmd);
+        }
+        "restore" => {
+            let mut state = cv_get_state(engine, canvas);
+            let mut stack = cv_array(&state, "stack");
+            if let Some(QmlValue::Map(entry)) = stack.pop() {
+                if let Some(QmlValue::Array(m)) = entry.get("transform") {
+                    state.insert("transform".into(), QmlValue::Array(m.clone()));
+                }
+                cv_set_state(engine, canvas, state.clone());
+                if let Some(QmlValue::Map(props)) = entry.get("props") {
+                    for (name, value) in props.clone() {
+                        let _ = engine.set_property(ctx, &name, value);
+                    }
+                }
+                let mut state2 = cv_get_state(engine, canvas);
+                state2.insert("stack".into(), QmlValue::Array(stack));
+                cv_set_state(engine, canvas, state2);
+                let mut cmd = BTreeMap::new();
+                cmd.insert("kind".into(), QmlValue::String("restore".into()));
+                cv_push_command(engine, canvas, cmd);
+            }
+        }
+        "reset" => {
+            let mut state = cv_default_state();
+            state.insert("version".into(), QmlValue::Number(cv_num(&cv_get_state(engine, canvas), "version", 0.0) + 1.0));
+            state.insert("requested".into(), QmlValue::Bool(false));
+            cv_set_state(engine, canvas, state);
+            for (name, value) in cv_default_ctx_props() {
+                let _ = engine.set_property(ctx, &name, value);
+            }
+        }
+        "translate" => {
+            let tx = cv_arg_num(args, 0, 0.0);
+            let ty = cv_arg_num(args, 1, 0.0);
+            let cur = cv_transform(engine, ctx, canvas);
+            let m: [f64; 6] = [cur[0], cur[1], cur[2], cur[3], cur[0] * tx + cur[2] * ty + cur[4], cur[1] * tx + cur[3] * ty + cur[5]];
+            cv_set_transform(engine, canvas, m);
+        }
+        "scale" => {
+            let sx = cv_arg_num(args, 0, 1.0);
+            let sy = cv_arg_num(args, 1, 1.0);
+            let cur = cv_transform(engine, ctx, canvas);
+            cv_set_transform(engine, canvas, [cur[0] * sx, cur[1] * sx, cur[2] * sy, cur[3] * sy, cur[4], cur[5]]);
+        }
+        "rotate" => {
+            let a = cv_arg_num(args, 0, 0.0);
+            let (s, c) = a.sin_cos();
+            let cur = cv_transform(engine, ctx, canvas);
+            let rot = [c, s, -s, c, 0.0, 0.0];
+            cv_set_transform(engine, canvas, cv_mul_transform(cur, rot));
+        }
+        "transform" => {
+            let m = [
+                cv_arg_num(args, 0, 1.0), cv_arg_num(args, 1, 0.0),
+                cv_arg_num(args, 2, 0.0), cv_arg_num(args, 3, 1.0),
+                cv_arg_num(args, 4, 0.0), cv_arg_num(args, 5, 0.0),
+            ];
+            let cur = cv_transform(engine, ctx, canvas);
+            cv_set_transform(engine, canvas, cv_mul_transform(cur, m));
+        }
+        "setTransform" => {
+            let m = [
+                cv_arg_num(args, 0, 1.0), cv_arg_num(args, 1, 0.0),
+                cv_arg_num(args, 2, 0.0), cv_arg_num(args, 3, 1.0),
+                cv_arg_num(args, 4, 0.0), cv_arg_num(args, 5, 0.0),
+            ];
+            cv_set_transform(engine, canvas, m);
+        }
+        "resetTransform" => cv_set_transform(engine, canvas, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        "setLineDash" => {
+            let segments = match args.first() {
+                Some(QmlValue::Array(items)) => items.clone(),
+                _ => Vec::new(),
+            };
+            let _ = engine.set_property(ctx, "lineDash", QmlValue::Array(segments));
+            if let Some(off) = args.get(1) {
+                let _ = engine.set_property(ctx, "lineDashOffset", off.clone());
+            }
+        }
+        "getLineDash" => {
+            return Ok(engine.get_property(ctx, "lineDash").unwrap_or(QmlValue::Array(Vec::new())));
+        }
+        "beginPath" => cv_set_ctx_path(engine, canvas, Vec::new()),
+        "closePath" => {
+            let mut op = BTreeMap::new();
+            op.insert("op".into(), QmlValue::String("closePath".into()));
+            cv_push_path(engine, canvas, op);
+        }
+        "moveTo" | "lineTo" => {
+            let mut op = BTreeMap::new();
+            op.insert("op".into(), QmlValue::String(method.into()));
+            op.insert("x".into(), QmlValue::Number(cv_arg_num(args, 0, 0.0)));
+            op.insert("y".into(), QmlValue::Number(cv_arg_num(args, 1, 0.0)));
+            cv_push_path(engine, canvas, op);
+        }
+        "quadraticCurveTo" => {
+            let mut op = BTreeMap::new();
+            op.insert("op".into(), QmlValue::String(method.into()));
+            op.insert("cpx".into(), QmlValue::Number(cv_arg_num(args, 0, 0.0)));
+            op.insert("cpy".into(), QmlValue::Number(cv_arg_num(args, 1, 0.0)));
+            op.insert("x".into(), QmlValue::Number(cv_arg_num(args, 2, 0.0)));
+            op.insert("y".into(), QmlValue::Number(cv_arg_num(args, 3, 0.0)));
+            cv_push_path(engine, canvas, op);
+        }
+        "bezierCurveTo" => {
+            let mut op = BTreeMap::new();
+            op.insert("op".into(), QmlValue::String(method.into()));
+            for (i, key) in ["cp1x", "cp1y", "cp2x", "cp2y", "x", "y"].iter().enumerate() {
+                op.insert((*key).into(), QmlValue::Number(cv_arg_num(args, i, 0.0)));
+            }
+            cv_push_path(engine, canvas, op);
+        }
+        "arc" => {
+            let mut op = BTreeMap::new();
+            op.insert("op".into(), QmlValue::String(method.into()));
+            op.insert("x".into(), QmlValue::Number(cv_arg_num(args, 0, 0.0)));
+            op.insert("y".into(), QmlValue::Number(cv_arg_num(args, 1, 0.0)));
+            op.insert("radius".into(), QmlValue::Number(cv_arg_num(args, 2, 0.0)));
+            op.insert("start".into(), QmlValue::Number(cv_arg_num(args, 3, 0.0)));
+            op.insert("end".into(), QmlValue::Number(cv_arg_num(args, 4, 0.0)));
+            op.insert("anticlockwise".into(), QmlValue::Bool(cv_arg_bool(args, 5, false)));
+            cv_push_path(engine, canvas, op);
+        }
+        "arcTo" => {
+            let mut op = BTreeMap::new();
+            op.insert("op".into(), QmlValue::String(method.into()));
+            for (i, key) in ["x1", "y1", "x2", "y2", "radius"].iter().enumerate() {
+                op.insert((*key).into(), QmlValue::Number(cv_arg_num(args, i, 0.0)));
+            }
+            cv_push_path(engine, canvas, op);
+        }
+        "ellipse" => {
+            let mut op = BTreeMap::new();
+            op.insert("op".into(), QmlValue::String(method.into()));
+            for (i, key) in ["x", "y", "rx", "ry", "rotation", "start", "end"].iter().enumerate() {
+                op.insert((*key).into(), QmlValue::Number(cv_arg_num(args, i, 0.0)));
+            }
+            op.insert("anticlockwise".into(), QmlValue::Bool(cv_arg_bool(args, 7, false)));
+            cv_push_path(engine, canvas, op);
+        }
+        "rect" => {
+            let mut op = BTreeMap::new();
+            op.insert("op".into(), QmlValue::String(method.into()));
+            for (i, key) in ["x", "y", "w", "h"].iter().enumerate() {
+                op.insert((*key).into(), QmlValue::Number(cv_arg_num(args, i, 0.0)));
+            }
+            cv_push_path(engine, canvas, op);
+        }
+        "roundRect" => {
+            let mut op = BTreeMap::new();
+            op.insert("op".into(), QmlValue::String(method.into()));
+            for (i, key) in ["x", "y", "w", "h"].iter().enumerate() {
+                op.insert((*key).into(), QmlValue::Number(cv_arg_num(args, i, 0.0)));
+            }
+            let radii = match args.get(4) {
+                Some(QmlValue::Array(items)) => items.clone(),
+                Some(QmlValue::Number(n)) => vec![QmlValue::Number(*n)],
+                _ => vec![QmlValue::Number(0.0)],
+            };
+            op.insert("radii".into(), QmlValue::Array(radii));
+            cv_push_path(engine, canvas, op);
+        }
+        "fill" | "stroke" | "clip" => {
+            let rule = match args.first() {
+                Some(QmlValue::String(s)) if s.eq_ignore_ascii_case("evenodd") => "evenodd",
+                _ => "nonzero",
+            };
+            let mut cmd = BTreeMap::new();
+            cmd.insert("kind".into(), QmlValue::String(method.into()));
+            if method != "stroke" {
+                cmd.insert("rule".into(), QmlValue::String(rule.into()));
+            }
+            cmd.insert("path".into(), QmlValue::Array(cv_ctx_path(engine, canvas)));
+            cmd.insert("style".into(), cv_style_snapshot(engine, ctx));
+            cmd.insert(
+                "transform".into(),
+                QmlValue::Array(cv_transform(engine, ctx, canvas).iter().map(|v| QmlValue::Number(*v)).collect()),
+            );
+            cv_push_command(engine, canvas, cmd);
+        }
+        "fillRect" | "strokeRect" | "clearRect" => {
+            let mut cmd = BTreeMap::new();
+            cmd.insert("kind".into(), QmlValue::String(method.into()));
+            for (i, key) in ["x", "y", "w", "h"].iter().enumerate() {
+                cmd.insert((*key).into(), QmlValue::Number(cv_arg_num(args, i, 0.0)));
+            }
+            if method != "clearRect" {
+                cmd.insert("style".into(), cv_style_snapshot(engine, ctx));
+            }
+            cmd.insert(
+                "transform".into(),
+                QmlValue::Array(cv_transform(engine, ctx, canvas).iter().map(|v| QmlValue::Number(*v)).collect()),
+            );
+            cv_push_command(engine, canvas, cmd);
+        }
+        "fillText" | "strokeText" => {
+            let mut cmd = BTreeMap::new();
+            cmd.insert("kind".into(), QmlValue::String(method.into()));
+            cmd.insert("text".into(), QmlValue::String(cv_arg_string(args, 0)));
+            cmd.insert("x".into(), QmlValue::Number(cv_arg_num(args, 1, 0.0)));
+            cmd.insert("y".into(), QmlValue::Number(cv_arg_num(args, 2, 0.0)));
+            if let Some(w) = args.get(3).and_then(QmlValue::as_f64) {
+                cmd.insert("maxWidth".into(), QmlValue::Number(w));
+            }
+            cmd.insert("style".into(), cv_style_snapshot(engine, ctx));
+            cmd.insert(
+                "transform".into(),
+                QmlValue::Array(cv_transform(engine, ctx, canvas).iter().map(|v| QmlValue::Number(*v)).collect()),
+            );
+            cv_push_command(engine, canvas, cmd);
+        }
+        "measureText" => {
+            let text = cv_arg_string(args, 0);
+            let font = engine
+                .get_property(ctx, "font")
+                .ok()
+                .map(|v| v.to_js_string())
+                .unwrap_or_default();
+            let size = cv_parse_font_size(&font);
+            let width = text.chars().count() as f64 * size * 0.55;
+            let mut m = BTreeMap::new();
+            for (k, v) in [
+                ("width", width),
+                ("actualBoundingBoxLeft", 0.0),
+                ("actualBoundingBoxRight", width),
+                ("actualBoundingBoxAscent", size * 0.8),
+                ("actualBoundingBoxDescent", size * 0.2),
+                ("fontBoundingBoxAscent", size * 0.8),
+                ("fontBoundingBoxDescent", size * 0.2),
+            ] {
+                m.insert(k.into(), QmlValue::Number(v));
+            }
+            return Ok(QmlValue::Map(m));
+        }
+        "drawImage" => {
+            let source = cv_image_source(args.first(), engine);
+            let mut cmd = BTreeMap::new();
+            cmd.insert("kind".into(), QmlValue::String("drawImage".into()));
+            cmd.insert("image".into(), source);
+            if args.len() >= 9 {
+                cmd.insert("sx".into(), QmlValue::Number(cv_arg_num(args, 1, 0.0)));
+                cmd.insert("sy".into(), QmlValue::Number(cv_arg_num(args, 2, 0.0)));
+                cmd.insert("sw".into(), QmlValue::Number(cv_arg_num(args, 3, 0.0)));
+                cmd.insert("sh".into(), QmlValue::Number(cv_arg_num(args, 4, 0.0)));
+                cmd.insert("x".into(), QmlValue::Number(cv_arg_num(args, 5, 0.0)));
+                cmd.insert("y".into(), QmlValue::Number(cv_arg_num(args, 6, 0.0)));
+                cmd.insert("w".into(), QmlValue::Number(cv_arg_num(args, 7, 0.0)));
+                cmd.insert("h".into(), QmlValue::Number(cv_arg_num(args, 8, 0.0)));
+            } else if args.len() >= 5 {
+                cmd.insert("x".into(), QmlValue::Number(cv_arg_num(args, 1, 0.0)));
+                cmd.insert("y".into(), QmlValue::Number(cv_arg_num(args, 2, 0.0)));
+                cmd.insert("w".into(), QmlValue::Number(cv_arg_num(args, 3, 0.0)));
+                cmd.insert("h".into(), QmlValue::Number(cv_arg_num(args, 4, 0.0)));
+            } else {
+                cmd.insert("x".into(), QmlValue::Number(cv_arg_num(args, 1, 0.0)));
+                cmd.insert("y".into(), QmlValue::Number(cv_arg_num(args, 2, 0.0)));
+            }
+            cmd.insert("style".into(), cv_style_snapshot(engine, ctx));
+            cmd.insert(
+                "transform".into(),
+                QmlValue::Array(cv_transform(engine, ctx, canvas).iter().map(|v| QmlValue::Number(*v)).collect()),
+            );
+            cv_push_command(engine, canvas, cmd);
+        }
+        "createLinearGradient" => {
+            let coords = [
+                cv_arg_num(args, 0, 0.0), cv_arg_num(args, 1, 0.0),
+                cv_arg_num(args, 2, 0.0), cv_arg_num(args, 3, 0.0),
+            ];
+            let id = cv_create_gradient(engine, "linear", &coords);
+            return Ok(QmlValue::Object(id));
+        }
+        "createRadialGradient" => {
+            let coords = [
+                cv_arg_num(args, 0, 0.0), cv_arg_num(args, 1, 0.0), cv_arg_num(args, 2, 0.0),
+                cv_arg_num(args, 3, 0.0), cv_arg_num(args, 4, 0.0), cv_arg_num(args, 5, 0.0),
+            ];
+            let id = cv_create_gradient(engine, "radial", &coords);
+            return Ok(QmlValue::Object(id));
+        }
+        "createPattern" => {
+            cv_register_gradient_type(engine);
+            let pat = engine.create_object("CanvasPattern", None);
+            let _ = engine.add_native_property(
+                pat,
+                "__pattern",
+                PropertyKind::Var,
+                QmlValue::Map(BTreeMap::new()),
+                false,
+            );
+            let mut m = BTreeMap::new();
+            m.insert("image".into(), cv_image_source(args.first(), engine));
+            m.insert("repetition".into(), QmlValue::String(cv_arg_string(args, 1)));
+            let _ = engine.set_property(pat, "__pattern", QmlValue::Map(m));
+            return Ok(QmlValue::Object(pat));
+        }
+        "createImageData" => {
+            let w = cv_arg_num(args, 0, 1.0).max(1.0) as usize;
+            let h = cv_arg_num(args, 1, 1.0).max(1.0) as usize;
+            let mut m = BTreeMap::new();
+            m.insert("width".into(), QmlValue::Number(w as f64));
+            m.insert("height".into(), QmlValue::Number(h as f64));
+            m.insert("data".into(), QmlValue::Array(vec![QmlValue::Number(0.0); w * h * 4]));
+            return Ok(QmlValue::Map(m));
+        }
+        "getImageData" => {
+            let w = cv_arg_num(args, 2, 1.0).max(1.0) as usize;
+            let h = cv_arg_num(args, 3, 1.0).max(1.0) as usize;
+            let mut m = BTreeMap::new();
+            m.insert("width".into(), QmlValue::Number(w as f64));
+            m.insert("height".into(), QmlValue::Number(h as f64));
+            m.insert("data".into(), QmlValue::Array(vec![QmlValue::Number(0.0); w * h * 4]));
+            return Ok(QmlValue::Map(m));
+        }
+        "putImageData" => {}
+        "isPointInPath" => return Ok(QmlValue::Bool(false)),
+        _ => {}
+    }
+    Ok(QmlValue::Undefined)
+}
+
+fn cv_parse_font_size(font: &str) -> f64 {
+    for token in font.split_whitespace() {
+        let t = token.trim();
+        if let Some(v) = t.strip_suffix("px") {
+            if let Ok(n) = v.parse::<f64>() {
+                return n;
+            }
+        }
+        if let Some(v) = t.strip_suffix("pt") {
+            if let Ok(n) = v.parse::<f64>() {
+                return n * 4.0 / 3.0;
+            }
+        }
+    }
+    10.0
+}
+
+/// Installs native Canvas 2D factories/methods and a flush hook that runs
+/// `onPaint`, `requestAnimationFrame` callbacks and dirty tracking.
+pub fn install_canvas_hooks(engine: &mut Engine) {
+    cv_register_gradient_type(engine);
+    engine.register_native_factory("Canvas", |engine, canvas| {
+        let _ = engine.add_native_property(
+            canvas,
+            "__canvas",
+            PropertyKind::Var,
+            QmlValue::Map(cv_default_state()),
+            false,
+        );
+        let _ = engine.add_native_property(
+            canvas,
+            "__context",
+            PropertyKind::Var,
+            QmlValue::Null,
+            false,
+        );
+        let canvas_id = canvas;
+        engine.register_native_method(canvas, "getContext", move |engine, object, args| {
+            let kind = cv_arg_string(args, 0);
+            if kind != "2d" {
+                return Ok(QmlValue::Null);
+            }
+            if let Ok(QmlValue::Object(existing)) = engine.get_property(object, "__context") {
+                return Ok(QmlValue::Object(existing));
+            }
+            let ctx = cv_install_context(engine, object);
+            Ok(QmlValue::Object(ctx))
+        });
+        engine.register_native_method(canvas, "requestPaint", move |engine, object, _args| {
+            let mut state = cv_get_state(engine, object);
+            state.insert("requested".into(), QmlValue::Bool(true));
+            state.insert("dirty".into(), QmlValue::Bool(true));
+            cv_set_state(engine, object, state);
+            Ok(QmlValue::Undefined)
+        });
+        engine.register_native_method(canvas, "markDirty", move |engine, object, _args| {
+            let mut state = cv_get_state(engine, object);
+            state.insert("requested".into(), QmlValue::Bool(true));
+            state.insert("dirty".into(), QmlValue::Bool(true));
+            cv_set_state(engine, object, state);
+            Ok(QmlValue::Undefined)
+        });
+        engine.register_native_method(canvas, "requestAnimationFrame", move |engine, object, args| {
+            let callback = args.first().cloned().unwrap_or(QmlValue::Undefined);
+            if !matches!(callback, QmlValue::Function(_) | QmlValue::Map(_)) {
+                return Ok(QmlValue::Number(0.0));
+            }
+            let mut state = cv_get_state(engine, object);
+            let id = cv_num(&state, "next_raf", 1.0);
+            state.insert("next_raf".into(), QmlValue::Number(id + 1.0));
+            let mut entry = BTreeMap::new();
+            entry.insert("id".into(), QmlValue::Number(id));
+            entry.insert("callback".into(), callback);
+            let mut raf = cv_array(&state, "raf");
+            raf.push(QmlValue::Map(entry));
+            state.insert("raf".into(), QmlValue::Array(raf));
+            state.insert("requested".into(), QmlValue::Bool(true));
+            cv_set_state(engine, object, state);
+            Ok(QmlValue::Number(id))
+        });
+        engine.register_native_method(canvas, "cancelAnimationFrame", move |engine, object, args| {
+            let id = cv_arg_num(args, 0, 0.0);
+            let mut state = cv_get_state(engine, object);
+            let raf: Vec<QmlValue> = cv_array(&state, "raf")
+                .into_iter()
+                .filter(|entry| match entry {
+                    QmlValue::Map(m) => (cv_num(m, "id", -1.0) - id).abs() > 1e-6,
+                    _ => false,
+                })
+                .collect();
+            state.insert("raf".into(), QmlValue::Array(raf));
+            cv_set_state(engine, object, state);
+            Ok(QmlValue::Undefined)
+        });
+        let _ = canvas_id;
+    });
+
+    engine.register_native_flush_hook(|engine| {
+        let canvases: Vec<ObjectId> = engine
+            .object_ids()
+            .into_iter()
+            .filter(|id| engine.type_name(*id) == Some("Canvas"))
+            .collect();
+        for canvas in canvases {
+            let mut state = cv_get_state(engine, canvas);
+            let rafs = cv_array(&state, "raf");
+            if !rafs.is_empty() {
+                state.insert("raf".into(), QmlValue::Array(Vec::new()));
+                state.insert(
+                    "frame".into(),
+                    QmlValue::Number(cv_num(&state, "frame", 0.0) + 1.0),
+                );
+                cv_set_state(engine, canvas, state);
+                let timestamp = engine.clock_ms();
+                for entry in rafs {
+                    if let QmlValue::Map(m) = entry {
+                        if let Some(cb) = m.get("callback").cloned() {
+                            if let Err(error) = engine.invoke_callable_in_scope(canvas, cb, vec![QmlValue::Number(timestamp)]) {
+                                let mut st = cv_get_state(engine, canvas);
+                                st.insert("raf_error".into(), QmlValue::String(error.to_string()));
+                                cv_set_state(engine, canvas, st);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut state = cv_get_state(engine, canvas);
+            let requested = matches!(state.get("requested"), Some(QmlValue::Bool(true)))
+                || matches!(state.get("raf_pending"), Some(QmlValue::Bool(true)));
+            if !requested {
+                continue;
+            }
+            let version = cv_num(&state, "version", 0.0);
+            state.insert("requested".into(), QmlValue::Bool(false));
+            state.insert("dirty".into(), QmlValue::Bool(false));
+            state.insert("painted_version".into(), QmlValue::Number(version));
+            cv_set_state(engine, canvas, state.clone());
+            let has_paint = engine
+                .object(canvas)
+                .map(|o| o.handlers.contains_key("paint"))
+                .unwrap_or(false);
+            let has_paint_requested = engine
+                .object(canvas)
+                .map(|o| o.handlers.contains_key("paintRequested"))
+                .unwrap_or(false);
+            let signal = if has_paint {
+                "paint"
+            } else if has_paint_requested {
+                "paintRequested"
+            } else {
+                "paint"
+            };
+            let _ = engine.emit_signal_now(canvas, signal, Vec::new());
+        }
+    });
+}
 
 const FONT_LOADER_NULL: f64 = 0.0;
 const FONT_LOADER_READY: f64 = 2.0;

@@ -457,10 +457,15 @@ struct GpuPipelines {
     blur_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
+    /// 1x1 white texture bound to user shaders that sample `texture2D` when no
+    /// explicit ShaderEffectSource texture is available.
+    user_default_view: wgpu::TextureView,
+    _user_default_texture: wgpu::Texture,
+    user_default_sampler: wgpu::Sampler,
 }
 
 impl GpuPipelines {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kani-render frame layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -509,18 +514,81 @@ impl GpuPipelines {
         });
         let user_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kani-render user shader layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: std::num::NonZeroU64::new(
-                        std::mem::size_of::<UserUniforms>() as u64,
-                    ),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<UserUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let user_default_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kani-render user default texture"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue
+            .write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &user_default_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &[255, 255, 255, 255],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        let user_default_view = user_default_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let user_default_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kani-render user default sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
         });
         let effect_uniform_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -564,7 +632,12 @@ impl GpuPipelines {
         let composite_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("kani-render composite pipeline layout"),
-                bind_group_layouts: &[&effect_uniform_layout, &texture_layout, &texture_layout],
+                bind_group_layouts: &[
+                    &effect_uniform_layout,
+                    &texture_layout,
+                    &texture_layout,
+                    &texture_layout,
+                ],
                 push_constant_ranges: &[],
             });
 
@@ -750,6 +823,9 @@ impl GpuPipelines {
             blur_pipeline,
             shadow_pipeline,
             composite_pipeline,
+            user_default_view,
+            _user_default_texture: user_default_texture,
+            user_default_sampler,
         }
     }
 }
@@ -846,7 +922,7 @@ impl GpuShared {
         if let Some(existing) = cache.get(&format) {
             return Arc::clone(existing);
         }
-        let pipelines = Arc::new(GpuPipelines::new(&self.inner.device, format));
+        let pipelines = Arc::new(GpuPipelines::new(&self.inner.device, &self.inner.queue, format));
         cache.insert(format, Arc::clone(&pipelines));
         pipelines
     }
@@ -2038,7 +2114,8 @@ impl Renderer {
         builder: &mut PassBuilder,
         frame: &mut PreparedFrame,
     ) -> Result<(), RenderError> {
-        if let Some(effect) = resolved[index].effect.copied() {
+        if resolved[index].effect.is_some() || resolved[index].mask.is_some() {
+            let effect = resolved[index].effect.copied().unwrap_or_default();
             return self.emit_effect_node(
                 resolved,
                 subtree_end,
@@ -2114,7 +2191,83 @@ impl Renderer {
             commands: content_builder.commands,
         });
 
-        let current_id = content_id;
+        let mut current_id = content_id;
+        // Render an attached alpha mask scene and apply it to the content
+        // before blur/shadow/color adjustments so effects derive from the
+        // masked silhouette (Qt MultiEffect semantics).
+        if let Some(mask_def) = resolved[index].mask {
+            let mask_invert = mask_def.invert;
+            let mask_layer = self.acquire_offscreen_layer(width, height)?;
+            frame.effect_layers.push(mask_layer);
+            let mask_resolved = mask_def.scene.resolve();
+            let mask_ends = compute_subtree_ends(&mask_resolved);
+            let mut mask_builder = PassBuilder::new();
+            let mut mask_index = 0usize;
+            while mask_index < mask_resolved.len() {
+                let mask_end = mask_ends[mask_index];
+                self.emit_node(
+                    &mask_resolved,
+                    &mask_ends,
+                    mask_index,
+                    mask_end,
+                    width,
+                    height,
+                    &mut mask_builder,
+                    frame,
+                )?;
+                mask_index = mask_end;
+            }
+            flush_pending(
+                &self.device,
+                &mut mask_builder.pending,
+                &mut mask_builder.commands,
+                &mut mask_builder.buffer_bytes,
+            );
+            frame.buffer_bytes += mask_builder.buffer_bytes;
+            frame.passes.push(PassPlan {
+                target: PassTarget::Layer(mask_layer.0),
+                commands: mask_builder.commands,
+            });
+            let masked_layer = self.acquire_offscreen_layer(width, height)?;
+            frame.effect_layers.push(masked_layer);
+            let content_view = self.layer_view(current_id)?;
+            let content_bg = create_texture_bind_group(
+                &self.device,
+                &self.base.texture_layout,
+                &self.base.sampler,
+                &content_view,
+                "kani-render mask content",
+            );
+            let mask_view = self.layer_view(mask_layer)?;
+            let mask_bg = create_texture_bind_group(
+                &self.device,
+                &self.base.texture_layout,
+                &self.base.sampler,
+                &mask_view,
+                "kani-render mask layer",
+            );
+            let params = CompositeParams {
+                adjust: [0.0, 0.0, 1.0, 0.0],
+                colorization: [1.0, 1.0, 1.0, 1.0],
+                flags: [0.0, 1.0, if mask_invert { 1.0 } else { 0.0 }, 0.0],
+            };
+            let (uniform, uniform_bg) = make_uniform_bind_group(
+                &self.device,
+                &self.base.effect_uniform_layout,
+                bytemuck::bytes_of(&params),
+                "kani-render mask params",
+            );
+            frame.buffer_bytes += std::mem::size_of::<CompositeParams>() as u64;
+            frame.passes.push(PassPlan {
+                target: PassTarget::Layer(masked_layer.0),
+                commands: vec![Command::Overlay {
+                    pipeline: self.base.composite_pipeline.clone(),
+                    buffers: vec![uniform],
+                    bind_groups: vec![uniform_bg, content_bg.clone(), content_bg.clone(), mask_bg],
+                }],
+            });
+            current_id = masked_layer;
+        }
         let blur_radius = effect.blur_radius_px();
         if blur_radius > 0.05 {
             let scratch_id = self.acquire_offscreen_layer(width, height)?;
@@ -2217,6 +2370,7 @@ impl Renderer {
             } else {
                 content_bg.clone()
             };
+            let mask_bg = content_bg.clone();
             let params = CompositeParams {
                 adjust: [
                     effect.brightness,
@@ -2239,7 +2393,7 @@ impl Renderer {
                 commands: vec![Command::Overlay {
                     pipeline: self.base.composite_pipeline.clone(),
                     buffers: vec![uniform],
-                    bind_groups: vec![uniform_bg, content_bg, shadow_bg],
+                    bind_groups: vec![uniform_bg, content_bg, shadow_bg, mask_bg],
                 }],
             });
             final_layer
@@ -2688,10 +2842,24 @@ impl Renderer {
                 let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("kani-render user shader bind group"),
                     layout: &self.base.user_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniform.as_entire_binding(),
-                    }],
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.base.user_default_view,
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(
+                                &self.base.user_default_sampler,
+                            ),
+                        },
+                    ],
                 });
                 builder.commands.push(Command::User {
                     pipeline,
@@ -3065,6 +3233,23 @@ impl Renderer {
         buffer.unmap();
         Ok(out)
     }
+}
+
+fn compute_subtree_ends(resolved: &[ResolvedNode<'_>]) -> Vec<usize> {
+    let mut subtree_end = vec![resolved.len(); resolved.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (index, node) in resolved.iter().enumerate() {
+        while let Some(&top) = stack.last() {
+            if resolved[top].depth >= node.depth {
+                subtree_end[top] = index;
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+        stack.push(index);
+    }
+    subtree_end
 }
 
 fn make_uniform_bind_group(

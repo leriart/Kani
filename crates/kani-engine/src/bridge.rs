@@ -13,13 +13,14 @@
 //! scenes render the window's visual children, skip nested window objects and
 //! use the window `color` as an optional background rectangle.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use kani_render::{
-    Border, ClipRect, Color, Effect, Gradient, GradientStop, HorizontalAlignment, ImageData,
-    ImageFit, ImageSource, LineCap, LineJoin, NodeId, NodeKind, PathCommand, Scene, ShapePath,
-    Stroke, TextElideMode, TextStyle, TextWrapMode, VerticalAlignment,
+    looks_like_glsl, translate_glsl_fragment, validate_user_shader, Border, ClipRect, Color,
+    Effect, GlslUniform, GlslUniformKind, Gradient, GradientStop, HorizontalAlignment, ImageData,
+    ImageFit, ImageSource, LineCap, LineJoin, MaskDef, NodeId, NodeKind, PathCommand, RectF, Scene,
+    ShapePath, Stroke, TextElideMode, TextStyle, TextWrapMode, VerticalAlignment,
 };
 use qml_runtime::{BuiltinKind, Engine, LoadError, ObjectId, QmlValue};
 use qml_syntax::PropertyKind;
@@ -281,6 +282,11 @@ struct SceneBuilder<'a> {
     layer_groups: HashMap<ObjectId, ObjectId>,
     effect_stack: Vec<ObjectId>,
     exclude_windows: bool,
+    /// Objects referenced as hidden `ShaderEffectSource.sourceItem`.
+    hidden_sources: HashSet<ObjectId>,
+    /// Allows pushing one of `hidden_sources` while cloning it under its
+    /// ShaderEffectSource wrapper.
+    allow_hidden: bool,
 }
 
 impl<'a> SceneBuilder<'a> {
@@ -291,11 +297,27 @@ impl<'a> SceneBuilder<'a> {
         exclude_windows: bool,
     ) -> Self {
         let mut layer_groups = HashMap::new();
+        let mut hidden_sources = HashSet::new();
         for id in engine.object_ids() {
             if let Some(obj) = engine.object(id) {
                 if obj.type_name == "layer" {
                     if let Some(parent) = obj.parent {
                         layer_groups.insert(parent, id);
+                    }
+                }
+                if obj.type_name == "ShaderEffectSource" {
+                    let hide = matches!(
+                        engine.get_property(id, "hideSource"),
+                        Ok(QmlValue::Bool(true))
+                    );
+                    if hide {
+                        if let Ok(QmlValue::Object(source)) =
+                            engine.get_property(id, "sourceItem")
+                        {
+                            if source != id {
+                                hidden_sources.insert(source);
+                            }
+                        }
                     }
                 }
             }
@@ -309,6 +331,8 @@ impl<'a> SceneBuilder<'a> {
             layer_groups,
             effect_stack: Vec::new(),
             exclude_windows,
+            hidden_sources,
+            allow_hidden: false,
         }
     }
 
@@ -389,11 +413,20 @@ impl<'a> SceneBuilder<'a> {
         ) {
             return None;
         }
+        if self.hidden_sources.contains(&object) && !self.allow_hidden {
+            return None;
+        }
         if is_non_visual_type(&type_name) {
             return None;
         }
+        if type_name == "Canvas" {
+            return Some(self.push_canvas(parent, object, depth));
+        }
         if type_name == "MultiEffect" {
             return Some(self.push_multi_effect(parent, object, depth));
+        }
+        if type_name == "ShaderEffectSource" {
+            return Some(self.push_shader_effect_source(parent, object, depth));
         }
 
         let kind = self.node_kind(object, &type_name);
@@ -401,6 +434,9 @@ impl<'a> SceneBuilder<'a> {
         self.apply_common(node, object);
         if let Some(effect) = self.read_layer_effect(object) {
             self.scene.set_effect(node, Some(effect));
+            if let Some(mask) = self.read_mask_def(object) {
+                self.scene.set_mask(node, Some(mask));
+            }
         }
 
         let children: Vec<ObjectId> = self.engine.children(object).to_vec();
@@ -420,6 +456,9 @@ impl<'a> SceneBuilder<'a> {
         self.apply_common(node, object);
         let effect = self.read_effect(object);
         self.scene.set_effect(node, Some(effect));
+        if let Some(mask) = self.read_mask_def(object) {
+            self.scene.set_mask(node, Some(mask));
+        }
         if let Some(source) = self.read_object_property(object, "source") {
             if source != object && !self.effect_stack.contains(&source) {
                 let effect_x = self.read_number(object, "x", 0.0) as f32;
@@ -430,6 +469,7 @@ impl<'a> SceneBuilder<'a> {
                     let source_y = self.read_number(source, "y", 0.0) as f32;
                     self.scene
                         .set_translation(clone, source_x - effect_x, source_y - effect_y);
+                    self.scene.set_visible(clone, true);
                 }
                 self.effect_stack.pop();
             }
@@ -455,6 +495,535 @@ impl<'a> SceneBuilder<'a> {
             },
             frame.sequence,
         ))
+    }
+
+    fn read_canvas_size(&self, object: ObjectId) -> Option<(f32, f32)> {
+        match self.engine.get_property(object, "canvasSize") {
+            Ok(QmlValue::Map(map)) => {
+                let w = map.get("width").and_then(QmlValue::as_f64)?;
+                let h = map.get("height").and_then(QmlValue::as_f64)?;
+                Some((w.max(0.0) as f32, h.max(0.0) as f32))
+            }
+            Ok(QmlValue::Array(items)) if items.len() >= 2 => {
+                let w = items[0].as_f64()?;
+                let h = items[1].as_f64()?;
+                Some((w.max(0.0) as f32, h.max(0.0) as f32))
+            }
+            _ => None,
+        }
+    }
+
+    fn push_canvas(
+        &mut self,
+        parent: Option<NodeId>,
+        object: ObjectId,
+        depth: usize,
+    ) -> NodeId {
+        let width = self.read_number(object, "width", 0.0).max(0.0) as f32;
+        let height = self.read_number(object, "height", 0.0).max(0.0) as f32;
+        let (canvas_w, canvas_h) = self.read_canvas_size(object).unwrap_or((width, height));
+        let node = self.scene.push_node(parent, NodeKind::Group);
+        self.apply_common(node, object);
+        if canvas_w > 0.0 && canvas_h > 0.0 {
+            self.scene
+                .set_clip(node, Some(ClipRect::new(0.0, 0.0, canvas_w, canvas_h)));
+        }
+        self.append_canvas_draws(node, object, canvas_w, canvas_h);
+        let children: Vec<ObjectId> = self.engine.children(object).to_vec();
+        for child in children {
+            let Some(child_type) = self.engine.type_name(child) else {
+                continue;
+            };
+            if matches!(
+                child_type,
+                "CanvasContext2D" | "CanvasGradient" | "CanvasPattern"
+            ) {
+                continue;
+            }
+            self.push_object(Some(node), child, depth + 1);
+        }
+        node
+    }
+
+    fn append_canvas_draws(
+        &mut self,
+        parent: NodeId,
+        object: ObjectId,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) {
+        let state = match self.engine.get_property(object, "__canvas") {
+            Ok(QmlValue::Map(map)) => map,
+            _ => return,
+        };
+        let display = match state.get("display") {
+            Some(QmlValue::Array(items)) => items.clone(),
+            _ => return,
+        };
+        struct Pending {
+            cmd: std::collections::BTreeMap<String, QmlValue>,
+            clip: Option<RectF>,
+            bounds: Option<RectF>,
+        }
+        let mut pending: Vec<Pending> = Vec::new();
+        let mut clip_stack: Vec<Option<RectF>> = Vec::new();
+        let mut current_clip: Option<RectF> = None;
+        for item in display {
+            let QmlValue::Map(cmd) = item else {
+                continue;
+            };
+            let kind = cv_map_str(&cmd, "kind");
+            match kind.as_str() {
+                "save" => clip_stack.push(current_clip.clone()),
+                "restore" => {
+                    if let Some(previous) = clip_stack.pop() {
+                        current_clip = previous;
+                    }
+                }
+                "clip" => {
+                    let path = cv_map_array(&cmd, "path");
+                    let m = cv_cmd_transform(&cmd);
+                    let bounds = cv_path_bounds(&path, m);
+                    current_clip = Some(match bounds {
+                        Some(b) => match current_clip {
+                            Some(existing) => existing.intersect(&b),
+                            None => b,
+                        },
+                        None => RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+                    });
+                }
+                "clearRect" => {
+                    let x = cv_map_num(&cmd, "x", 0.0) as f32;
+                    let y = cv_map_num(&cmd, "y", 0.0) as f32;
+                    let w = cv_map_num(&cmd, "w", 0.0) as f32;
+                    let h = cv_map_num(&cmd, "h", 0.0) as f32;
+                    let m = cv_cmd_transform(&cmd);
+                    let rect = cv_transform_rect_bounds(m, x, y, w, h);
+                    let identity = cv_is_identity(m);
+                    let full = identity
+                        && x.min(x + w) <= 0.01
+                        && y.min(y + h) <= 0.01
+                        && x.max(x + w) >= canvas_w - 0.01
+                        && y.max(y + h) >= canvas_h - 0.01;
+                    if full {
+                        pending.clear();
+                    } else {
+                        pending.retain(|p| match p.bounds {
+                            Some(b) => !(b.x >= rect.x - 0.01
+                                && b.y >= rect.y - 0.01
+                                && b.right() <= rect.right() + 0.01
+                                && b.bottom() <= rect.bottom() + 0.01),
+                            None => true,
+                        });
+                    }
+                }
+                _ => {
+                    let bounds = cv_command_bounds(&cmd, canvas_w, canvas_h);
+                    pending.push(Pending {
+                        cmd: cmd.clone(),
+                        clip: current_clip.clone(),
+                        bounds,
+                    });
+                }
+            }
+        }
+        for entry in pending {
+            self.emit_canvas_draw(parent, &entry.cmd, entry.clip, canvas_w, canvas_h);
+        }
+    }
+
+    fn canvas_clip_parent(
+        &mut self,
+        parent: NodeId,
+        clip: Option<RectF>,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) -> NodeId {
+        let Some(clip) = clip else {
+            return parent;
+        };
+        if clip.width <= 0.0 || clip.height <= 0.0 {
+            let node = self.scene.push_node(Some(parent), NodeKind::Group);
+            self.scene
+                .set_clip(node, Some(ClipRect::new(0.0, 0.0, 0.0, 0.0)));
+            return node;
+        }
+        if clip.x <= 0.01
+            && clip.y <= 0.01
+            && clip.right() >= canvas_w - 0.01
+            && clip.bottom() >= canvas_h - 0.01
+        {
+            return parent;
+        }
+        let group = self.scene.push_node(Some(parent), NodeKind::Group);
+        self.scene.set_size(group, canvas_w.max(0.0), canvas_h.max(0.0));
+        self.scene
+            .set_clip(group, Some(ClipRect::new(clip.x, clip.y, clip.width, clip.height)));
+        group
+    }
+
+    fn apply_canvas_shadow(
+        &mut self,
+        node: NodeId,
+        style: &std::collections::BTreeMap<String, QmlValue>,
+        alpha: f32,
+    ) {
+        let color = Color::parse(&cv_map_str(style, "shadowColor")).unwrap_or(Color::TRANSPARENT);
+        if color.a <= 0.0 {
+            return;
+        }
+        let blur = cv_map_num(style, "shadowBlur", 0.0).max(0.0) as f32;
+        let ox = cv_map_num(style, "shadowOffsetX", 0.0) as f32;
+        let oy = cv_map_num(style, "shadowOffsetY", 0.0) as f32;
+        if blur <= 0.0 && ox == 0.0 && oy == 0.0 {
+            return;
+        }
+        let blur_max = 32.0f32.max(blur * 2.0);
+        let shadow = Effect {
+            blur_enabled: false,
+            blur: 0.0,
+            blur_max,
+            shadow_enabled: true,
+            shadow_color: Color {
+                r: color.r,
+                g: color.g,
+                b: color.b,
+                a: 1.0,
+            },
+            shadow_opacity: (color.a * alpha).clamp(0.0, 1.0),
+            shadow_blur: (blur / blur_max).clamp(0.0, 1.0),
+            shadow_offset: [ox, oy],
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 1.0,
+            colorization: 0.0,
+            colorization_color: Color::WHITE,
+        };
+        self.scene.set_effect(node, Some(shadow));
+    }
+
+    fn emit_canvas_draw(
+        &mut self,
+        parent: NodeId,
+        cmd: &std::collections::BTreeMap<String, QmlValue>,
+        clip: Option<RectF>,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) {
+        let kind = cv_map_str(cmd, "kind");
+        let style = match cmd.get("style") {
+            Some(QmlValue::Map(map)) => map.clone(),
+            _ => std::collections::BTreeMap::new(),
+        };
+        let m = cv_cmd_transform(cmd);
+        let alpha = cv_map_num(&style, "globalAlpha", 1.0).clamp(0.0, 1.0) as f32;
+        if alpha <= 0.0 {
+            return;
+        }
+        match kind.as_str() {
+            "fillRect" | "strokeRect" => {
+                let x = cv_map_num(cmd, "x", 0.0) as f32;
+                let y = cv_map_num(cmd, "y", 0.0) as f32;
+                let w = cv_map_num(cmd, "w", 0.0) as f32;
+                let h = cv_map_num(cmd, "h", 0.0) as f32;
+                if w == 0.0 || h == 0.0 {
+                    return;
+                }
+                let (x0, y0, x1, y1) = (x.min(x + w), y.min(y + h), x.max(x + w), y.max(y + h));
+                let draw_parent = self.canvas_clip_parent(parent, clip, canvas_w, canvas_h);
+                if kind == "fillRect" && cv_is_identity(m) {
+                    if let Some(pattern_source) = cv_style_pattern_source(&style, "fillStyle", self.engine) {
+                        let path = resolve_image_path(&pattern_source, self.base_dir.as_deref());
+                        let node = self.scene.push_node(
+                            Some(draw_parent),
+                            NodeKind::Image {
+                                source: ImageSource::from_path(path),
+                                fit: if cv_map_bool(&style, "__pattern_once", false) {
+                                    ImageFit::Fill
+                                } else {
+                                    ImageFit::Tile
+                                },
+                            },
+                        );
+                        self.scene.set_translation(node, x0, y0);
+                        self.scene.set_size(node, x1 - x0, y1 - y0);
+                        self.scene.set_opacity(node, alpha);
+                        self.apply_canvas_shadow(node, &style, alpha);
+                        return;
+                    }
+                    let paint = cv_style_paint(&style, "fillStyle", self.engine);
+                    if let Some(gradient) = paint.gradient {
+                        let path = ShapePath {
+                            start: [x0, y0],
+                            commands: vec![
+                                PathCommand::LineTo([x1, y0]),
+                                PathCommand::LineTo([x1, y1]),
+                                PathCommand::LineTo([x0, y1]),
+                                PathCommand::Close,
+                            ],
+                            fill: Some(paint.color),
+                            fill_gradient: Some(gradient),
+                            stroke: None,
+                            fill_rule: kani_render::FillRule::NonZero,
+                        };
+                        let node = self.scene.push_node(
+                            Some(draw_parent),
+                            NodeKind::Shape { paths: vec![path] },
+                        );
+                        self.scene.set_size(node, canvas_w.max(1.0), canvas_h.max(1.0));
+                        self.scene.set_opacity(node, alpha);
+                        self.apply_canvas_shadow(node, &style, alpha);
+                        return;
+                    }
+                    let node = self.scene.push_node(
+                        Some(draw_parent),
+                        NodeKind::Rect {
+                            color: paint.color,
+                            radius: 0.0,
+                            border: None,
+                            gradient: None,
+                        },
+                    );
+                    self.scene.set_translation(node, x0, y0);
+                    self.scene.set_size(node, x1 - x0, y1 - y0);
+                    self.scene.set_opacity(node, alpha);
+                        self.apply_canvas_shadow(node, &style, alpha);
+                    return;
+                }
+                let corners = [
+                    cv_transform_point(m, x0, y0),
+                    cv_transform_point(m, x1, y0),
+                    cv_transform_point(m, x1, y1),
+                    cv_transform_point(m, x0, y1),
+                ];
+                let mut path = ShapePath::new(corners[0]);
+                path.commands.push(PathCommand::LineTo(corners[1]));
+                path.commands.push(PathCommand::LineTo(corners[2]));
+                path.commands.push(PathCommand::LineTo(corners[3]));
+                path.commands.push(PathCommand::Close);
+                if kind == "fillRect" {
+                    cv_apply_fill(&mut path, &style, "fillStyle", self.engine);
+                } else {
+                    cv_apply_stroke(&mut path, &style, "strokeStyle", self.engine, m);
+                }
+                let node = self.scene.push_node(
+                    Some(draw_parent),
+                    NodeKind::Shape { paths: vec![path] },
+                );
+                self.scene.set_size(node, canvas_w.max(1.0), canvas_h.max(1.0));
+                self.scene.set_opacity(node, alpha);
+                        self.apply_canvas_shadow(node, &style, alpha);
+            }
+            "fill" | "stroke" => {
+                let path_ops = cv_map_array(cmd, "path");
+                let mut shape = cv_build_shape_path(&path_ops, m);
+                if shape.commands.is_empty() {
+                    return;
+                }
+                if kind == "fill" {
+                    cv_apply_fill(&mut shape, &style, "fillStyle", self.engine);
+                    shape.fill_rule = if cv_map_str(cmd, "rule") == "evenodd" {
+                        kani_render::FillRule::EvenOdd
+                    } else {
+                        kani_render::FillRule::NonZero
+                    };
+                } else {
+                    cv_apply_stroke(&mut shape, &style, "strokeStyle", self.engine, m);
+                }
+                if shape.fill.is_none()
+                    && shape.fill_gradient.is_none()
+                    && shape.stroke.is_none()
+                {
+                    return;
+                }
+                let draw_parent = self.canvas_clip_parent(parent, clip, canvas_w, canvas_h);
+                let node = self.scene.push_node(
+                    Some(draw_parent),
+                    NodeKind::Shape { paths: vec![shape] },
+                );
+                self.scene.set_size(node, canvas_w.max(1.0), canvas_h.max(1.0));
+                self.scene.set_opacity(node, alpha);
+                        self.apply_canvas_shadow(node, &style, alpha);
+            }
+            "fillText" | "strokeText" => {
+                let text = cv_map_str(cmd, "text");
+                if text.is_empty() {
+                    return;
+                }
+                let x = cv_map_num(cmd, "x", 0.0) as f32;
+                let y = cv_map_num(cmd, "y", 0.0) as f32;
+                let font = cv_map_str(&style, "font");
+                let (font_size, weight, italic, family) = cv_parse_canvas_font(&font);
+                let paint = cv_style_paint(
+                    &style,
+                    if kind == "fillText" { "fillStyle" } else { "strokeStyle" },
+                    self.engine,
+                );
+                let color = paint
+                    .gradient
+                    .as_ref()
+                    .map(cv_gradient_first_color)
+                    .unwrap_or(paint.color);
+                let align = cv_map_str(&style, "textAlign");
+                let baseline = cv_map_str(&style, "textBaseline");
+                let approx_width = text.chars().count() as f32 * font_size * 0.55;
+                let align_offset = match align.as_str() {
+                    "center" => -approx_width * 0.5,
+                    "right" | "end" => -approx_width,
+                    _ => 0.0,
+                };
+                let baseline_offset = match baseline.as_str() {
+                    "top" | "hanging" => 0.0,
+                    "middle" => -font_size * 0.5,
+                    "bottom" | "ideographic" => -font_size,
+                    _ => -font_size * 0.8,
+                };
+                let local_x = x + align_offset;
+                let local_y = y + baseline_offset;
+                let world = cv_transform_point(m, local_x, local_y);
+                let mut text_style = TextStyle::default();
+                text_style.font_size = font_size.max(1.0);
+                text_style.weight = weight;
+                text_style.italic = italic;
+                if !family.is_empty() {
+                    text_style.font_family = family;
+                }
+                text_style.horizontal_alignment = HorizontalAlignment::Left;
+                text_style.vertical_alignment = VerticalAlignment::Top;
+                let draw_parent = self.canvas_clip_parent(parent, clip, canvas_w, canvas_h);
+                let node = self.scene.push_node(
+                    Some(draw_parent),
+                    NodeKind::Text {
+                        text,
+                        style: text_style,
+                        color,
+                    },
+                );
+                self.scene.set_translation(node, world[0], world[1]);
+                cv_apply_matrix_transform(&mut self.scene, node, m);
+                self.scene.set_size(node, 0.0, 0.0);
+                self.scene.set_opacity(node, alpha);
+                        self.apply_canvas_shadow(node, &style, alpha);
+            }
+            "drawImage" => {
+                let source = cv_map_str(cmd, "image");
+                if source.trim().is_empty() {
+                    return;
+                }
+                let path = resolve_image_path(&source, self.base_dir.as_deref());
+                let mut dw = cv_map_num(cmd, "w", 0.0) as f32;
+                let mut dh = cv_map_num(cmd, "h", 0.0) as f32;
+                if dw <= 0.0 || dh <= 0.0 {
+                    if let Ok((iw, ih)) = image::image_dimensions(&path) {
+                        if dw <= 0.0 {
+                            dw = iw as f32;
+                        }
+                        if dh <= 0.0 {
+                            dh = ih as f32;
+                        }
+                    }
+                }
+                if dw <= 0.0 || dh <= 0.0 {
+                    return;
+                }
+                let dx = cv_map_num(cmd, "x", 0.0) as f32;
+                let dy = cv_map_num(cmd, "y", 0.0) as f32;
+                let world = cv_transform_point(m, dx, dy);
+                let draw_parent = self.canvas_clip_parent(parent, clip, canvas_w, canvas_h);
+                let node = self.scene.push_node(
+                    Some(draw_parent),
+                    NodeKind::Image {
+                        source: ImageSource::from_path(path),
+                        fit: ImageFit::Fill,
+                    },
+                );
+                self.scene.set_translation(node, world[0], world[1]);
+                cv_apply_matrix_transform(&mut self.scene, node, m);
+                self.scene.set_size(node, dw, dh);
+                self.scene.set_opacity(node, alpha);
+                        self.apply_canvas_shadow(node, &style, alpha);
+            }
+            _ => {}
+        }
+    }
+
+    fn push_shader_effect_source(
+        &mut self,
+        parent: Option<NodeId>,
+        object: ObjectId,
+        depth: usize,
+    ) -> NodeId {
+        let node = self.scene.push_node(parent, NodeKind::Group);
+        self.apply_common(node, object);
+        if let Some(source) = self.read_object_property(object, "sourceItem") {
+            if source != object && !self.effect_stack.contains(&source) {
+                let allow = self.allow_hidden;
+                self.allow_hidden = true;
+                if let Some(clone) = self.push_object(Some(node), source, depth + 1) {
+                    // Capture the source item's local content (ignore its own
+                    // x/y translation), matching ShaderEffectSource texture
+                    // semantics.
+                    self.scene.set_translation(clone, 0.0, 0.0);
+                    self.scene.set_visible(clone, true);
+                }
+                self.allow_hidden = allow;
+            }
+        }
+        let children: Vec<ObjectId> = self.engine.children(object).to_vec();
+        for child in children {
+            if Some(child) == self.read_object_property(object, "sourceItem") {
+                continue;
+            }
+            self.push_object(Some(node), child, depth + 1);
+        }
+        node
+    }
+
+    fn read_mask_def(&mut self, object: ObjectId) -> Option<MaskDef> {
+        if !self.read_bool(object, "maskEnabled", false) {
+            return None;
+        }
+        let mask_source = self.read_object_property(object, "maskSource")?;
+        if mask_source == object || self.effect_stack.contains(&mask_source) {
+            self.diagnostics.push(format!(
+                "MultiEffect {object}: recursive or invalid maskSource ignored"
+            ));
+            return None;
+        }
+        let effect_x = self.read_number(object, "x", 0.0) as f32;
+        let effect_y = self.read_number(object, "y", 0.0) as f32;
+        let mut stack = self.effect_stack.clone();
+        stack.push(mask_source);
+        let mut builder = SceneBuilder {
+            engine: self.engine,
+            base_dir: self.base_dir,
+            video_frames: self.video_frames,
+            scene: Scene::new(),
+            diagnostics: Vec::new(),
+            layer_groups: self.layer_groups.clone(),
+            effect_stack: stack,
+            exclude_windows: true,
+            hidden_sources: self.hidden_sources.clone(),
+            allow_hidden: true,
+        };
+        if let Some(root) = builder.push_object(None, mask_source, 0) {
+            let mask_local = builder
+                .scene
+                .node(root)
+                .map(|n| n.transform.translation)
+                .unwrap_or([0.0, 0.0]);
+            builder
+                .scene
+                .set_translation(root, effect_x + mask_local[0], effect_y + mask_local[1]);
+            builder.scene.set_visible(root, true);
+            self.diagnostics.extend(builder.diagnostics);
+            Some(MaskDef {
+                scene: builder.scene,
+                invert: self.read_bool(object, "maskInvert", false),
+            })
+        } else {
+            None
+        }
     }
 
     fn node_kind(&mut self, object: ObjectId, type_name: &str) -> NodeKind {
@@ -594,29 +1163,158 @@ impl<'a> SceneBuilder<'a> {
         let shader_source = self.read_string(object, "shaderSource", "");
         let fragment = self.read_string(object, "fragmentShader", "");
         let vertex = self.read_string(object, "vertexShader", "");
-        let source = if !wgsl_prop.trim().is_empty() {
-            wgsl_prop
+        let glsl_source = if !fragment.trim().is_empty() {
+            fragment.clone()
+        } else if !shader_source.trim().is_empty() && looks_like_glsl(&shader_source) {
+            shader_source.clone()
         } else {
-            shader_source
+            String::new()
         };
-        if source.trim().is_empty() {
-            if !fragment.trim().is_empty() || !vertex.trim().is_empty() {
+        if !glsl_source.trim().is_empty() {
+            if looks_like_glsl(&glsl_source) {
+                if !vertex.trim().is_empty() {
+                    self.diagnostics.push(format!(
+                        "ShaderEffect {object}: custom GLSL vertexShader is ignored by the fragment fallback; using the standard quad vertex shader"
+                    ));
+                }
+                match translate_glsl_fragment(&glsl_source) {
+                    Ok(translated) => {
+                        let uniforms =
+                            self.read_shader_uniforms_named(object, &translated.uniforms);
+                        return NodeKind::Shader {
+                            wgsl: translated.wgsl,
+                            uniforms,
+                        };
+                    }
+                    Err(err) => {
+                        self.diagnostics.push(format!(
+                            "ShaderEffect {object}: GLSL translation failed: {err}"
+                        ));
+                        return NodeKind::Group;
+                    }
+                }
+            }
+            // A .qsb path or other non-GLSL placeholder is reported clearly.
+            self.diagnostics.push(format!(
+                "ShaderEffect {object}: GLSL/QSB shaders (vertex '{vertex}', fragment '{fragment}') are not supported; provide WGSL via wgsl or shaderSource, or a supported GLSL fragment shader"
+            ));
+            return NodeKind::Group;
+        }
+        let wgsl_source = if !wgsl_prop.trim().is_empty() {
+            wgsl_prop
+        } else if !shader_source.trim().is_empty() {
+            if looks_like_glsl(&shader_source) {
                 self.diagnostics.push(format!(
-                    "ShaderEffect {object}: GLSL/QSB shaders (vertex '{vertex}', fragment '{fragment}') are not supported; provide WGSL via wgsl or shaderSource"
+                    "ShaderEffect {object}: GLSL shaderSource could not be translated"
+                ));
+                return NodeKind::Group;
+            }
+            shader_source.clone()
+        } else {
+            String::new()
+        };
+        if wgsl_source.trim().is_empty() {
+            if !fragment.trim().is_empty()
+                || !vertex.trim().is_empty()
+                || !shader_source.trim().is_empty()
+            {
+                self.diagnostics.push(format!(
+                    "ShaderEffect {object}: GLSL/QSB shaders (vertex '{vertex}', fragment '{fragment}') are not supported; provide WGSL via wgsl or shaderSource, or a supported GLSL fragment shader"
                 ));
             }
             return NodeKind::Group;
         }
-        if looks_like_glsl(&source) {
+        if let Err(err) = validate_user_shader(&wgsl_source) {
             self.diagnostics.push(format!(
-                "ShaderEffect {object}: GLSL shaderSource is not supported; provide a complete WGSL module via wgsl or shaderSource"
+                "ShaderEffect {object}: invalid WGSL user shader: {err}"
             ));
-            return NodeKind::Group;
         }
         NodeKind::Shader {
-            wgsl: source,
+            wgsl: wgsl_source,
             uniforms: self.read_shader_uniforms(object),
         }
+    }
+
+    fn read_shader_uniforms_named(
+        &mut self,
+        object: ObjectId,
+        uniforms: &[GlslUniform],
+    ) -> Vec<f32> {
+        let slot_count = uniforms
+            .iter()
+            .filter(|u| u.kind != GlslUniformKind::Sampler2D)
+            .map(|u| u.slot + 1)
+            .max()
+            .unwrap_or(0);
+        let mut out = vec![0.0f32; slot_count * 4];
+        let Some(obj) = self.engine.object(object) else {
+            return out;
+        };
+        let prop_names: Vec<String> = obj.properties.iter().map(|p| p.name.clone()).collect();
+        for uniform in uniforms {
+            if uniform.kind == GlslUniformKind::Sampler2D {
+                continue;
+            }
+            let value = self
+                .engine
+                .get_property(object, &uniform.name)
+                .ok();
+            let mut values: Vec<f32> = Vec::new();
+            match value {
+                Some(QmlValue::Number(n)) => values.push(n as f32),
+                Some(QmlValue::Bool(b)) => values.push(if b { 1.0 } else { 0.0 }),
+                Some(QmlValue::String(text)) => {
+                    if let Ok(color) = Color::parse(&text) {
+                        values.extend_from_slice(&color.to_array());
+                    } else {
+                        for part in text.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+                            if let Ok(v) = part.trim().parse::<f32>() {
+                                values.push(v);
+                            }
+                        }
+                    }
+                }
+                Some(QmlValue::Array(_)) => {
+                    if let Some(v) = value.as_ref() {
+                        flatten_numeric_value(v, &mut values);
+                    }
+                }
+                Some(QmlValue::Map(ref map)) => {
+                    let mut ordered = false;
+                    if map.contains_key("x") && map.contains_key("y") {
+                        let keys = ["x", "y", "z", "w", "width", "height"];
+                        for key in keys {
+                            if let Some(QmlValue::Number(n)) = map.get(key) {
+                                values.push(*n as f32);
+                            }
+                        }
+                        ordered = true;
+                    }
+                    if !ordered {
+                        if let Some(v) = value.as_ref() {
+                            flatten_numeric_value(v, &mut values);
+                        }
+                    }
+                }
+                Some(QmlValue::Object(id)) => {
+                    let _ = prop_names.contains(&uniform.name);
+                    for key in ["x", "y", "width", "height"] {
+                        if let Ok(QmlValue::Number(n)) = self.engine.get_property(id, key) {
+                            values.push(n as f32);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let slot = uniform.slot;
+            let width = uniform.kind.slot_width().min(4);
+            for i in 0..width {
+                if let Some(v) = values.get(i) {
+                    out[slot * 4 + i] = *v;
+                }
+            }
+        }
+        out
     }
 
     fn read_shader_uniforms(&mut self, object: ObjectId) -> Vec<f32> {
@@ -823,20 +1521,25 @@ impl<'a> SceneBuilder<'a> {
             let stroke = if stroke_width > 0.0 && stroke_color.a > 0.0 {
                 let cap_style = self.read_number(path_id, "capStyle", 0.0).round() as i64;
                 let join_style = self.read_number(path_id, "joinStyle", 0.0).round() as i64;
-                Some(Stroke {
-                    width: stroke_width,
-                    color: stroke_color,
-                    cap: match cap_style {
+                let dash_pattern = self.read_dash_pattern(path_id);
+                let dash_offset = self.read_number(path_id, "dashOffset", 0.0) as f32;
+                let miter_limit = self.read_number(path_id, "miterLimit", 4.0) as f32;
+                let mut stroke = Stroke::new(stroke_width, stroke_color)
+                    .cap(match cap_style {
                         2 => LineCap::Round,
                         1 => LineCap::Square,
                         _ => LineCap::Flat,
-                    },
-                    join: match join_style {
+                    })
+                    .join(match join_style {
                         2 => LineJoin::Round,
                         1 => LineJoin::Bevel,
                         _ => LineJoin::Miter,
-                    },
-                })
+                    })
+                    .miter_limit(miter_limit);
+                if !dash_pattern.is_empty() {
+                    stroke = stroke.dash(&dash_pattern, dash_offset);
+                }
+                Some(stroke)
             } else {
                 None
             };
@@ -845,15 +1548,34 @@ impl<'a> SceneBuilder<'a> {
             } else {
                 None
             };
+            // Qt's FillRule enum: OddEvenFill = 0, WindingFill = 1.
+            let fill_rule = match self.read_number(path_id, "fillRule", 0.0).round() as i64 {
+                0 => kani_render::FillRule::EvenOdd,
+                _ => kani_render::FillRule::NonZero,
+            };
             paths.push(ShapePath {
                 start,
                 commands,
                 fill,
                 fill_gradient,
                 stroke,
+                fill_rule,
             });
         }
         paths
+    }
+
+    fn read_dash_pattern(&mut self, object: ObjectId) -> Vec<f32> {
+        let Ok(value) = self.engine.get_property(object, "dashPattern") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        flatten_numeric_value(&value, &mut out);
+        if out.iter().all(|v| v.is_finite() && *v >= 0.0) && out.iter().sum::<f32>() > 0.0 {
+            out
+        } else {
+            Vec::new()
+        }
     }
 
     fn read_point_list(&mut self, object: ObjectId) -> Vec<[f32; 2]> {
@@ -1215,19 +1937,657 @@ fn is_non_visual_type(type_name: &str) -> bool {
             | "layer"
             | "MediaPlayer"
             | "Canvas"
+            | "VideoOutput"
+            | "CanvasContext2D"
+            | "CanvasGradient"
+            | "CanvasPattern"
     )
 }
 
-fn looks_like_glsl(source: &str) -> bool {
-    let lower = source.to_ascii_lowercase();
-    if lower.contains("fn ") || lower.contains("var<") || lower.contains("@fragment") {
-        return false;
+
+#[inline]
+fn cv_map_str(map: &std::collections::BTreeMap<String, QmlValue>, key: &str) -> String {
+    match map.get(key) {
+        Some(QmlValue::String(s)) => s.clone(),
+        Some(QmlValue::Number(n)) => n.to_string(),
+        _ => String::new(),
     }
-    lower.contains("void main")
-        || lower.contains("#version")
-        || lower.contains("gl_fragcolor")
-        || lower.contains("gl_position")
-        || (lower.contains("uniform ") && lower.contains('{'))
+}
+
+#[inline]
+fn cv_map_num(map: &std::collections::BTreeMap<String, QmlValue>, key: &str, default: f64) -> f64 {
+    match map.get(key) {
+        Some(QmlValue::Number(n)) if n.is_finite() => *n,
+        Some(QmlValue::Bool(b)) => {
+            if *b { 1.0 } else { 0.0 }
+        }
+        _ => default,
+    }
+}
+
+#[inline]
+fn cv_map_bool(map: &std::collections::BTreeMap<String, QmlValue>, key: &str, default: bool) -> bool {
+    match map.get(key) {
+        Some(QmlValue::Bool(b)) => *b,
+        Some(QmlValue::Number(n)) => *n != 0.0,
+        _ => default,
+    }
+}
+
+fn cv_map_array(map: &std::collections::BTreeMap<String, QmlValue>, key: &str) -> Vec<QmlValue> {
+    match map.get(key) {
+        Some(QmlValue::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn cv_cmd_transform(cmd: &std::collections::BTreeMap<String, QmlValue>) -> [f32; 6] {
+    match cmd.get("transform") {
+        Some(QmlValue::Array(items)) if items.len() == 6 => [
+            items[0].as_f64().unwrap_or(1.0) as f32,
+            items[1].as_f64().unwrap_or(0.0) as f32,
+            items[2].as_f64().unwrap_or(0.0) as f32,
+            items[3].as_f64().unwrap_or(1.0) as f32,
+            items[4].as_f64().unwrap_or(0.0) as f32,
+            items[5].as_f64().unwrap_or(0.0) as f32,
+        ],
+        _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    }
+}
+
+fn cv_is_identity(m: [f32; 6]) -> bool {
+    (m[0] - 1.0).abs() < 1e-5
+        && m[1].abs() < 1e-5
+        && m[2].abs() < 1e-5
+        && (m[3] - 1.0).abs() < 1e-5
+        && m[4].abs() < 1e-5
+        && m[5].abs() < 1e-5
+}
+
+fn cv_transform_point(m: [f32; 6], x: f32, y: f32) -> [f32; 2] {
+    [
+        m[0] * x + m[2] * y + m[4],
+        m[1] * x + m[3] * y + m[5],
+    ]
+}
+
+fn cv_transform_rect_bounds(m: [f32; 6], x: f32, y: f32, w: f32, h: f32) -> RectF {
+    let corners = [
+        cv_transform_point(m, x, y),
+        cv_transform_point(m, x + w, y),
+        cv_transform_point(m, x, y + h),
+        cv_transform_point(m, x + w, y + h),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in corners {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+    RectF { x: min_x, y: min_y, width: max_x - min_x, height: max_y - min_y }
+}
+
+fn cv_matrix_scale(m: [f32; 6]) -> f32 {
+    let sx = (m[0] * m[0] + m[1] * m[1]).sqrt();
+    let sy = (m[2] * m[2] + m[3] * m[3]).sqrt();
+    ((sx + sy) * 0.5).max(0.0001)
+}
+
+fn cv_apply_matrix_transform(scene: &mut Scene, node: NodeId, m: [f32; 6]) {
+    if cv_is_identity(m) {
+        return;
+    }
+    let sx = (m[0] * m[0] + m[1] * m[1]).sqrt();
+    let sy = (m[2] * m[2] + m[3] * m[3]).sqrt();
+    let rotation = m[1].atan2(m[0]);
+    if rotation.abs() > 1e-5 {
+        scene.set_rotation(node, rotation);
+    }
+    let base = scene
+        .node(node)
+        .map(|n| n.transform.scale)
+        .unwrap_or([1.0, 1.0]);
+    if (sx - 1.0).abs() > 1e-5 || (sy - 1.0).abs() > 1e-5 {
+        scene.set_scale(node, base[0] * sx, base[1] * sy);
+    }
+}
+
+struct CanvasPaint {
+    color: Color,
+    gradient: Option<Gradient>,
+}
+
+fn cv_style_paint(
+    style: &std::collections::BTreeMap<String, QmlValue>,
+    key: &str,
+    engine: &Engine,
+) -> CanvasPaint {
+    match style.get(key) {
+        Some(QmlValue::String(text)) => CanvasPaint {
+            color: Color::parse(text).unwrap_or(Color::BLACK),
+            gradient: None,
+        },
+        Some(QmlValue::Object(id)) => {
+            if let Ok(QmlValue::Map(g)) = engine.get_property(*id, "__gradient") {
+                if let Some(gradient) = cv_gradient_from_map(&g) {
+                    let color = cv_gradient_first_color(&gradient);
+                    return CanvasPaint {
+                        color,
+                        gradient: Some(gradient),
+                    };
+                }
+            }
+            CanvasPaint {
+                color: Color::BLACK,
+                gradient: None,
+            }
+        }
+        _ => CanvasPaint {
+            color: Color::BLACK,
+            gradient: None,
+        },
+    }
+}
+
+fn cv_gradient_from_map(g: &std::collections::BTreeMap<String, QmlValue>) -> Option<Gradient> {
+    let stops_value = g.get("stops")?;
+    let QmlValue::Array(entries) = stops_value else {
+        return None;
+    };
+    let mut stops: Vec<GradientStop> = Vec::new();
+    for entry in entries {
+        let QmlValue::Map(m) = entry else {
+            continue;
+        };
+        let offset = cv_map_num(m, "offset", 0.0) as f32;
+        let color = Color::parse(&cv_map_str(m, "color")).unwrap_or(Color::BLACK);
+        stops.push(GradientStop::new(offset.clamp(0.0, 1.0), color));
+    }
+    if stops.is_empty() {
+        return None;
+    }
+    stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    let coords: Vec<f32> = g
+        .get("coords")
+        .and_then(|v| match v {
+            QmlValue::Array(items) => Some(
+                items
+                    .iter()
+                    .filter_map(|v| v.as_f64().map(|n| n as f32))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+    match cv_map_str(g, "kind").as_str() {
+        "linear" if coords.len() >= 4 => Some(Gradient::Linear {
+            start: [coords[0], coords[1]],
+            end: [coords[2], coords[3]],
+            stops,
+        }),
+        "radial" if coords.len() >= 6 => Some(Gradient::Radial {
+            center: [coords[3], coords[4]],
+            radius: coords[5].max(coords[2]).max(1.0),
+            stops,
+        }),
+        _ => None,
+    }
+}
+
+fn cv_style_pattern_source(
+    style: &std::collections::BTreeMap<String, QmlValue>,
+    key: &str,
+    engine: &Engine,
+) -> Option<String> {
+    let Some(QmlValue::Object(id)) = style.get(key) else {
+        return None;
+    };
+    let Ok(QmlValue::Map(pattern)) = engine.get_property(*id, "__pattern") else {
+        return None;
+    };
+    match pattern.get("image") {
+        Some(QmlValue::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn cv_gradient_first_color(g: &Gradient) -> Color {
+    match g {
+        Gradient::Linear { stops, .. } | Gradient::Radial { stops, .. } => stops
+            .first()
+            .map(|s| s.color)
+            .unwrap_or(Color::BLACK),
+    }
+}
+
+fn cv_apply_fill(
+    shape: &mut ShapePath,
+    style: &std::collections::BTreeMap<String, QmlValue>,
+    key: &str,
+    engine: &Engine,
+) {
+    let paint = cv_style_paint(style, key, engine);
+    shape.fill = Some(paint.color);
+    shape.fill_gradient = paint.gradient;
+}
+
+fn cv_apply_stroke(
+    shape: &mut ShapePath,
+    style: &std::collections::BTreeMap<String, QmlValue>,
+    key: &str,
+    engine: &Engine,
+    m: [f32; 6],
+) {
+    let paint = cv_style_paint(style, key, engine);
+    let color = paint
+        .gradient
+        .as_ref()
+        .map(cv_gradient_first_color)
+        .unwrap_or(paint.color);
+    let width = (cv_map_num(style, "lineWidth", 1.0).max(0.0) as f32) * cv_matrix_scale(m);
+    let mut stroke = Stroke::new(width, color);
+    stroke.cap = match cv_map_str(style, "lineCap").as_str() {
+        "round" => LineCap::Round,
+        "square" => LineCap::Square,
+        _ => LineCap::Flat,
+    };
+    stroke.join = match cv_map_str(style, "lineJoin").as_str() {
+        "round" => LineJoin::Round,
+        "bevel" => LineJoin::Bevel,
+        _ => LineJoin::Miter,
+    };
+    stroke.miter_limit = cv_map_num(style, "miterLimit", 10.0).max(1.0) as f32;
+    let dash: Vec<f32> = match style.get("lineDash") {
+        Some(QmlValue::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_f64().map(|n| n as f32))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if dash.len() >= 2 && dash.iter().all(|v| *v >= 0.0) && dash.iter().sum::<f32>() > 0.0 {
+        stroke = stroke.dash(&dash, cv_map_num(style, "lineDashOffset", 0.0) as f32);
+    }
+    shape.stroke = Some(stroke);
+}
+
+fn cv_arc_sweep(start: f32, end: f32, anticlockwise: bool) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let raw = end - start;
+    if anticlockwise {
+        if raw <= -tau {
+            -tau
+        } else {
+            let mut d = (-raw).rem_euclid(tau);
+            if d == 0.0 && raw != 0.0 {
+                d = 0.0;
+            }
+            -d
+        }
+    } else if raw >= tau {
+        tau
+    } else {
+        raw.rem_euclid(tau)
+    }
+}
+
+fn cv_build_shape_path(
+    ops: &[QmlValue],
+    m: [f32; 6],
+) -> ShapePath {
+    let mut path = ShapePath::new([0.0, 0.0]);
+    let mut current = [0.0f32, 0.0];
+    let mut subpath_start = [0.0f32, 0.0];
+    let canvas_transform = |x: f32, y: f32| cv_transform_point(m, x, y);
+    for op in ops {
+        let QmlValue::Map(map) = op else {
+            continue;
+        };
+        match cv_map_str(map, "op").as_str() {
+            "moveTo" => {
+                let p = [
+                    cv_map_num(map, "x", 0.0) as f32,
+                    cv_map_num(map, "y", 0.0) as f32,
+                ];
+                current = p;
+                subpath_start = p;
+                path.commands.push(PathCommand::MoveTo(canvas_transform(p[0], p[1])));
+            }
+            "lineTo" => {
+                let p = [
+                    cv_map_num(map, "x", 0.0) as f32,
+                    cv_map_num(map, "y", 0.0) as f32,
+                ];
+                path.commands.push(PathCommand::LineTo(canvas_transform(p[0], p[1])));
+                current = p;
+            }
+            "quadraticCurveTo" => {
+                let cp = [
+                    cv_map_num(map, "cpx", 0.0) as f32,
+                    cv_map_num(map, "cpy", 0.0) as f32,
+                ];
+                let to = [
+                    cv_map_num(map, "x", 0.0) as f32,
+                    cv_map_num(map, "y", 0.0) as f32,
+                ];
+                let c1 = [
+                    current[0] + 2.0 / 3.0 * (cp[0] - current[0]),
+                    current[1] + 2.0 / 3.0 * (cp[1] - current[1]),
+                ];
+                let c2 = [
+                    to[0] + 2.0 / 3.0 * (cp[0] - to[0]),
+                    to[1] + 2.0 / 3.0 * (cp[1] - to[1]),
+                ];
+                path.commands.push(PathCommand::CubicTo(
+                    canvas_transform(c1[0], c1[1]),
+                    canvas_transform(c2[0], c2[1]),
+                    canvas_transform(to[0], to[1]),
+                ));
+                current = to;
+            }
+            "bezierCurveTo" => {
+                let c1 = [
+                    cv_map_num(map, "cp1x", 0.0) as f32,
+                    cv_map_num(map, "cp1y", 0.0) as f32,
+                ];
+                let c2 = [
+                    cv_map_num(map, "cp2x", 0.0) as f32,
+                    cv_map_num(map, "cp2y", 0.0) as f32,
+                ];
+                let to = [
+                    cv_map_num(map, "x", 0.0) as f32,
+                    cv_map_num(map, "y", 0.0) as f32,
+                ];
+                path.commands.push(PathCommand::CubicTo(
+                    canvas_transform(c1[0], c1[1]),
+                    canvas_transform(c2[0], c2[1]),
+                    canvas_transform(to[0], to[1]),
+                ));
+                current = to;
+            }
+            "arc" | "ellipse" => {
+                let cx = cv_map_num(map, "x", 0.0) as f32;
+                let cy = cv_map_num(map, "y", 0.0) as f32;
+                let (rx, ry) = if cv_map_str(map, "op") == "arc" {
+                    let r = cv_map_num(map, "radius", 0.0) as f32;
+                    (r, r)
+                } else {
+                    (
+                        cv_map_num(map, "rx", 0.0) as f32,
+                        cv_map_num(map, "ry", 0.0) as f32,
+                    )
+                };
+                let start = cv_map_num(map, "start", 0.0) as f32;
+                let end = cv_map_num(map, "end", 0.0) as f32;
+                let anticlockwise = cv_map_bool(map, "anticlockwise", false);
+                let sweep = cv_arc_sweep(start, end, anticlockwise);
+                let start_pt = [
+                    cx + rx * start.cos(),
+                    cy + ry * start.sin(),
+                ];
+                if path.commands.is_empty() {
+                    let p = canvas_transform(start_pt[0], start_pt[1]);
+                    path.commands.push(PathCommand::MoveTo(p));
+                }
+                let scale = cv_matrix_scale(m);
+                let center = canvas_transform(cx, cy);
+                path.commands.push(PathCommand::AngleArc {
+                    center,
+                    rx: (rx * scale).abs(),
+                    ry: (ry * scale).abs(),
+                    start_deg: start.to_degrees(),
+                    sweep_deg: sweep.to_degrees(),
+                });
+                let end_pt = [
+                    cx + rx * end.cos(),
+                    cy + ry * end.sin(),
+                ];
+                current = end_pt;
+            }
+            "arcTo" => {
+                let p = [
+                    cv_map_num(map, "x1", 0.0) as f32,
+                    cv_map_num(map, "y1", 0.0) as f32,
+                ];
+                path.commands.push(PathCommand::LineTo(canvas_transform(p[0], p[1])));
+                current = p;
+            }
+            "rect" => {
+                let x = cv_map_num(map, "x", 0.0) as f32;
+                let y = cv_map_num(map, "y", 0.0) as f32;
+                let w = cv_map_num(map, "w", 0.0) as f32;
+                let h = cv_map_num(map, "h", 0.0) as f32;
+                let (x0, y0, x1, y1) = (x.min(x + w), y.min(y + h), x.max(x + w), y.max(y + h));
+                let pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+                for (i, p) in pts.iter().enumerate() {
+                    let tp = canvas_transform(p.0, p.1);
+                    if i == 0 {
+                        path.commands.push(PathCommand::MoveTo(tp));
+                    } else {
+                        path.commands.push(PathCommand::LineTo(tp));
+                    }
+                }
+                path.commands.push(PathCommand::Close);
+                current = [x0, y0];
+                subpath_start = current;
+            }
+            "roundRect" => {
+                let x = cv_map_num(map, "x", 0.0) as f32;
+                let y = cv_map_num(map, "y", 0.0) as f32;
+                let w = cv_map_num(map, "w", 0.0) as f32;
+                let h = cv_map_num(map, "h", 0.0) as f32;
+                let radii: Vec<f32> = cv_map_array(map, "radii")
+                    .iter()
+                    .filter_map(|v| v.as_f64().map(|n| n as f32))
+                    .collect();
+                let r0 = *radii.first().unwrap_or(&0.0);
+                let (tl, tr, br, bl) = match radii.len() {
+                    0 | 1 => (r0, r0, r0, r0),
+                    2 => (r0, radii[1], r0, radii[1]),
+                    3 => (r0, radii[1], radii[2], radii[1]),
+                    _ => (r0, radii[1], radii[2], radii[3]),
+                };
+                let max_r = w.abs().min(h.abs()) * 0.5;
+                let (tl, tr, br, bl) = (tl.min(max_r), tr.min(max_r), br.min(max_r), bl.min(max_r));
+                let (x0, y0, x1, y1) = (x.min(x + w), y.min(y + h), x.max(x + w), y.max(y + h));
+                let scale = cv_matrix_scale(m);
+                let pt = |px: f32, py: f32| canvas_transform(px, py);
+                path.commands.push(PathCommand::MoveTo(pt(x0 + tl, y0)));
+                path.commands.push(PathCommand::LineTo(pt(x1 - tr, y0)));
+                if tr > 0.0 {
+                    path.commands.push(PathCommand::AngleArc {
+                        center: pt(x1 - tr, y0 + tr),
+                        rx: tr * scale,
+                        ry: tr * scale,
+                        start_deg: -90.0,
+                        sweep_deg: 90.0,
+                    });
+                }
+                path.commands.push(PathCommand::LineTo(pt(x1, y1 - br)));
+                if br > 0.0 {
+                    path.commands.push(PathCommand::AngleArc {
+                        center: pt(x1 - br, y1 - br),
+                        rx: br * scale,
+                        ry: br * scale,
+                        start_deg: 0.0,
+                        sweep_deg: 90.0,
+                    });
+                }
+                path.commands.push(PathCommand::LineTo(pt(x0 + bl, y1)));
+                if bl > 0.0 {
+                    path.commands.push(PathCommand::AngleArc {
+                        center: pt(x0 + bl, y1 - bl),
+                        rx: bl * scale,
+                        ry: bl * scale,
+                        start_deg: 90.0,
+                        sweep_deg: 90.0,
+                    });
+                }
+                path.commands.push(PathCommand::LineTo(pt(x0, y0 + tl)));
+                if tl > 0.0 {
+                    path.commands.push(PathCommand::AngleArc {
+                        center: pt(x0 + tl, y0 + tl),
+                        rx: tl * scale,
+                        ry: tl * scale,
+                        start_deg: 180.0,
+                        sweep_deg: 90.0,
+                    });
+                }
+                path.commands.push(PathCommand::Close);
+                current = [x0 + tl, y0];
+                subpath_start = current;
+            }
+            "closePath" => {
+                path.commands.push(PathCommand::Close);
+                current = subpath_start;
+            }
+            _ => {}
+        }
+    }
+    path
+}
+
+fn cv_path_bounds(ops: &[QmlValue], m: [f32; 6]) -> Option<RectF> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut include = |p: [f32; 2]| {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    };
+    let transform = |x: f32, y: f32| cv_transform_point(m, x, y);
+    for op in ops {
+        let QmlValue::Map(map) = op else {
+            continue;
+        };
+        match cv_map_str(map, "op").as_str() {
+            "moveTo" | "lineTo" | "arcTo" => {
+                for (xk, yk) in [("x", "y"), ("x1", "y1"), ("x2", "y2")] {
+                    if map.contains_key(xk) {
+                        include(transform(
+                            cv_map_num(map, xk, 0.0) as f32,
+                            cv_map_num(map, yk, 0.0) as f32,
+                        ));
+                    }
+                }
+            }
+            "quadraticCurveTo" => {
+                for (xk, yk) in [("cpx", "cpy"), ("x", "y")] {
+                    include(transform(
+                        cv_map_num(map, xk, 0.0) as f32,
+                        cv_map_num(map, yk, 0.0) as f32,
+                    ));
+                }
+            }
+            "bezierCurveTo" => {
+                for (xk, yk) in [("cp1x", "cp1y"), ("cp2x", "cp2y"), ("x", "y")] {
+                    include(transform(
+                        cv_map_num(map, xk, 0.0) as f32,
+                        cv_map_num(map, yk, 0.0) as f32,
+                    ));
+                }
+            }
+            "arc" | "ellipse" => {
+                let cx = cv_map_num(map, "x", 0.0) as f32;
+                let cy = cv_map_num(map, "y", 0.0) as f32;
+                let (rx, ry) = if cv_map_str(map, "op") == "arc" {
+                    let r = cv_map_num(map, "radius", 0.0) as f32;
+                    (r, r)
+                } else {
+                    (
+                        cv_map_num(map, "rx", 0.0) as f32,
+                        cv_map_num(map, "ry", 0.0) as f32,
+                    )
+                };
+                for (dx, dy) in [(-rx, -ry), (rx, -ry), (rx, ry), (-rx, ry)] {
+                    include(transform(cx + dx, cy + dy));
+                }
+            }
+            "rect" | "roundRect" => {
+                let x = cv_map_num(map, "x", 0.0) as f32;
+                let y = cv_map_num(map, "y", 0.0) as f32;
+                let w = cv_map_num(map, "w", 0.0) as f32;
+                let h = cv_map_num(map, "h", 0.0) as f32;
+                for (px, py) in [(x, y), (x + w, y), (x + w, y + h), (x, y + h)] {
+                    include(transform(px, py));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return None;
+    }
+    Some(RectF {
+        x: min_x,
+        y: min_y,
+        width: (max_x - min_x).max(0.0),
+        height: (max_y - min_y).max(0.0),
+    })
+}
+
+fn cv_command_bounds(
+    cmd: &std::collections::BTreeMap<String, QmlValue>,
+    _canvas_w: f32,
+    _canvas_h: f32,
+) -> Option<RectF> {
+    let kind = cv_map_str(cmd, "kind");
+    let m = cv_cmd_transform(cmd);
+    match kind.as_str() {
+        "fillRect" | "strokeRect" => Some(cv_transform_rect_bounds(
+            m,
+            cv_map_num(cmd, "x", 0.0) as f32,
+            cv_map_num(cmd, "y", 0.0) as f32,
+            cv_map_num(cmd, "w", 0.0) as f32,
+            cv_map_num(cmd, "h", 0.0) as f32,
+        )),
+        "fill" | "stroke" => cv_path_bounds(&cv_map_array(cmd, "path"), m),
+        "drawImage" => Some(cv_transform_rect_bounds(
+            m,
+            cv_map_num(cmd, "x", 0.0) as f32,
+            cv_map_num(cmd, "y", 0.0) as f32,
+            cv_map_num(cmd, "w", 0.0) as f32,
+            cv_map_num(cmd, "h", 0.0) as f32,
+        )),
+        _ => None,
+    }
+}
+
+fn cv_parse_canvas_font(font: &str) -> (f32, u16, bool, String) {
+    let mut size = 10.0f32;
+    let mut weight = 400u16;
+    let mut italic = false;
+    let mut family = String::new();
+    let mut saw_size = false;
+    for token in font.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if lower == "bold" {
+            weight = 700;
+        } else if lower == "italic" || lower == "oblique" {
+            italic = true;
+        } else if !saw_size {
+            if let Some(v) = lower.strip_suffix("px") {
+                if let Ok(n) = v.parse::<f32>() {
+                    size = n;
+                    saw_size = true;
+                }
+            } else if let Some(v) = lower.strip_suffix("pt") {
+                if let Ok(n) = v.parse::<f32>() {
+                    size = n * 4.0 / 3.0;
+                    saw_size = true;
+                }
+            }
+        } else if family.is_empty() {
+            family = token.trim_matches(|c| c == '"' || c == '\'').to_string();
+        }
+    }
+    (size.max(1.0), weight, italic, family)
 }
 
 fn number_from_value(value: &QmlValue) -> Option<f64> {

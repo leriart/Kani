@@ -60,6 +60,14 @@ pub enum LineJoin {
     Round,
 }
 
+/// Fill rule for shape paths (mirrors Canvas/SVG `nonzero`/`evenodd`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FillRule {
+    #[default]
+    NonZero,
+    EvenOdd,
+}
+
 /// Stroke paint of a [`ShapePath`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stroke {
@@ -67,6 +75,12 @@ pub struct Stroke {
     pub color: Color,
     pub cap: LineCap,
     pub join: LineJoin,
+    pub miter_limit: f32,
+    /// Inline dash pattern storage; `dash[..dash_len]` holds the active even
+    /// length pattern. Fixed capacity keeps [`Stroke`] `Copy`.
+    pub dash: [f32; 32],
+    pub dash_len: usize,
+    pub dash_offset: f32,
 }
 
 impl Stroke {
@@ -76,6 +90,10 @@ impl Stroke {
             color,
             cap: LineCap::Flat,
             join: LineJoin::Miter,
+            miter_limit: 4.0,
+            dash: [0.0; 32],
+            dash_len: 0,
+            dash_offset: 0.0,
         }
     }
 
@@ -88,6 +106,32 @@ impl Stroke {
         self.join = join;
         self
     }
+
+    pub fn miter_limit(mut self, limit: f32) -> Self {
+        self.miter_limit = if limit.is_finite() { limit.max(1.0) } else { 4.0 };
+        self
+    }
+
+    /// Sets a dash pattern in local pixels (identical Canvas 2D semantics:
+    /// odd-length patterns repeat; an empty pattern disables dashing).
+    pub fn dash(mut self, pattern: &[f32], offset: f32) -> Self {
+        let valid = pattern.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && pattern.iter().sum::<f32>() > 0.0;
+        if valid {
+            let mut active: Vec<f32> = pattern.to_vec();
+            if active.len() % 2 == 1 {
+                let copy = active.clone();
+                active.extend_from_slice(&copy);
+            }
+            let len = active.len().min(32);
+            let len = len - (len % 2);
+            self.dash = [0.0; 32];
+            self.dash[..len].copy_from_slice(&active[..len]);
+            self.dash_len = len;
+            self.dash_offset = if offset.is_finite() { offset } else { 0.0 };
+        }
+        self
+    }
 }
 
 /// One `ShapePath`: a start point, path elements, and fill/stroke paints.
@@ -98,6 +142,7 @@ pub struct ShapePath {
     pub fill: Option<Color>,
     pub fill_gradient: Option<Gradient>,
     pub stroke: Option<Stroke>,
+    pub fill_rule: FillRule,
 }
 
 impl Default for ShapePath {
@@ -108,6 +153,7 @@ impl Default for ShapePath {
             fill: None,
             fill_gradient: None,
             stroke: None,
+            fill_rule: FillRule::NonZero,
         }
     }
 }
@@ -132,6 +178,11 @@ impl ShapePath {
 
     pub fn stroke(mut self, stroke: Stroke) -> Self {
         self.stroke = Some(stroke);
+        self
+    }
+
+    pub fn fill_rule(mut self, rule: FillRule) -> Self {
+        self.fill_rule = rule;
         self
     }
 
@@ -409,6 +460,9 @@ struct SvgParser<'a> {
     out: Vec<PathCommand>,
     current: [f32; 2],
     subpath_start: [f32; 2],
+    last_op: u8,
+    last_cubic_ctrl: [f32; 2],
+    last_quad_ctrl: [f32; 2],
 }
 
 impl<'a> SvgParser<'a> {
@@ -419,6 +473,9 @@ impl<'a> SvgParser<'a> {
             out: Vec::new(),
             current: [0.0, 0.0],
             subpath_start: [0.0, 0.0],
+            last_op: 0,
+            last_cubic_ctrl: [0.0, 0.0],
+            last_quad_ctrl: [0.0, 0.0],
         }
     }
 
@@ -577,6 +634,27 @@ impl<'a> SvgParser<'a> {
                     let to = [x + offset[0], y + offset[1]];
                     self.out.push(PathCommand::CubicTo(c1, c2, to));
                     self.current = to;
+                    self.last_cubic_ctrl = c2;
+                    true
+                }
+                b'S' => {
+                    let Some(x2) = self.next_number() else { break };
+                    let Some(y2) = self.next_number() else { break };
+                    let Some(x) = self.next_number() else { break };
+                    let Some(y) = self.next_number() else { break };
+                    let c1 = if matches!(self.last_op, b'C' | b'S') {
+                        [
+                            2.0 * self.current[0] - self.last_cubic_ctrl[0],
+                            2.0 * self.current[1] - self.last_cubic_ctrl[1],
+                        ]
+                    } else {
+                        self.current
+                    };
+                    let c2 = [x2 + offset[0], y2 + offset[1]];
+                    let to = [x + offset[0], y + offset[1]];
+                    self.out.push(PathCommand::CubicTo(c1, c2, to));
+                    self.current = to;
+                    self.last_cubic_ctrl = c2;
                     true
                 }
                 b'Q' => {
@@ -597,12 +675,42 @@ impl<'a> SvgParser<'a> {
                     ];
                     self.out.push(PathCommand::CubicTo(c1, c2, to));
                     self.current = to;
+                    self.last_quad_ctrl = q;
+                    true
+                }
+                b'T' => {
+                    let Some(x) = self.next_number() else { break };
+                    let Some(y) = self.next_number() else { break };
+                    let q = if matches!(self.last_op, b'Q' | b'T') {
+                        [
+                            2.0 * self.current[0] - self.last_quad_ctrl[0],
+                            2.0 * self.current[1] - self.last_quad_ctrl[1],
+                        ]
+                    } else {
+                        self.current
+                    };
+                    let to = [x + offset[0], y + offset[1]];
+                    let p0 = self.current;
+                    let c1 = [
+                        p0[0] + 2.0 / 3.0 * (q[0] - p0[0]),
+                        p0[1] + 2.0 / 3.0 * (q[1] - p0[1]),
+                    ];
+                    let c2 = [
+                        to[0] + 2.0 / 3.0 * (q[0] - to[0]),
+                        to[1] + 2.0 / 3.0 * (q[1] - to[1]),
+                    ];
+                    self.out.push(PathCommand::CubicTo(c1, c2, to));
+                    self.current = to;
+                    self.last_quad_ctrl = q;
                     true
                 }
                 _ => {
                     break;
                 }
             };
+            if started_here {
+                self.last_op = upper;
+            }
             // For commands that accept repeated argument tuples, loop again
             // without consuming a new command letter when numbers follow.
             if !started_here {
@@ -636,19 +744,18 @@ pub fn tessellate(path: &ShapePath, opacity: f32) -> Vec<TriVertex> {
         }
     };
     if fill_paint([0.0, 0.0]).is_some() {
-        for contour in &contours {
-            if contour.points.len() < 3 {
-                continue;
-            }
-            let tris = ear_clip(&contour.points);
-            for tri in tris {
-                for p in tri {
-                    if let Some(color) = fill_paint(p) {
-                        out.push(TriVertex {
-                            position: p,
-                            color: color.to_array(),
-                        });
-                    }
+        let closed_contours: Vec<Vec<[f32; 2]>> = contours
+            .iter()
+            .filter(|c| c.points.len() >= 3)
+            .map(|c| c.points.clone())
+            .collect();
+        for tri in scanline_fill(&closed_contours, path.fill_rule) {
+            for p in tri {
+                if let Some(color) = fill_paint(p) {
+                    out.push(TriVertex {
+                        position: p,
+                        color: color.to_array(),
+                    });
                 }
             }
         }
@@ -820,25 +927,52 @@ fn tessellate_stroke(
     if pts.len() < 2 {
         return;
     }
-    let closed = contour.closed
-        && dist(pts[0], *pts.last().unwrap()) <= 1e-4
-        || contour.closed;
+    if stroke.dash_len >= 2 {
+        let segments = dash_polyline(
+            &pts,
+            contour.closed,
+            &stroke.dash[..stroke.dash_len],
+            stroke.dash_offset,
+        );
+        for (dash_pts, closed) in segments {
+            if dash_pts.len() < 2 {
+                continue;
+            }
+            let dash_contour = FlatContour { points: dash_pts, closed };
+            let mut dash_stroke = *stroke;
+            dash_stroke.dash = [0.0; 32];
+            dash_stroke.dash_len = 0;
+            if stroke.cap == LineCap::Flat {
+                // Dashes stay flat-ended even when the base stroke is round.
+            } else {
+                dash_stroke.cap = stroke.cap;
+            }
+            tessellate_stroke(&dash_contour, &dash_stroke, color, out);
+        }
+        return;
+    }
     let half = stroke.width.max(0.0) * 0.5;
-    let segment_count = if contour.closed { pts.len() } else { pts.len() - 1 };
-    for i in 0..segment_count {
+    if half <= 0.0 {
+        return;
+    }
+    let seg_count = if contour.closed { pts.len() } else { pts.len() - 1 };
+    let mut dirs: Vec<[f32; 2]> = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
         let a = pts[i];
         let b = pts[(i + 1) % pts.len()];
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
         let len = (dx * dx + dy * dy).sqrt();
         if len <= 1e-6 {
+            dirs.push([0.0, 0.0]);
             continue;
         }
         let dir = [dx / len, dy / len];
+        dirs.push(dir);
         let normal = [-dir[1] * half, dir[0] * half];
         let extend_start = stroke.cap == LineCap::Square && !contour.closed && i == 0;
         let extend_end =
-            stroke.cap == LineCap::Square && !contour.closed && i + 1 == segment_count;
+            stroke.cap == LineCap::Square && !contour.closed && i + 1 == seg_count;
         let a2 = if extend_start {
             [a[0] - dir[0] * half, a[1] - dir[1] * half]
         } else {
@@ -856,23 +990,272 @@ fn tessellate_stroke(
         push_tri(out, p0, p1, p2, color);
         push_tri(out, p1, p3, p2, color);
     }
-    // Round joins/caps via triangle fans.
-    if stroke.join == LineJoin::Round {
-        let start = if contour.closed { 0 } else { 1 };
-        let end = if contour.closed {
-            pts.len()
-        } else {
-            pts.len().saturating_sub(1)
-        };
-        for &p in &pts[start..end] {
-            push_disc(out, p, half, color);
+    // Joins at interior vertices (all vertices for closed paths).
+    let join_range = if contour.closed {
+        0..pts.len()
+    } else {
+        1..pts.len().saturating_sub(1)
+    };
+    for vertex in join_range {
+        let prev_seg = if vertex == 0 { seg_count - 1 } else { vertex - 1 };
+        let next_seg = if vertex >= seg_count { 0 } else { vertex };
+        if prev_seg >= dirs.len() || next_seg >= dirs.len() {
+            continue;
+        }
+        let d0 = dirs[prev_seg];
+        let d1 = dirs[next_seg];
+        if d0 == [0.0, 0.0] || d1 == [0.0, 0.0] {
+            continue;
+        }
+        let p = pts[vertex];
+        let n0 = [-d0[1] * half, d0[0] * half];
+        let n1 = [-d1[1] * half, d1[0] * half];
+        let cross = d0[0] * d1[1] - d0[1] * d1[0];
+        if cross.abs() <= 1e-5 && d0[0] * d1[0] + d0[1] * d1[1] > 0.0 {
+            // Collinear continuation: no join needed.
+            continue;
+        }
+        // Outer side of the corner.
+        let side = if cross > 0.0 { -1.0 } else { 1.0 };
+        let p0 = [p[0] + n0[0] * side, p[1] + n0[1] * side];
+        let p1 = [p[0] + n1[0] * side, p[1] + n1[1] * side];
+        let apex = if cross > 0.0 { p } else { p };
+        match stroke.join {
+            LineJoin::Round => {
+                push_disc(out, p, half, color);
+            }
+            LineJoin::Bevel => {
+                push_tri(out, apex, p0, p1, color);
+            }
+            LineJoin::Miter => {
+                // Intersect the offset edges to get the miter tip.
+                let tip = line_intersection(
+                    p0,
+                    [p0[0] + d0[0], p0[1] + d0[1]],
+                    p1,
+                    [p1[0] + d1[0], p1[1] + d1[1]],
+                );
+                let miter_limit = stroke.miter_limit.max(1.0) * half;
+                match tip {
+                    Some(tip)
+                        if dist(tip, p) <= miter_limit + 1e-3 =>
+                    {
+                        push_tri(out, p, p0, tip, color);
+                        push_tri(out, p, tip, p1, color);
+                    }
+                    _ => {
+                        push_tri(out, p, p0, p1, color);
+                    }
+                }
+            }
         }
     }
     if stroke.cap == LineCap::Round && !contour.closed {
         push_disc(out, pts[0], half, color);
         push_disc(out, *pts.last().unwrap(), half, color);
     }
-    let _ = closed;
+}
+
+fn line_intersection(
+    a: [f32; 2],
+    b: [f32; 2],
+    c: [f32; 2],
+    d: [f32; 2],
+) -> Option<[f32; 2]> {
+    let r = [b[0] - a[0], b[1] - a[1]];
+    let s = [d[0] - c[0], d[1] - c[1]];
+    let denom = r[0] * s[1] - r[1] * s[0];
+    if denom.abs() <= 1e-6 {
+        return None;
+    }
+    let qp = [c[0] - a[0], c[1] - a[1]];
+    let t = (qp[0] * s[1] - qp[1] * s[0]) / denom;
+    Some([a[0] + r[0] * t, a[1] + r[1] * t])
+}
+
+fn dash_polyline(
+    pts: &[[f32; 2]],
+    closed: bool,
+    pattern: &[f32],
+    offset: f32,
+) -> Vec<(Vec<[f32; 2]>, bool)> {
+    let mut pattern = pattern.to_vec();
+    if pattern.len() % 2 == 1 {
+        let copy = pattern.clone();
+        pattern.extend_from_slice(&copy);
+    }
+    let total: f32 = pattern.iter().sum();
+    if total <= 1e-6 {
+        return vec![(pts.to_vec(), closed)];
+    }
+    let mut path = pts.to_vec();
+    if closed && dist(path[0], *path.last().unwrap()) > 1e-5 {
+        path.push(path[0]);
+    }
+    // Normalize dash offset into [0, total).
+    let mut remaining_offset = offset.rem_euclid(total);
+    let mut idx = 0usize;
+    let mut drawing = true;
+    while remaining_offset > 0.0 {
+        let seg = pattern[idx];
+        if remaining_offset < seg - 1e-6 {
+            break;
+        }
+        remaining_offset -= seg;
+        idx = (idx + 1) % pattern.len();
+        drawing = !drawing;
+    }
+    let mut pattern_remaining = pattern[idx] - remaining_offset;
+    let mut segments: Vec<(Vec<[f32; 2]>, bool)> = Vec::new();
+    let mut current: Option<Vec<[f32; 2]>> = if drawing {
+        Some(vec![path[0]])
+    } else {
+        None
+    };
+    for pair in path.windows(2) {
+        let mut a = pair[0];
+        let b = pair[1];
+        let mut seg_len = dist(a, b);
+        if seg_len <= 1e-6 {
+            continue;
+        }
+        let dir = [(b[0] - a[0]) / seg_len, (b[1] - a[1]) / seg_len];
+        while seg_len > 1e-6 {
+            if pattern_remaining <= 1e-6 {
+                idx = (idx + 1) % pattern.len();
+                drawing = !drawing;
+                pattern_remaining = pattern[idx].max(1e-6);
+                if drawing {
+                    current = Some(vec![a]);
+                } else if let Some(cur) = current.take() {
+                    if cur.len() >= 2 {
+                        segments.push((cur, false));
+                    }
+                }
+            }
+            let step = seg_len.min(pattern_remaining);
+            let next = [a[0] + dir[0] * step, a[1] + dir[1] * step];
+            if drawing {
+                let cur = current.get_or_insert_with(|| vec![a]);
+                push_distinct(cur, next);
+            }
+            a = next;
+            seg_len -= step;
+            pattern_remaining -= step;
+            if pattern_remaining <= 1e-6 && drawing {
+                // Finish this dash at the boundary.
+                if let Some(cur) = current.take() {
+                    if cur.len() >= 2 {
+                        segments.push((cur, false));
+                    }
+                }
+                idx = (idx + 1) % pattern.len();
+                drawing = !drawing;
+                pattern_remaining = pattern[idx].max(1e-6);
+                if drawing {
+                    current = Some(vec![a]);
+                }
+            }
+        }
+    }
+    if let Some(cur) = current.take() {
+        if cur.len() >= 2 {
+            segments.push((cur, false));
+        }
+    }
+    if segments.is_empty() {
+        segments.push((pts.to_vec(), closed));
+    }
+    segments
+}
+
+/// Scanline fill of one or more contours with holes/self-intersections
+/// resolved by the requested fill rule. Returns triangles covering the fill.
+fn scanline_fill(contours: &[Vec<[f32; 2]>], rule: FillRule) -> Vec<[[f32; 2]; 3]> {
+    let mut ys: Vec<f32> = Vec::new();
+    for contour in contours {
+        for p in contour {
+            if p[1].is_finite() {
+                ys.push(p[1]);
+            }
+        }
+    }
+    ys.sort_by(|a, b| a.total_cmp(b));
+    ys.dedup_by(|a, b| (*a - *b).abs() <= 1e-5);
+    let mut tris = Vec::new();
+    for band in ys.windows(2) {
+        let y0 = band[0];
+        let y1 = band[1];
+        if y1 - y0 <= 1e-5 {
+            continue;
+        }
+        let ymid = (y0 + y1) * 0.5;
+        // Active edges for this band: (x_mid, winding_dir, x_at_y0, x_at_y1).
+        let mut active: Vec<(f32, i32, f32, f32)> = Vec::new();
+        for contour in contours {
+            let n = contour.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..n {
+                let a = contour[i];
+                let b = contour[(i + 1) % n];
+                let min_y = a[1].min(b[1]);
+                let max_y = a[1].max(b[1]);
+                if (a[1] - b[1]).abs() <= 1e-9 {
+                    continue;
+                }
+                if min_y > y0 + 1e-5 || max_y < y1 - 1e-5 {
+                    continue;
+                }
+                // Require the band to lie within the edge's open y-range at
+                // the midpoint (half-open convention avoids double-counting
+                // vertices shared by two edges).
+                if ymid < min_y || ymid >= max_y {
+                    continue;
+                }
+                let x_at = |y: f32| a[0] + (b[0] - a[0]) * ((y - a[1]) / (b[1] - a[1]));
+                let x0 = x_at(y0);
+                let x1 = x_at(y1);
+                let xm = (x0 + x1) * 0.5;
+                let dir = if b[1] > a[1] { 1 } else { -1 };
+                active.push((xm, dir, x0, x1));
+            }
+        }
+        if active.len() < 2 {
+            continue;
+        }
+        active.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut winding = 0i32;
+        let mut span_left: Option<(f32, f32)> = None;
+        for (_, dir, x0, x1) in active {
+            let inside_before = match rule {
+                FillRule::EvenOdd => winding % 2 != 0,
+                FillRule::NonZero => winding != 0,
+            };
+            winding += dir;
+            let inside_after = match rule {
+                FillRule::EvenOdd => winding % 2 != 0,
+                FillRule::NonZero => winding != 0,
+            };
+            if !inside_before && inside_after {
+                span_left = Some((x0, x1));
+            } else if inside_before && !inside_after {
+                if let Some((lx0, lx1)) = span_left.take() {
+                    if (x0 - lx0).abs() <= 1e-5 && (x1 - lx1).abs() <= 1e-5 {
+                        continue;
+                    }
+                    let p0 = [lx0, y0];
+                    let p1 = [x0, y0];
+                    let p2 = [x1, y1];
+                    let p3 = [lx1, y1];
+                    tris.push([p0, p1, p2]);
+                    tris.push([p0, p2, p3]);
+                }
+            }
+        }
+    }
+    tris
 }
 
 fn push_disc(out: &mut Vec<TriVertex>, center: [f32; 2], radius: f32, color: Color) {
@@ -932,6 +1315,7 @@ mod tests {
             fill: Some(Color::WHITE),
             fill_gradient: None,
             stroke: None,
+            fill_rule: FillRule::NonZero,
         };
         let contours = flatten_path(&svg);
         assert_eq!(contours.len(), 1);
@@ -946,6 +1330,50 @@ mod tests {
             self.commands.push(cmd);
             self
         }
+    }
+
+    #[test]
+    fn svg_smooth_curves_and_dash_join_caps() {
+        let cmds = parse_svg_path("M 0 0 C 0 10 10 10 10 0 S 20 -10 20 0 Q 25 10 30 0 T 40 0 Z");
+        assert!(cmds.iter().filter(|c| matches!(c, PathCommand::CubicTo(..))).count() >= 4);
+        let dashed = ShapePath::new([0.0, 0.0])
+            .line_to([40.0, 0.0])
+            .stroke(
+                Stroke::new(4.0, Color::WHITE)
+                    .cap(LineCap::Round)
+                    .join(LineJoin::Round)
+                    .dash(&[8.0, 4.0], 0.0),
+            );
+        let verts = tessellate(&dashed, 1.0);
+        assert!(!verts.is_empty());
+        // Dashes should leave gaps: count distinct x ranges.
+        let max_x = verts.iter().map(|v| v.position[0]).fold(0.0f32, f32::max);
+        let min_x = verts.iter().map(|v| v.position[0]).fold(f32::INFINITY, f32::min);
+        assert!(max_x - min_x > 20.0);
+    }
+
+    #[test]
+    fn even_odd_fill_creates_hole() {
+        let outer = vec![
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [20.0, 20.0],
+            [0.0, 20.0],
+        ];
+        let inner = vec![
+            [5.0, 5.0],
+            [15.0, 5.0],
+            [15.0, 15.0],
+            [5.0, 15.0],
+        ];
+        let evenodd = scanline_fill(&[outer.clone(), inner.clone()], FillRule::EvenOdd);
+        let covers = |tris: &Vec<[[f32; 2]; 3]>, pt: [f32; 2]| {
+            tris.iter().any(|t| point_in_triangle(pt, t[0], t[1], t[2]))
+        };
+        assert!(covers(&evenodd, [2.0, 2.0]));
+        assert!(!covers(&evenodd, [10.0, 10.0]), "hole must stay empty");
+        let nonzero = scanline_fill(&[outer, inner], FillRule::NonZero);
+        assert!(covers(&nonzero, [10.0, 10.0]));
     }
 
     #[test]
@@ -987,6 +1415,7 @@ mod tests {
                 ],
             }),
             stroke: Some(Stroke::new(2.0, Color::WHITE)),
+            fill_rule: FillRule::NonZero,
         };
         let verts = tessellate(&path, 1.0);
         assert!(verts.len() > 12);
