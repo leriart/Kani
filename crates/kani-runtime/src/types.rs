@@ -4284,6 +4284,7 @@ fn register_player_object(
         let shared = shared.clone();
         engine.register_native_destroy_hook(object, move |_engine, _object| {
             crate::state::clear_live_frame_slot(slot);
+            crate::qt_multimedia::forget_player_audio(object);
             shared.borrow_mut().media.remove(&object);
         });
     }
@@ -4538,6 +4539,42 @@ fn register_media_hooks(engine: &mut Engine, shared: SharedState) {
                     };
                     player_links.push(link);
                     media_apply_props(engine, *object, &updates);
+                    let (source, position_ms, playing, has_audio, volume, muted) = {
+                        let state = rc.borrow();
+                        (
+                            state.source.clone(),
+                            state.position_ms,
+                            state.phase == crate::state::PlaybackPhase::Playing,
+                            state.has_audio,
+                            state.volume,
+                            state.muted,
+                        )
+                    };
+                    let audio_output = match engine.get_property(*object, "audioOutput") {
+                        Ok(QmlValue::Object(id)) => Some(id),
+                        _ => None,
+                    };
+                    let rate = {
+                        let state = rc.borrow();
+                        if state.playback_rate.is_finite() && state.playback_rate > 0.0 {
+                            state.playback_rate
+                        } else {
+                            0.0
+                        }
+                    };
+                    let audio_delta = (delta as f64 * rate).round().max(0.0) as u64;
+                    crate::qt_multimedia::tick_player_audio(
+                        engine,
+                        *object,
+                        &source,
+                        position_ms,
+                        audio_delta,
+                        playing,
+                        has_audio,
+                        volume,
+                        muted,
+                        audio_output,
+                    );
                     if let Some((code, message)) = error {
                         let _ = engine.emit_signal_now(
                             *object,

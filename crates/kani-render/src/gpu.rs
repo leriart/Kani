@@ -33,7 +33,10 @@ use crate::hot::{parse_shader_file_ref, ShaderRegistry, ShaderReload};
 use crate::image::{
     generate_mip_chain, CacheBudget, ImageCache, ImageData, ImageDecodeLimits, ImageLoader,
 };
-use crate::scene::{Effect, ImageFit, ImageSource, NodeKind, ResolvedNode, Scene};
+use crate::scene::{
+    BlurMode, CaptureDef, Effect, EffectParams, ImageFit, ImageSource, NodeKind, RectF, ResolvedNode,
+    Scene, ShaderTextureSource,
+};
 use crate::shader::{validate_user_shader, MAX_USER_UNIFORM_VECTORS, MAX_USER_UNIFORMS};
 use crate::shape::{tessellate, TriVertex};
 use crate::stats::{current_rss_bytes, RenderStats};
@@ -59,6 +62,8 @@ const BLUR_WGSL: &str = include_str!("shaders/blur.wgsl");
 const SHADOW_WGSL: &str = include_str!("shaders/shadow.wgsl");
 const COMPOSITE_WGSL: &str = include_str!("shaders/composite.wgsl");
 const ATLAS_SIZE: u32 = 2048;
+/// Maximum sampler2D textures bound to one user shader draw.
+const MAX_USER_TEXTURES: usize = 4;
 const ATLAS_KEY: &str = "__glyph_atlas__";
 /// Default upper bound on pooled offscreen layer textures.
 pub const DEFAULT_LAYER_POOL_MAX_LAYERS: usize = 8;
@@ -163,7 +168,34 @@ struct ShadowParams {
 struct CompositeParams {
     adjust: [f32; 4],
     colorization: [f32; 4],
+    /// x shadow_present, y mask_present, z mask_invert, w operation kind
     flags: [f32; 4],
+    /// minimumInput, maximumInput, minimumOutput, maximumOutput
+    levels: [f32; 4],
+    /// gamma, threshold, smoothness, displacement
+    misc: [f32; 4],
+    /// blend mode, zoom, radius/uv, angle/length
+    misc2: [f32; 4],
+    /// center/offset x, y, perspective grid, reserved
+    misc3: [f32; 4],
+    persp0: [f32; 4],
+    persp1: [f32; 4],
+}
+
+impl Default for CompositeParams {
+    fn default() -> Self {
+        Self {
+            adjust: [0.0, 0.0, 1.0, 0.0],
+            colorization: [1.0, 1.0, 1.0, 1.0],
+            flags: [0.0, 0.0, 0.0, 0.0],
+            levels: [0.0, 1.0, 0.0, 1.0],
+            misc: [1.0, 0.0, 0.0, 0.0],
+            misc2: [0.0, 1.0, 0.0, 0.0],
+            misc3: [0.5, 0.5, 0.0, 0.0],
+            persp0: [1.0, 0.0, 0.0, 0.0],
+            persp1: [0.0, 1.0, 0.0, 1.0],
+        }
+    }
 }
 
 #[repr(C)]
@@ -473,6 +505,7 @@ enum PassTarget {
 
 struct PassPlan {
     target: PassTarget,
+    viewport: [u32; 2],
     commands: Vec<Command>,
     vertex_data: Vec<u8>,
     vertex_base: u64,
@@ -674,38 +707,39 @@ impl GpuPipelines {
             ],
         });
         let sampler = shared_sampler.clone();
+        let mut user_entries = vec![wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: std::num::NonZeroU64::new(
+                    std::mem::size_of::<UserUniforms>() as u64,
+                ),
+            },
+            count: None,
+        }];
+        for i in 0..MAX_USER_TEXTURES {
+            user_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: (1 + 2 * i) as u32,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
+            user_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: (2 + 2 * i) as u32,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            });
+        }
         let user_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kani-render user shader layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(
-                            std::mem::size_of::<UserUniforms>() as u64,
-                        ),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+            entries: &user_entries,
         });
         let user_default_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("kani-render user default texture"),
@@ -1182,6 +1216,7 @@ pub struct Renderer {
 
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
+    frame_viewport_bags: HashMap<(u32, u32), wgpu::BindGroup>,
     vertex_arena: VertexArena,
     vertex_staging: Vec<u8>,
     effect_uniform_slots: Vec<UniformSlot>,
@@ -1227,6 +1262,8 @@ pub struct Renderer {
     next_layer_id: u64,
     layers_acquired: u64,
     layers_recycled: u64,
+    frame_captures: HashMap<String, LayerId>,
+    capture_stack: Vec<String>,
 
     offscreen: Option<OffscreenTarget>,
     surface: Option<SurfaceState>,
@@ -1385,6 +1422,7 @@ impl Renderer {
             format,
             frame_buffer,
             frame_bind_group,
+            frame_viewport_bags: HashMap::new(),
             vertex_arena: VertexArena::new(),
             vertex_staging: Vec::new(),
             effect_uniform_slots: Vec::new(),
@@ -1427,6 +1465,8 @@ impl Renderer {
             next_layer_id: 1,
             layers_acquired: 0,
             layers_recycled: 0,
+            frame_captures: HashMap::new(),
+            capture_stack: Vec::new(),
             offscreen,
             surface,
             clear_color: Color::TRANSPARENT,
@@ -1527,6 +1567,37 @@ impl Renderer {
         bg
     }
 
+    fn frame_bind_group_for(
+        &mut self,
+        viewport: [u32; 2],
+        main: [u32; 2],
+    ) -> wgpu::BindGroup {
+        if viewport == main {
+            return self.frame_bind_group.clone();
+        }
+        if let Some(bg) = self.frame_viewport_bags.get(&(viewport[0], viewport[1])) {
+            return bg.clone();
+        }
+        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("kani-render frame viewport uniform"),
+            contents: bytemuck::bytes_of(&FrameUniform {
+                viewport: [viewport[0] as f32, viewport[1] as f32, 0.0, 0.0],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kani-render frame viewport bind group"),
+            layout: &self.base.frame_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        self.frame_viewport_bags
+            .insert((viewport[0], viewport[1]), bg.clone());
+        bg
+    }
+
     /// Returns a bind group for an acquired layer, caching it for the layer's
     /// lifetime so effect chains do not allocate bind groups every frame.
     fn layer_bind_group(&mut self, id: LayerId) -> Result<wgpu::BindGroup, RenderError> {
@@ -1574,8 +1645,13 @@ impl Renderer {
         slot.bind_group.clone()
     }
 
-    /// Owns one reusable uniform buffer + bind group per user shader draw.
-    fn user_uniform_bind_group(&mut self, bytes: &[u8]) -> wgpu::BindGroup {
+    /// Owns one reusable uniform buffer per user shader draw and builds a
+    /// bind group binding up to `MAX_USER_TEXTURES` sampler2D inputs.
+    fn user_uniform_bind_group(
+        &mut self,
+        bytes: &[u8],
+        textures: &[(wgpu::TextureView, wgpu::Sampler)],
+    ) -> wgpu::BindGroup {
         let index = self.user_uniform_cursor;
         self.user_uniform_cursor += 1;
         if index >= self.user_uniform_slots.len() {
@@ -1585,29 +1661,62 @@ impl Renderer {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            let mut entries = vec![wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }];
+            for i in 0..MAX_USER_TEXTURES {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: (1 + 2 * i) as u32,
+                    resource: wgpu::BindingResource::TextureView(&self.base.user_default_view),
+                });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: (2 + 2 * i) as u32,
+                    resource: wgpu::BindingResource::Sampler(&self.base.user_default_sampler),
+                });
+            }
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("kani-render user shader bind group"),
                 layout: &self.base.user_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.base.user_default_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.base.user_default_sampler),
-                    },
-                ],
+                entries: &entries,
             });
             self.user_uniform_slots.push(UniformSlot { buffer, bind_group });
         }
-        let slot = &self.user_uniform_slots[index];
-        self.queue.write_buffer(&slot.buffer, 0, bytes);
-        slot.bind_group.clone()
+        let buffer = {
+            let slot = &self.user_uniform_slots[index];
+            self.queue.write_buffer(&slot.buffer, 0, bytes);
+            slot.buffer.clone()
+        };
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }];
+        for i in 0..MAX_USER_TEXTURES {
+            if let Some((view, sampler)) = textures.get(i) {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: (1 + 2 * i) as u32,
+                    resource: wgpu::BindingResource::TextureView(view),
+                });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: (2 + 2 * i) as u32,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                });
+            } else {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: (1 + 2 * i) as u32,
+                    resource: wgpu::BindingResource::TextureView(&self.base.user_default_view),
+                });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: (2 + 2 * i) as u32,
+                    resource: wgpu::BindingResource::Sampler(&self.base.user_default_sampler),
+                });
+            }
+        }
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kani-render user shader bind group"),
+            layout: &self.base.user_layout,
+            entries: &entries,
+        })
     }
 
     /// Clears the CPU glyph cache and the shared glyph atlas. Existing atlas
@@ -2448,13 +2557,19 @@ impl Renderer {
         self.queue
             .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame_uniform));
 
+        let pass_frame_bgs: Vec<wgpu::BindGroup> = prepared
+            .passes
+            .iter()
+            .map(|pass| self.frame_bind_group_for(pass.viewport, [width, height]))
+            .collect();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kani-render frame encoder"),
             });
         let draw_calls: usize = prepared.passes.iter().map(|p| p.commands.len()).sum();
-        for pass_plan in &prepared.passes {
+        for (pass_index, pass_plan) in prepared.passes.iter().enumerate() {
+            let pass_frame_bg = &pass_frame_bgs[pass_index];
             let (target_view, clear) = match pass_plan.target {
                 PassTarget::Main => (view.clone(), self.clear_color),
                 PassTarget::Layer(id) => {
@@ -2496,13 +2611,13 @@ impl Renderer {
                 match command {
                     Command::Rects { offset, size, count } => {
                         pass.set_pipeline(&self.base.rect_pipeline);
-                        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                        pass.set_bind_group(0, pass_frame_bg, &[]);
                         pass.set_vertex_buffer(0, slice(*offset, *size));
                         pass.draw(0..4, 0..*count);
                     }
                     Command::Shapes { offset, size, count } => {
                         pass.set_pipeline(&self.base.shape_pipeline);
-                        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                        pass.set_bind_group(0, pass_frame_bg, &[]);
                         pass.set_vertex_buffer(0, slice(*offset, *size));
                         pass.draw(0..*count, 0..1);
                     }
@@ -2513,7 +2628,7 @@ impl Renderer {
                         bind_group,
                     } => {
                         pass.set_pipeline(&self.base.quad_pipeline);
-                        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                        pass.set_bind_group(0, pass_frame_bg, &[]);
                         pass.set_bind_group(1, bind_group, &[]);
                         pass.set_vertex_buffer(0, slice(*offset, *size));
                         pass.draw(0..4, 0..*count);
@@ -2626,6 +2741,14 @@ impl Renderer {
             buffer_bytes: 0,
             effect_layers: Vec::new(),
         };
+        self.frame_captures.clear();
+        self.capture_stack.clear();
+        let capture_jobs = collect_capture_jobs(resolved);
+        for (_, capture) in capture_jobs {
+            if !self.frame_captures.contains_key(&capture.key) {
+                self.render_capture_layer(&capture, &mut frame)?;
+            }
+        }
         let mut subtree_end = vec![resolved.len(); resolved.len()];
         let mut stack: Vec<usize> = Vec::new();
         for (index, node) in resolved.iter().enumerate() {
@@ -2653,6 +2776,7 @@ impl Renderer {
                 &mut builder,
                 &mut frame,
                 1.0,
+                [0.0, 0.0],
             )?;
             index = end;
         }
@@ -2665,6 +2789,7 @@ impl Renderer {
         frame.buffer_bytes += builder.buffer_bytes;
         frame.passes.push(PassPlan {
             target: PassTarget::Main,
+            viewport: [width, height],
             commands: builder.commands,
             vertex_data: builder.vertex_data,
             vertex_base: 0,
@@ -2684,11 +2809,43 @@ impl Renderer {
         builder: &mut PassBuilder,
         frame: &mut PreparedFrame,
         opacity_scale: f32,
+        origin: [f32; 2],
     ) -> Result<(), RenderError> {
         let r = &resolved[index];
         let has_children = end > index + 1;
         let local_opacity = r.local_opacity.clamp(0.0, 1.0);
         let own_rounded_clip = r.own_rounded_clip && r.clip_radius > 0.5 && r.clip.is_some();
+        // A captured ShaderEffectSource displays its offscreen capture instead
+        // of the source subtree (the subtree remains in the scene for scene
+        // introspection/compatibility).
+        if let Some(capture) = r.capture {
+            if let Some(&layer) = self.frame_captures.get(&capture.key) {
+                let effective = (r.opacity * opacity_scale).clamp(0.0, 1.0);
+                let quad = QuadInstance {
+                    matrix: r.transform.linear(),
+                    translation: [
+                        r.transform.tx - origin[0],
+                        r.transform.ty - origin[1],
+                    ],
+                    size: [r.size[0], r.size[1]],
+                    color: [1.0, 1.0, 1.0, effective],
+                    clip: encode_clip_offset(r, origin),
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    flags: [0.0, 1.0, 1.0, 1.0],
+                };
+                let bg = self.layer_bind_group(layer)?;
+                push_quad(
+                    &mut builder.pending,
+                    &mut builder.commands,
+                    &mut builder.buffer_bytes,
+                    &mut builder.vertex_data,
+                    &format!("capture:{}", capture.key),
+                    &bg,
+                    quad,
+                );
+                return Ok(());
+            }
+        }
         if r.effect.is_some() || r.mask.is_some() {
             let effect = r.effect.copied().unwrap_or_default();
             return self.emit_effect_node(
@@ -2702,6 +2859,7 @@ impl Renderer {
                 builder,
                 frame,
                 opacity_scale,
+                origin,
             );
         }
         // An item with children and opacity < 1 must be composited as an
@@ -2725,6 +2883,7 @@ impl Renderer {
                 height,
                 &mut content_builder,
                 content_scale,
+                origin,
             )?;
             let mut child = index + 1;
             while child < end {
@@ -2739,6 +2898,7 @@ impl Renderer {
                     &mut content_builder,
                     frame,
                     content_scale,
+                    origin,
                 )?;
                 child = child_end;
             }
@@ -2751,6 +2911,7 @@ impl Renderer {
             frame.buffer_bytes += content_builder.buffer_bytes;
             frame.passes.push(PassPlan {
                 target: PassTarget::Layer(content_id.0),
+                viewport: [width, height],
                 commands: content_builder.commands,
                 vertex_data: content_builder.vertex_data,
                 vertex_base: 0,
@@ -2770,20 +2931,21 @@ impl Renderer {
                     resolved[index].clip_radius,
                     width,
                     height,
+                    origin,
                 )?;
             }
             self.push_layer_quad(
                 resolved,
                 index,
                 final_id,
-                width,
-                height,
+                RectF { x: origin[0], y: origin[1], width: width as f32, height: height as f32 },
+                origin,
                 output_alpha,
                 builder,
             )?;
             return Ok(());
         }
-        self.emit_paint(resolved, index, width, height, builder, opacity_scale)?;
+        self.emit_paint(resolved, index, width, height, builder, opacity_scale, origin)?;
         let mut child = index + 1;
         while child < end {
             let child_end = subtree_end[child];
@@ -2797,10 +2959,140 @@ impl Renderer {
                 builder,
                 frame,
                 opacity_scale,
+                origin,
             )?;
             child = child_end;
         }
         Ok(())
+    }
+
+    fn render_capture_layer(
+        &mut self,
+        capture: &CaptureDef,
+        frame: &mut PreparedFrame,
+    ) -> Result<(), RenderError> {
+        if self.capture_stack.contains(&capture.key) {
+            if self.diagnostics.len() < 64 {
+                self.diagnostics.push(format!(
+                    "ShaderEffectSource '{}' recursive capture cycle ignored",
+                    capture.key
+                ));
+            }
+            return Ok(());
+        }
+        if self.frame_captures.contains_key(&capture.key) {
+            return Ok(());
+        }
+        let w = capture
+            .texture_size[0]
+            .clamp(1, self.max_layer_dimension.max(1));
+        let h = capture
+            .texture_size[1]
+            .clamp(1, self.max_layer_dimension.max(1));
+        let layer = self.acquire_offscreen_layer(w, h)?;
+        frame.effect_layers.push(layer);
+        self.frame_captures.insert(capture.key.clone(), layer);
+        self.capture_stack.push(capture.key.clone());
+        let resolved = capture.scene.resolve();
+        let nested = collect_capture_jobs(&resolved);
+        for (_, child) in nested {
+            if child.key == capture.key || self.capture_stack.contains(&child.key) {
+                if self.diagnostics.len() < 64 {
+                    self.diagnostics.push(format!(
+                        "ShaderEffectSource '{}' recursive capture cycle ignored",
+                        child.key
+                    ));
+                }
+                continue;
+            }
+            if !self.frame_captures.contains_key(&child.key) {
+                self.render_capture_layer(&child, frame)?;
+            }
+        }
+        let ends = compute_subtree_ends(&resolved);
+        let mut builder = PassBuilder::new();
+        let mut index = 0usize;
+        while index < resolved.len() {
+            let node_end = ends[index];
+            self.emit_node(
+                &resolved,
+                &ends,
+                index,
+                node_end,
+                w,
+                h,
+                &mut builder,
+                frame,
+                1.0,
+                [0.0, 0.0],
+            )?;
+            index = node_end;
+        }
+        flush_pending(
+            &mut builder.pending,
+            &mut builder.commands,
+            &mut builder.buffer_bytes,
+            &mut builder.vertex_data,
+        );
+        frame.buffer_bytes += builder.buffer_bytes;
+        frame.passes.push(PassPlan {
+            target: PassTarget::Layer(layer.0),
+            viewport: [w, h],
+            commands: builder.commands,
+            vertex_data: builder.vertex_data,
+            vertex_base: 0,
+        });
+        self.capture_stack.pop();
+        Ok(())
+    }
+
+    /// Renders an auxiliary effect scene (foreground/mask/displacement) into a
+    /// region-sized layer using the same world coordinate origin as the effect.
+    fn render_aux_scene(
+        &mut self,
+        scene: &Scene,
+        region: RectF,
+        frame: &mut PreparedFrame,
+    ) -> Result<LayerId, RenderError> {
+        let w = (region.width.round() as u32).max(1);
+        let h = (region.height.round() as u32).max(1);
+        let layer = self.acquire_offscreen_layer(w, h)?;
+        frame.effect_layers.push(layer);
+        let resolved = scene.resolve();
+        let ends = compute_subtree_ends(&resolved);
+        let mut builder = PassBuilder::new();
+        let mut index = 0usize;
+        while index < resolved.len() {
+            let node_end = ends[index];
+            self.emit_node(
+                &resolved,
+                &ends,
+                index,
+                node_end,
+                w,
+                h,
+                &mut builder,
+                frame,
+                1.0,
+                [region.x, region.y],
+            )?;
+            index = node_end;
+        }
+        flush_pending(
+            &mut builder.pending,
+            &mut builder.commands,
+            &mut builder.buffer_bytes,
+            &mut builder.vertex_data,
+        );
+        frame.buffer_bytes += builder.buffer_bytes;
+        frame.passes.push(PassPlan {
+            target: PassTarget::Layer(layer.0),
+            viewport: [w, h],
+            commands: builder.commands,
+            vertex_data: builder.vertex_data,
+            vertex_base: 0,
+        });
+        Ok(layer)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2810,29 +3102,52 @@ impl Renderer {
         subtree_end: &[usize],
         index: usize,
         end: usize,
-        width: u32,
-        height: u32,
+        target_width: u32,
+        target_height: u32,
         effect: &Effect,
         main_builder: &mut PassBuilder,
         frame: &mut PreparedFrame,
         opacity_scale: f32,
+        parent_origin: [f32; 2],
     ) -> Result<(), RenderError> {
-        let local_opacity = resolved[index].local_opacity.clamp(0.0, 1.0);
+        let r = &resolved[index];
+        let params = r
+            .effect_params
+            .cloned()
+            .unwrap_or_else(EffectParams::default);
+        let region = compute_effect_region(
+            resolved,
+            index,
+            end,
+            effect,
+            &params,
+            target_width,
+            target_height,
+            parent_origin,
+        );
+        if region.is_empty() {
+            return Ok(());
+        }
+        let rw = (region.width.round() as u32).max(1);
+        let rh = (region.height.round() as u32).max(1);
+        let origin = [region.x, region.y];
+        let local_opacity = r.local_opacity.clamp(0.0, 1.0);
         let (content_scale, output_alpha) = if local_opacity < 0.999 {
             (opacity_scale / local_opacity.max(1e-5), local_opacity)
         } else {
             (opacity_scale, 1.0)
         };
-        let content_id = self.acquire_offscreen_layer(width, height)?;
+        let content_id = self.acquire_offscreen_layer(rw, rh)?;
         frame.effect_layers.push(content_id);
         let mut content_builder = PassBuilder::new();
         self.emit_paint(
             resolved,
             index,
-            width,
-            height,
+            rw,
+            rh,
             &mut content_builder,
             content_scale,
+            origin,
         )?;
         let mut child = index + 1;
         while child < end {
@@ -2842,23 +3157,25 @@ impl Renderer {
                 subtree_end,
                 child,
                 child_end,
-                width,
-                height,
+                rw,
+                rh,
                 &mut content_builder,
                 frame,
                 content_scale,
+                origin,
             )?;
             child = child_end;
         }
         flush_pending(
-                &mut content_builder.pending,
-                &mut content_builder.commands,
-                &mut content_builder.buffer_bytes,
-                &mut content_builder.vertex_data,
-            );
+            &mut content_builder.pending,
+            &mut content_builder.commands,
+            &mut content_builder.buffer_bytes,
+            &mut content_builder.vertex_data,
+        );
         frame.buffer_bytes += content_builder.buffer_bytes;
         frame.passes.push(PassPlan {
             target: PassTarget::Layer(content_id.0),
+            viewport: [rw, rh],
             commands: content_builder.commands,
             vertex_data: content_builder.vertex_data,
             vertex_base: 0,
@@ -2868,55 +3185,22 @@ impl Renderer {
         // Render an attached alpha mask scene and apply it to the content
         // before blur/shadow/color adjustments so effects derive from the
         // masked silhouette (Qt MultiEffect semantics).
-        if let Some(mask_def) = resolved[index].mask {
+        if let Some(mask_def) = r.mask {
             let mask_invert = mask_def.invert;
-            let mask_layer = self.acquire_offscreen_layer(width, height)?;
-            frame.effect_layers.push(mask_layer);
-            let mask_resolved = mask_def.scene.resolve();
-            let mask_ends = compute_subtree_ends(&mask_resolved);
-            let mut mask_builder = PassBuilder::new();
-            let mut mask_index = 0usize;
-            while mask_index < mask_resolved.len() {
-                let mask_end = mask_ends[mask_index];
-                self.emit_node(
-                    &mask_resolved,
-                    &mask_ends,
-                    mask_index,
-                    mask_end,
-                    width,
-                    height,
-                    &mut mask_builder,
-                    frame,
-                    1.0,
-                )?;
-                mask_index = mask_end;
-            }
-            flush_pending(
-                &mut mask_builder.pending,
-                &mut mask_builder.commands,
-                &mut mask_builder.buffer_bytes,
-                &mut mask_builder.vertex_data,
-            );
-            frame.buffer_bytes += mask_builder.buffer_bytes;
-            frame.passes.push(PassPlan {
-                target: PassTarget::Layer(mask_layer.0),
-                commands: mask_builder.commands,
-                vertex_data: mask_builder.vertex_data,
-                vertex_base: 0,
-            });
-            let masked_layer = self.acquire_offscreen_layer(width, height)?;
+            let mask_layer = self.render_aux_scene(&mask_def.scene, region, frame)?;
+            let masked_layer = self.acquire_offscreen_layer(rw, rh)?;
             frame.effect_layers.push(masked_layer);
             let content_bg = self.layer_bind_group(current_id)?;
             let mask_bg = self.layer_bind_group(mask_layer)?;
             let params = CompositeParams {
-                adjust: [0.0, 0.0, 1.0, 0.0],
-                colorization: [1.0, 1.0, 1.0, 1.0],
                 flags: [0.0, 1.0, if mask_invert { 1.0 } else { 0.0 }, 0.0],
+                ..Default::default()
             };
             let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&params));
             frame.buffer_bytes += std::mem::size_of::<CompositeParams>() as u64;
             frame.passes.push(PassPlan {
                 target: PassTarget::Layer(masked_layer.0),
+                viewport: [rw, rh],
                 commands: vec![Command::Overlay {
                     pipeline: self.base.composite_pipeline.clone(),
                     bind_groups: vec![uniform_bg, content_bg.clone(), content_bg.clone(), mask_bg],
@@ -2927,21 +3211,53 @@ impl Renderer {
             current_id = masked_layer;
         }
         let blur_radius = effect.blur_radius_px();
-        if blur_radius > 0.05 {
-            let scratch_id = self.acquire_offscreen_layer(width, height)?;
-            frame.effect_layers.push(scratch_id);
-            self.push_blur_pass(
-                frame,
-                current_id,
-                scratch_id,
-                [blur_radius / 8.0 / width as f32, 0.0, 0.0, 0.0],
-            )?;
-            self.push_blur_pass(
-                frame,
-                scratch_id,
-                current_id,
-                [0.0, blur_radius / 8.0 / height as f32, 0.0, 0.0],
-            )?;
+        match params.blur_mode {
+            BlurMode::Isotropic if blur_radius > 0.05 => {
+                let scratch_id = self.acquire_offscreen_layer(rw, rh)?;
+                frame.effect_layers.push(scratch_id);
+                self.push_blur_pass(
+                    frame,
+                    current_id,
+                    scratch_id,
+                    [blur_radius / 8.0 / rw as f32, 0.0, 0.0, 0.0],
+                )?;
+                self.push_blur_pass(
+                    frame,
+                    scratch_id,
+                    current_id,
+                    [0.0, blur_radius / 8.0 / rh as f32, 0.0, 0.0],
+                )?;
+            }
+            BlurMode::Directional if blur_radius > 0.05 => {
+                let scratch_id = self.acquire_offscreen_layer(rw, rh)?;
+                frame.effect_layers.push(scratch_id);
+                let dx = params.direction_angle.cos();
+                let dy = params.direction_angle.sin();
+                self.push_blur_pass(
+                    frame,
+                    current_id,
+                    scratch_id,
+                    [
+                        dx * blur_radius / 8.0 / rw as f32,
+                        dy * blur_radius / 8.0 / rh as f32,
+                        0.0,
+                        0.0,
+                    ],
+                )?;
+                current_id = scratch_id;
+            }
+            BlurMode::Zoom | BlurMode::Radial | BlurMode::Masked => {
+                // Computed through the composite pipeline below as an
+                // advanced op (7/8/9). Nothing to do here.
+            }
+            _ => {}
+        }
+
+        let mut aux_layer: Option<LayerId> = None;
+        if let Some(aux) = &params.aux_scene {
+            if matches!(params.op, 1 | 2 | 6 | 9) {
+                aux_layer = Some(self.render_aux_scene(aux, region, frame)?);
+            }
         }
 
         let mut shadow_id: Option<LayerId> = None;
@@ -2949,22 +3265,24 @@ impl Renderer {
             && effect.shadow_opacity > 0.0
             && effect.shadow_color.a > 0.0;
         if shadow_active {
-            let shadow_layer = self.acquire_offscreen_layer(width, height)?;
+            let shadow_layer = self.acquire_offscreen_layer(rw, rh)?;
             frame.effect_layers.push(shadow_layer);
             let input_bg = self.layer_bind_group(current_id)?;
-            let params = ShadowParams {
+            let shadow_params = ShadowParams {
                 offset_opacity: [
-                    effect.shadow_offset[0] / width as f32,
-                    effect.shadow_offset[1] / height as f32,
+                    effect.shadow_offset[0] / rw as f32,
+                    effect.shadow_offset[1] / rh as f32,
                     effect.shadow_opacity,
                     0.0,
                 ],
                 color: effect.shadow_color.to_array(),
             };
-            let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&params));
+            let uniform_bg = self
+                .effect_uniform_bind_group(bytemuck::bytes_of(&shadow_params));
             frame.buffer_bytes += std::mem::size_of::<ShadowParams>() as u64;
             frame.passes.push(PassPlan {
                 target: PassTarget::Layer(shadow_layer.0),
+                viewport: [rw, rh],
                 commands: vec![Command::Overlay {
                     pipeline: self.base.shadow_pipeline.clone(),
                     bind_groups: vec![uniform_bg, input_bg],
@@ -2974,36 +3292,111 @@ impl Renderer {
             });
             let shadow_radius = effect.shadow_blur_radius_px();
             if shadow_radius > 0.05 {
-                let scratch_id = self.acquire_offscreen_layer(width, height)?;
+                let scratch_id = self.acquire_offscreen_layer(rw, rh)?;
                 frame.effect_layers.push(scratch_id);
                 self.push_blur_pass(
                     frame,
                     shadow_layer,
                     scratch_id,
-                    [shadow_radius / 8.0 / width as f32, 0.0, 0.0, 0.0],
+                    [shadow_radius / 8.0 / rw as f32, 0.0, 0.0, 0.0],
                 )?;
                 self.push_blur_pass(
                     frame,
                     scratch_id,
                     shadow_layer,
-                    [0.0, shadow_radius / 8.0 / height as f32, 0.0, 0.0],
+                    [0.0, shadow_radius / 8.0 / rh as f32, 0.0, 0.0],
                 )?;
             }
             shadow_id = Some(shadow_layer);
         }
 
-        let needs_composite = shadow_id.is_some() || effect.has_color_adjustments();
+        // Advanced blur ops (zoom/radial/masked blur) produce a new content
+        // layer through the composite pipeline before shadow/color passes.
+        if matches!(params.op, 7 | 8 | 9) {
+            let blur_layer = self.acquire_offscreen_layer(rw, rh)?;
+            frame.effect_layers.push(blur_layer);
+            let content_bg = self.layer_bind_group(current_id)?;
+            let aux_bg = match aux_layer {
+                Some(id) => self.layer_bind_group(id)?,
+                None => content_bg.clone(),
+            };
+            let mut cp = CompositeParams::default();
+            cp.flags = [0.0, 0.0, 0.0, params.op as f32];
+            cp.misc[0] = params.gamma;
+            cp.misc2[0] = params.blend_mode as f32;
+            let zoom_px = params.zoom_length.max(if params.op == 7 {
+                blur_radius
+            } else {
+                0.0
+            });
+            cp.misc2[1] = if params.op == 7 {
+                zoom_px / rw.max(rh) as f32
+            } else {
+                0.0
+            };
+            let mask_radius = if params.op == 9 {
+                params.mask_blur_radius.max(blur_radius)
+            } else {
+                0.0
+            };
+            cp.misc2[2] = mask_radius / rw.max(rh) as f32;
+            cp.misc2[3] = if params.op == 8 {
+                params.radial_angle.to_radians()
+            } else {
+                0.0
+            };
+            cp.misc3[0] = params.zoom_offset[0] / rw as f32;
+            cp.misc3[1] = params.zoom_offset[1] / rh as f32;
+            let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&cp));
+            frame.buffer_bytes += std::mem::size_of::<CompositeParams>() as u64;
+            frame.passes.push(PassPlan {
+                target: PassTarget::Layer(blur_layer.0),
+                viewport: [rw, rh],
+                commands: vec![Command::Overlay {
+                    pipeline: self.base.composite_pipeline.clone(),
+                    bind_groups: vec![
+                        uniform_bg,
+                        content_bg.clone(),
+                        content_bg.clone(),
+                        aux_bg,
+                    ],
+                }],
+                vertex_data: Vec::new(),
+                vertex_base: 0,
+            });
+            current_id = blur_layer;
+        }
+
+        let op_kind = if matches!(params.op, 7 | 8 | 9) {
+            0u8
+        } else {
+            params.op
+        };
+        let needs_composite = shadow_id.is_some()
+            || effect.has_color_adjustments()
+            || params.is_advanced();
         let mut final_id = if needs_composite {
-            let final_layer = self.acquire_offscreen_layer(width, height)?;
+            let final_layer = self.acquire_offscreen_layer(rw, rh)?;
             frame.effect_layers.push(final_layer);
             let content_bg = self.layer_bind_group(current_id)?;
             let shadow_bg = if let Some(shadow_id) = shadow_id {
                 self.layer_bind_group(shadow_id)?
+            } else if let Some(aux_id) = aux_layer {
+                self.layer_bind_group(aux_id)?
             } else {
                 content_bg.clone()
             };
-            let mask_bg = content_bg.clone();
-            let params = CompositeParams {
+            let mask_bg = if let Some(aux_id) = aux_layer {
+                if op_kind == 9 || matches!(params.op, 1 | 2 | 6) {
+                    self.layer_bind_group(aux_id)?
+                } else {
+                    content_bg.clone()
+                }
+            } else {
+                content_bg.clone()
+            };
+            let perspective = params.perspective;
+            let cp = CompositeParams {
                 adjust: [
                     effect.brightness,
                     effect.contrast,
@@ -3011,12 +3404,43 @@ impl Renderer {
                     effect.colorization,
                 ],
                 colorization: effect.colorization_color.to_array(),
-                flags: [if shadow_id.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                flags: [
+                    if shadow_id.is_some() && op_kind == 0 { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                    op_kind as f32,
+                ],
+                levels: params.levels,
+                misc: [
+                    params.gamma,
+                    params.threshold,
+                    params.threshold_smoothness,
+                    params.displacement,
+                ],
+                misc2: [
+                    params.blend_mode as f32,
+                    params.magnifier_zoom.max(0.01),
+                    params.magnifier_radius / rw.max(rh) as f32,
+                    if op_kind == 6 {
+                        if aux_layer.is_some() { 1.0 } else { 0.0 }
+                    } else {
+                        params.radial_angle.to_radians()
+                    },
+                ],
+                misc3: [
+                    0.0,
+                    0.0,
+                    perspective[8],
+                    if params.perspective_grid { 1.0 } else { 0.0 },
+                ],
+                persp0: [perspective[0], perspective[1], perspective[2], perspective[3]],
+                persp1: [perspective[4], perspective[5], perspective[6], perspective[7]],
             };
-            let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&params));
+            let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&cp));
             frame.buffer_bytes += std::mem::size_of::<CompositeParams>() as u64;
             frame.passes.push(PassPlan {
                 target: PassTarget::Layer(final_layer.0),
+                viewport: [rw, rh],
                 commands: vec![Command::Overlay {
                     pipeline: self.base.composite_pipeline.clone(),
                     bind_groups: vec![uniform_bg, content_bg, shadow_bg, mask_bg],
@@ -3028,7 +3452,6 @@ impl Renderer {
         } else {
             current_id
         };
-        let r = &resolved[index];
         if r.own_rounded_clip && r.clip_radius > 0.5 {
             if let Some(clip) = r.clip {
                 final_id = self.apply_rounded_clip_mask(
@@ -3036,8 +3459,9 @@ impl Renderer {
                     final_id,
                     clip,
                     r.clip_radius,
-                    width,
-                    height,
+                    rw,
+                    rh,
+                    origin,
                 )?;
             }
         }
@@ -3045,27 +3469,29 @@ impl Renderer {
             resolved,
             index,
             final_id,
-            width,
-            height,
+            region,
+            parent_origin,
             output_alpha,
             main_builder,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_rounded_clip_mask(
         &mut self,
         frame: &mut PreparedFrame,
         content_id: LayerId,
-        clip: crate::scene::RectF,
+        clip: RectF,
         radius: f32,
         width: u32,
         height: u32,
+        origin: [f32; 2],
     ) -> Result<LayerId, RenderError> {
         let mask_layer = self.acquire_offscreen_layer(width, height)?;
         frame.effect_layers.push(mask_layer);
         let mask_instance = RectInstance {
             matrix: [1.0, 0.0, 0.0, 1.0],
-            translation: [clip.x, clip.y],
+            translation: [clip.x - origin[0], clip.y - origin[1]],
             size: [clip.width.max(0.0), clip.height.max(0.0)],
             color: [1.0, 1.0, 1.0, 1.0],
             clip: [-1.0, -1.0, width as f32 + 2.0, height as f32 + 2.0],
@@ -3079,14 +3505,15 @@ impl Renderer {
         let mut mask_builder = PassBuilder::new();
         mask_builder.pending = Pending::Rects(vec![mask_instance]);
         flush_pending(
-                &mut mask_builder.pending,
-                &mut mask_builder.commands,
-                &mut mask_builder.buffer_bytes,
-                &mut mask_builder.vertex_data,
-            );
+            &mut mask_builder.pending,
+            &mut mask_builder.commands,
+            &mut mask_builder.buffer_bytes,
+            &mut mask_builder.vertex_data,
+        );
         frame.buffer_bytes += mask_builder.buffer_bytes;
         frame.passes.push(PassPlan {
             target: PassTarget::Layer(mask_layer.0),
+            viewport: [width, height],
             commands: mask_builder.commands,
             vertex_data: mask_builder.vertex_data,
             vertex_base: 0,
@@ -3096,14 +3523,14 @@ impl Renderer {
         let content_bg = self.layer_bind_group(content_id)?;
         let mask_bg = self.layer_bind_group(mask_layer)?;
         let params = CompositeParams {
-            adjust: [0.0, 0.0, 1.0, 0.0],
-            colorization: [1.0, 1.0, 1.0, 1.0],
             flags: [0.0, 1.0, 0.0, 0.0],
+            ..Default::default()
         };
         let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&params));
         frame.buffer_bytes += std::mem::size_of::<CompositeParams>() as u64;
         frame.passes.push(PassPlan {
             target: PassTarget::Layer(masked_layer.0),
+            viewport: [width, height],
             commands: vec![Command::Overlay {
                 pipeline: self.base.composite_pipeline.clone(),
                 bind_groups: vec![uniform_bg, content_bg.clone(), content_bg, mask_bg],
@@ -3114,13 +3541,14 @@ impl Renderer {
         Ok(masked_layer)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_layer_quad(
         &mut self,
         resolved: &[ResolvedNode<'_>],
         index: usize,
         layer: LayerId,
-        width: u32,
-        height: u32,
+        region: RectF,
+        origin: [f32; 2],
         opacity: f32,
         builder: &mut PassBuilder,
     ) -> Result<(), RenderError> {
@@ -3128,18 +3556,18 @@ impl Renderer {
         let r = &resolved[index];
         let quad = QuadInstance {
             matrix: [1.0, 0.0, 0.0, 1.0],
-            translation: [0.0, 0.0],
-            size: [width as f32, height as f32],
+            translation: [region.x - origin[0], region.y - origin[1]],
+            size: [region.width.max(1.0), region.height.max(1.0)],
             color: [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)],
-            clip: encode_clip(r),
+            clip: encode_clip_offset(r, origin),
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             flags: [0.0, 1.0, 1.0, 1.0],
         };
         push_quad(
-                            &mut builder.pending,
-                            &mut builder.commands,
-                            &mut builder.buffer_bytes,
-                            &mut builder.vertex_data,
+            &mut builder.pending,
+            &mut builder.commands,
+            &mut builder.buffer_bytes,
+            &mut builder.vertex_data,
             &format!("layer:{}", layer.0),
             &final_bg,
             quad,
@@ -3162,11 +3590,17 @@ impl Renderer {
         step: [f32; 4],
     ) -> Result<(), RenderError> {
         let input_bg = self.layer_bind_group(input)?;
+        let viewport = self
+            .layers_active
+            .get(&target.0)
+            .map(|layer| [layer.width, layer.height])
+            .unwrap_or([1, 1]);
         let params = BlurParams { step };
         let uniform_bg = self.effect_uniform_bind_group(bytemuck::bytes_of(&params));
         frame.buffer_bytes += std::mem::size_of::<BlurParams>() as u64;
         frame.passes.push(PassPlan {
             target: PassTarget::Layer(target.0),
+            viewport,
             commands: vec![Command::Overlay {
                 pipeline: self.base.blur_pipeline.clone(),
                 bind_groups: vec![uniform_bg, input_bg],
@@ -3185,10 +3619,15 @@ impl Renderer {
         height: u32,
         builder: &mut PassBuilder,
         opacity_scale: f32,
+        origin: [f32; 2],
     ) -> Result<(), RenderError> {
         let r = &resolved[index];
-        let clip = encode_clip(r);
+        let clip = encode_clip_offset(r, origin);
         let effective_opacity = (r.opacity * opacity_scale).clamp(0.0, 1.0);
+        let world_point = |p: [f32; 2]| -> [f32; 2] {
+            let w = r.transform.transform_point(p);
+            [w[0] - origin[0], w[1] - origin[1]]
+        };
         let atlas_bg = self.shared_atlas_bind_group();
         match r.kind {
             NodeKind::Group => {}
@@ -3198,7 +3637,7 @@ impl Renderer {
                 border,
                 gradient,
             } => {
-                let instance = build_rect_instance(
+                let mut instance = build_rect_instance(
                     r,
                     *color,
                     *radius,
@@ -3207,6 +3646,8 @@ impl Renderer {
                     clip,
                     effective_opacity,
                 );
+                instance.translation[0] -= origin[0];
+                instance.translation[1] -= origin[1];
                 match &mut builder.pending {
                     Pending::Rects(v) => v.push(instance),
                     _ => {
@@ -3329,7 +3770,7 @@ impl Renderer {
                         let local_y = g.y + offset_y - bitmap.top as f32;
                         let quad = QuadInstance {
                             matrix: r.transform.linear(),
-                            translation: r.transform.transform_point([local_x, local_y]),
+                            translation: world_point([local_x, local_y]),
                             size: [bitmap.width as f32, bitmap.height as f32],
                             color: [1.0, 1.0, 1.0, effective_opacity],
                             clip,
@@ -3393,7 +3834,7 @@ impl Renderer {
                         let local_y = g.y + offset_y - bitmap.top as f32;
                         let quad = QuadInstance {
                             matrix: r.transform.linear(),
-                            translation: r.transform.transform_point([local_x, local_y]),
+                            translation: world_point([local_x, local_y]),
                             size: [bitmap.width as f32, bitmap.height as f32],
                             color: text_color,
                             clip,
@@ -3413,7 +3854,7 @@ impl Renderer {
                     if g.underline {
                         let thickness = (size * 0.06).max(1.0);
                         let underline_y = g.y + offset_y + size * 0.12;
-                        let world = r.transform.transform_point([base_x, underline_y]);
+                        let world = world_point([base_x, underline_y]);
                         underlines.push(RectInstance {
                             matrix: r.transform.linear(),
                             translation: world,
@@ -3457,7 +3898,7 @@ impl Renderer {
                 };
                 let quad = QuadInstance {
                     matrix: r.transform.linear(),
-                    translation: r.transform.transform_point([dx, dy]),
+                    translation: world_point([dx, dy]),
                     size: [dw, dh],
                     color: [1.0, 1.0, 1.0, effective_opacity],
                     clip,
@@ -3495,7 +3936,7 @@ impl Renderer {
                 };
                 let quad = QuadInstance {
                     matrix: r.transform.linear(),
-                    translation: r.transform.transform_point([dx, dy]),
+                    translation: world_point([dx, dy]),
                     size: [dw, dh],
                     color: [1.0, 1.0, 1.0, effective_opacity],
                     clip,
@@ -3517,7 +3958,7 @@ impl Renderer {
                 for path in paths {
                     let local = tessellate(path, effective_opacity);
                     for TriVertex { position, color } in local {
-                        let world = r.transform.transform_point(position);
+                        let world = world_point(position);
                         vertices.push(ShapeVertexGpu {
                             position: world,
                             color,
@@ -3558,17 +3999,17 @@ impl Renderer {
                     return Ok(());
                 };
                 flush_pending(
-                &mut builder.pending,
-                &mut builder.commands,
-                &mut builder.buffer_bytes,
-                &mut builder.vertex_data,
-            );
+                    &mut builder.pending,
+                    &mut builder.commands,
+                    &mut builder.buffer_bytes,
+                    &mut builder.vertex_data,
+                );
                 let mut params = [[0.0f32; 4]; MAX_USER_UNIFORM_VECTORS];
                 let max = MAX_USER_UNIFORMS.min(uniforms.len());
                 for (i, value) in uniforms[..max].iter().enumerate() {
                     params[i / 4][i % 4] = *value;
                 }
-                let translation = [r.transform.tx, r.transform.ty];
+                let translation = [r.transform.tx - origin[0], r.transform.ty - origin[1]];
                 let u = UserUniforms {
                     transform: r.transform.linear(),
                     translation_size: [
@@ -3581,8 +4022,42 @@ impl Renderer {
                     clip,
                     params,
                 };
+                let mut textures: Vec<(wgpu::TextureView, wgpu::Sampler)> = Vec::new();
+                for binding in r.shader_textures.iter().take(MAX_USER_TEXTURES) {
+                    match &binding.source {
+                        ShaderTextureSource::Capture(capture) => {
+                            if let Some(&layer) = self.frame_captures.get(&capture.key) {
+                                let view = self.layer_view(layer)?;
+                                textures.push((view, self.base.sampler.clone()));
+                            } else {
+                                textures.push((
+                                    self.base.user_default_view.clone(),
+                                    self.base.user_default_sampler.clone(),
+                                ));
+                            }
+                        }
+                        ShaderTextureSource::Image(source) => {
+                            if let Some((key, _, _, _)) = self.ensure_image_texture(source) {
+                                if let Some(tex) = self.textures.get(&key) {
+                                    textures.push((tex.view.clone(), self.base.sampler.clone()));
+                                } else {
+                                    textures.push((
+                                        self.base.user_default_view.clone(),
+                                        self.base.user_default_sampler.clone(),
+                                    ));
+                                }
+                            } else {
+                                textures.push((
+                                    self.base.user_default_view.clone(),
+                                    self.base.user_default_sampler.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
                 builder.buffer_bytes += std::mem::size_of::<UserUniforms>() as u64;
-                let bind_group = self.user_uniform_bind_group(bytemuck::bytes_of(&u));
+                let bind_group =
+                    self.user_uniform_bind_group(bytemuck::bytes_of(&u), &textures);
                 builder.commands.push(Command::User {
                     pipeline,
                     bind_group,
@@ -3976,6 +4451,146 @@ impl Renderer {
         buffer.unmap();
         Ok(out)
     }
+}
+
+fn collect_capture_jobs(resolved: &[ResolvedNode<'_>]) -> Vec<(String, CaptureDef)> {
+    let mut out = Vec::new();
+    for node in resolved {
+        if let Some(capture) = node.capture {
+            out.push((capture.key.clone(), capture.clone()));
+        }
+        for binding in node.shader_textures {
+            if let ShaderTextureSource::Capture(capture) = &binding.source {
+                out.push((capture.key.clone(), (**capture).clone()));
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_effect_region(
+    resolved: &[ResolvedNode<'_>],
+    index: usize,
+    end: usize,
+    effect: &Effect,
+    params: &EffectParams,
+    target_width: u32,
+    target_height: u32,
+    origin: [f32; 2],
+) -> RectF {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for node in &resolved[index..end] {
+        let bounds = node.world_bounds();
+        if bounds.width <= 0.0 && bounds.height <= 0.0 {
+            continue;
+        }
+        min_x = min_x.min(bounds.x);
+        min_y = min_y.min(bounds.y);
+        max_x = max_x.max(bounds.right());
+        max_y = max_y.max(bounds.bottom());
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        let bounds = resolved[index].world_bounds();
+        min_x = bounds.x;
+        min_y = bounds.y;
+        max_x = bounds.right();
+        max_y = bounds.bottom();
+    }
+    if let Some(rect) = params.padding_rect {
+        let p = resolved[index]
+            .transform
+            .transform_rect(rect[0], rect[1], rect[2], rect[3]);
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.right());
+        max_y = max_y.max(p.bottom());
+    }
+    if params.auto_padding {
+        let blur_radius = match params.blur_mode {
+            BlurMode::Masked => params.mask_blur_radius.max(effect.blur_radius_px()),
+            BlurMode::Zoom => effect
+                .blur_radius_px()
+                .max(params.zoom_length.max(0.0)),
+            _ => effect.blur_radius_px(),
+        };
+        let pad = if blur_radius > 0.0 {
+            (blur_radius * 1.25).ceil() + 1.0
+        } else {
+            0.0
+        };
+        min_x -= pad;
+        min_y -= pad;
+        max_x += pad;
+        max_y += pad;
+        if effect.shadow_enabled {
+            let srad = effect.shadow_blur_radius_px();
+            let spad = if srad > 0.0 { (srad * 1.25).ceil() + 1.0 } else { 0.0 };
+            let dx = effect.shadow_offset[0];
+            let dy = effect.shadow_offset[1];
+            let left = (-dx + spad).max(0.0);
+            let right = (dx + spad).max(0.0);
+            let top = (-dy + spad).max(0.0);
+            let bottom = (dy + spad).max(0.0);
+            min_x -= left;
+            max_x += right;
+            min_y -= top;
+            max_y += bottom;
+        }
+        if params.displacement.abs() > 1e-4 {
+            let d = params.displacement.abs() * 0.5 * (max_x - min_x).min(max_y - min_y);
+            min_x -= d;
+            min_y -= d;
+            max_x += d;
+            max_y += d;
+        }
+    }
+    let target = RectF {
+        x: origin[0],
+        y: origin[1],
+        width: target_width as f32,
+        height: target_height as f32,
+    };
+    let mut region = RectF {
+        x: min_x.floor(),
+        y: min_y.floor(),
+        width: (max_x.ceil() - min_x.floor()).max(1.0),
+        height: (max_y.ceil() - min_y.floor()).max(1.0),
+    };
+    // Clamp to the parent render target; if the effect is entirely outside
+    // keep a 1x1 degenerate region clamped so pass targets stay valid.
+    let cx0 = region.x.max(target.x);
+    let cy0 = region.y.max(target.y);
+    let cx1 = region.right().min(target.right());
+    let cy1 = region.bottom().min(target.bottom());
+    region = RectF {
+        x: cx0,
+        y: cy0,
+        width: (cx1 - cx0).max(0.0),
+        height: (cy1 - cy0).max(0.0),
+    };
+    if region.width < 1.0 || region.height < 1.0 {
+        let base = resolved[index].world_bounds();
+        let x = base.x.max(target.x).min((target.right() - 1.0).max(target.x)).floor();
+        let y = base.y.max(target.y).min((target.bottom() - 1.0).max(target.y)).floor();
+        return RectF {
+            x,
+            y,
+            width: 1.0,
+            height: 1.0,
+        };
+    }
+    region
+}
+
+fn encode_clip_offset(r: &ResolvedNode<'_>, origin: [f32; 2]) -> [f32; 4] {
+    let mut clip = encode_clip(r);
+    clip[0] -= origin[0];
+    clip[1] -= origin[1];
+    clip
 }
 
 fn compute_subtree_ends(resolved: &[ResolvedNode<'_>]) -> Vec<usize> {

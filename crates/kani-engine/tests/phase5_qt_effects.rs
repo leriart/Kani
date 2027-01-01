@@ -55,13 +55,21 @@ fn graphical_effects_map_to_offscreen_effects_and_report_unsupported() {
     );
     assert!(resolved.iter().any(|node| matches!(node.kind, NodeKind::Text { .. })));
 
+    // Blend and GammaAdjust now map to real renderer operations instead of
+    // diagnostics; verify their advanced parameter metadata is present.
+    let advanced: Vec<_> = resolved
+        .iter()
+        .filter_map(|node| node.effect_params)
+        .collect();
+    assert!(advanced.iter().any(|params| params.op == 1 && params.blend_mode == 2));
+    assert!(advanced.iter().any(|params| (params.gamma - 2.2).abs() < 1e-4));
     let diagnostics = document.diagnostics();
     assert!(
-        diagnostics.iter().any(|message| message.contains("Blend")),
+        !diagnostics.iter().any(|message| message.contains("Blend")),
         "{diagnostics:?}"
     );
     assert!(
-        diagnostics.iter().any(|message| message.contains("GammaAdjust")),
+        !diagnostics.iter().any(|message| message.contains("GammaAdjust")),
         "{diagnostics:?}"
     );
 }

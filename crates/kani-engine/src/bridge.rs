@@ -17,11 +17,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use kani_render::{
-    looks_like_glsl, translate_glsl_fragment, validate_user_shader, Border, ClipRect, Color,
-    Effect, GlslUniform, GlslUniformKind, Gradient, GradientStop, HorizontalAlignment, ImageData,
-    ImageFit, ImageSource, LineCap, LineJoin, MaskDef, NodeId, NodeKind, PathCommand, RectF, Scene,
-    ShapePath, Stroke, TextElideMode, TextStyle, TextWrapMode, VerticalAlignment,
+    looks_like_glsl, translate_glsl_fragment, validate_user_shader, BlurMode, Border, CaptureDef,
+    ClipRect, Color, Effect, EffectParams, GlslUniform, GlslUniformKind, Gradient, GradientStop,
+    HorizontalAlignment, ImageData, ImageFit, ImageSource, LineCap, LineJoin, MaskDef, NodeId,
+    NodeKind, PathCommand, RectF, Scene, ShaderTextureBinding, ShaderTextureSource, ShapePath,
+    Stroke, TextElideMode, TextStyle, TextWrapMode, VerticalAlignment,
 };
+use std::sync::{Mutex, OnceLock};
 use qml_runtime::{BuiltinKind, Engine, LoadError, ObjectId, QmlValue};
 use qml_syntax::PropertyKind;
 
@@ -292,6 +294,12 @@ pub fn is_window_type(type_name: &str) -> bool {
     )
 }
 
+fn frozen_capture_cache() -> &'static Mutex<HashMap<(usize, u64), (u64, Scene, [u32; 2])>> {
+    static CACHE: OnceLock<Mutex<HashMap<(usize, u64), (u64, Scene, [u32; 2])>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 struct SceneBuilder<'a> {
     engine: &'a Engine,
     base_dir: Option<&'a Path>,
@@ -306,6 +314,8 @@ struct SceneBuilder<'a> {
     /// Allows pushing one of `hidden_sources` while cloning it under its
     /// ShaderEffectSource wrapper.
     allow_hidden: bool,
+    /// Sampler textures discovered while reading the current ShaderEffect.
+    pending_shader_textures: Vec<ShaderTextureBinding>,
 }
 
 impl<'a> SceneBuilder<'a> {
@@ -352,6 +362,7 @@ impl<'a> SceneBuilder<'a> {
             exclude_windows,
             hidden_sources,
             allow_hidden: false,
+            pending_shader_textures: Vec::new(),
         }
     }
 
@@ -474,18 +485,44 @@ impl<'a> SceneBuilder<'a> {
             return Some(self.push_control(parent, object, &type_name, depth));
         }
 
-        let kind = self.node_kind(object, &type_name);
+        self.pending_shader_textures.clear();
+        let kind = self.node_kind(object, &type_name, depth);
+        let textures = std::mem::take(&mut self.pending_shader_textures);
         let node = self.scene.push_node(parent, kind);
         self.apply_common(node, object);
-        if let Some(effect) = self.read_layer_effect(object) {
+        if !textures.is_empty() {
+            self.scene.set_shader_textures(node, textures);
+        }
+        if let Some((effect, params)) = self.read_layer_effect(object) {
             self.scene.set_effect(node, Some(effect));
+            self.scene.set_effect_params(node, Some(params));
             if let Some(mask) = self.read_mask_def(object) {
                 self.scene.set_mask(node, Some(mask));
             }
         }
 
         let children: Vec<ObjectId> = self.engine.children(object).to_vec();
+        let texture_children: HashSet<ObjectId> = if type_name == "ShaderEffect" {
+            let mut set = HashSet::new();
+            if let Some(obj) = self.engine.object(object) {
+                let names: Vec<String> =
+                    obj.properties.iter().map(|p| p.name.clone()).collect();
+                for name in names {
+                    if let Ok(QmlValue::Object(id)) =
+                        self.engine.get_property(object, &name)
+                    {
+                        set.insert(id);
+                    }
+                }
+            }
+            set
+        } else {
+            HashSet::new()
+        };
         for child in children {
+            if texture_children.contains(&child) {
+                continue;
+            }
             self.push_object(Some(node), child, depth + 1);
         }
         Some(node)
@@ -499,8 +536,9 @@ impl<'a> SceneBuilder<'a> {
     ) -> NodeId {
         let node = self.scene.push_node(parent, NodeKind::Group);
         self.apply_common(node, object);
-        let effect = self.read_effect(object);
+        let (effect, params) = self.read_effect(object);
         self.scene.set_effect(node, Some(effect));
+        self.scene.set_effect_params(node, Some(params));
         if let Some(mask) = self.read_mask_def(object) {
             self.scene.set_mask(node, Some(mask));
         }
@@ -1000,10 +1038,13 @@ impl<'a> SceneBuilder<'a> {
     ) -> NodeId {
         let node = self.scene.push_node(parent, NodeKind::Group);
         self.apply_common(node, object);
+        let live = self.read_bool(object, "live", true);
         if let Some(source) = self.read_object_property(object, "sourceItem") {
             if source != object && !self.effect_stack.contains(&source) {
                 let allow = self.allow_hidden;
                 self.allow_hidden = true;
+                self.effect_stack.push(object);
+                self.effect_stack.push(source);
                 if let Some(clone) = self.push_object(Some(node), source, depth + 1) {
                     // Capture the source item's local content (ignore its own
                     // x/y translation), matching ShaderEffectSource texture
@@ -1011,8 +1052,35 @@ impl<'a> SceneBuilder<'a> {
                     self.scene.set_translation(clone, 0.0, 0.0);
                     self.scene.set_visible(clone, true);
                 }
+                self.effect_stack.pop();
+                self.effect_stack.pop();
                 self.allow_hidden = allow;
+                if let Some(capture) = self.capture_source_object(source, object, depth) {
+                    self.scene.set_capture(node, Some(capture));
+                }
+            } else if source == object || self.effect_stack.contains(&source) {
+                self.diagnostics.push(format!(
+                    "ShaderEffectSource {object}: recursive sourceItem capture ignored"
+                ));
             }
+        } else {
+            // No source item: expose an explicit transparent capture so
+            // shaders sampling this source see a valid texture.
+            let size = self.read_capture_texture_size(object, None);
+            let uid = self.read_number(object, "__kaniCaptureUid", 0.0).max(0.0).round() as u64;
+            let sid = if uid != 0 { uid } else { ((self.engine as *const Engine as u64) << 20) ^ object.0 };
+            self.scene.set_capture(
+                node,
+                Some(CaptureDef {
+                    key: format!("capture:{sid}:{}", self.read_capture_generation(object)),
+                    scene: Scene::new(),
+                    texture_size: size,
+                    live,
+                    hide_source: self.read_bool(object, "hideSource", false),
+                    recursive: self.read_bool(object, "recursive", false),
+                    generation: self.read_capture_generation(object),
+                }),
+            );
         }
         let children: Vec<ObjectId> = self.engine.children(object).to_vec();
         for child in children {
@@ -1022,6 +1090,192 @@ impl<'a> SceneBuilder<'a> {
             self.push_object(Some(node), child, depth + 1);
         }
         node
+    }
+
+    fn read_capture_generation(&self, object: ObjectId) -> u64 {
+        self.read_number(object, "__kaniCaptureGen", 0.0).max(0.0).round() as u64
+    }
+
+    fn read_capture_texture_size(
+        &self,
+        wrapper: ObjectId,
+        source: Option<ObjectId>,
+    ) -> [u32; 2] {
+        if let Ok(QmlValue::Map(map)) = self.engine.get_property(wrapper, "textureSize") {
+            let w = map.get("width").and_then(QmlValue::as_f64).unwrap_or(0.0);
+            let h = map.get("height").and_then(QmlValue::as_f64).unwrap_or(0.0);
+            if w >= 1.0 && h >= 1.0 {
+                return [w.round() as u32, h.round() as u32];
+            }
+        }
+        if let Ok(QmlValue::Array(items)) = self.engine.get_property(wrapper, "textureSize") {
+            if items.len() >= 2 {
+                let w = items[0].as_f64().unwrap_or(0.0);
+                let h = items[1].as_f64().unwrap_or(0.0);
+                if w >= 1.0 && h >= 1.0 {
+                    return [w.round() as u32, h.round() as u32];
+                }
+            }
+        }
+        let mut w = self.read_number(wrapper, "width", 0.0);
+        if w <= 0.0 {
+            w = self.read_number(wrapper, "implicitWidth", 0.0);
+        }
+        let mut h = self.read_number(wrapper, "height", 0.0);
+        if h <= 0.0 {
+            h = self.read_number(wrapper, "implicitHeight", 0.0);
+        }
+        if w <= 0.0 || h <= 0.0 {
+            if let Some(src) = source {
+                if w <= 0.0 {
+                    w = self.read_number(src, "width", 0.0);
+                }
+                if h <= 0.0 {
+                    h = self.read_number(src, "height", 0.0);
+                }
+            }
+        }
+        [
+            (w.max(1.0).round() as u32).max(1),
+            (h.max(1.0).round() as u32).max(1),
+        ]
+    }
+
+    /// Builds an offscreen capture of `source` as seen from `wrapper`.
+    fn capture_source_object(
+        &mut self,
+        source: ObjectId,
+        wrapper: ObjectId,
+        depth: usize,
+    ) -> Option<CaptureDef> {
+        if source == wrapper || self.effect_stack.contains(&source) {
+            self.diagnostics.push(format!(
+                "ShaderEffectSource/ShaderEffect {wrapper}: recursive capture of item {source} ignored"
+            ));
+            return None;
+        }
+        let live = self.read_bool(wrapper, "live", true);
+        let generation = self.read_capture_generation(wrapper);
+        let texture_size = self.read_capture_texture_size(wrapper, Some(source));
+        let uid = self
+            .read_number(wrapper, "__kaniCaptureUid", 0.0)
+            .max(0.0)
+            .round() as u64;
+        let storage_id = if uid != 0 {
+            uid
+        } else {
+            ((self.engine as *const Engine as u64) << 20) ^ wrapper.0
+        };
+        let cache_key = (storage_id as usize, 0);
+        if !live {
+            if let Some(entry) = frozen_capture_cache().lock().ok().and_then(|cache| {
+                cache.get(&cache_key).cloned()
+            }) {
+                if entry.0 == generation {
+                    return Some(CaptureDef {
+                        key: format!("capture:{storage_id}:{generation}"),
+                        scene: entry.1,
+                        texture_size,
+                        live,
+                        hide_source: self.read_bool(wrapper, "hideSource", false),
+                        recursive: self.read_bool(wrapper, "recursive", false),
+                        generation,
+                    });
+                }
+            }
+        }
+        let mut stack = self.effect_stack.clone();
+        stack.push(wrapper);
+        stack.push(source);
+        let mut builder = SceneBuilder {
+            engine: self.engine,
+            base_dir: self.base_dir,
+            video_frames: self.video_frames,
+            scene: Scene::new(),
+            diagnostics: Vec::new(),
+            layer_groups: self.layer_groups.clone(),
+            effect_stack: stack,
+            exclude_windows: true,
+            hidden_sources: self.hidden_sources.clone(),
+            allow_hidden: true,
+            pending_shader_textures: Vec::new(),
+        };
+        let mut captured = Scene::new();
+        if let Some(root) = builder.push_object(None, source, depth + 1) {
+            builder.scene.set_translation(root, 0.0, 0.0);
+            builder.scene.set_visible(root, true);
+            captured = builder.scene;
+        }
+        // Nested diagnostics are only propagated for cycles/errors.
+        for diag in builder.diagnostics {
+            if diag.contains("recursive") || diag.contains("cycle") {
+                self.diagnostics.push(diag);
+            }
+        }
+        if !live {
+            if let Ok(mut cache) = frozen_capture_cache().lock() {
+                if cache.len() > 512 {
+                    cache.clear();
+                }
+                cache.insert(
+                    cache_key,
+                    (generation, captured.clone(), texture_size),
+                );
+            }
+        }
+        Some(CaptureDef {
+            key: format!("capture:{storage_id}:{generation}"),
+            scene: captured,
+            texture_size,
+            live,
+            hide_source: self.read_bool(wrapper, "hideSource", false),
+            recursive: self.read_bool(wrapper, "recursive", false),
+            generation,
+        })
+    }
+
+    fn shader_texture_from_object(
+        &mut self,
+        owner: ObjectId,
+        name: &str,
+        source: ObjectId,
+        depth: usize,
+    ) -> Option<ShaderTextureBinding> {
+        let type_name = self.engine.type_name(source).unwrap_or("").to_string();
+        if type_name == "ShaderEffectSource" {
+            let inner = self.read_object_property(source, "sourceItem");
+            let capture = if let Some(inner) = inner {
+                self.capture_source_object(inner, source, depth)
+            } else {
+                let uid = self.read_number(source, "__kaniCaptureUid", 0.0).max(0.0).round() as u64;
+                let sid = if uid != 0 { uid } else { ((self.engine as *const Engine as u64) << 20) ^ source.0 };
+                Some(CaptureDef {
+                    key: format!("capture:{sid}:{}", self.read_capture_generation(source)),
+                    scene: Scene::new(),
+                    texture_size: self.read_capture_texture_size(source, None),
+                    live: self.read_bool(source, "live", true),
+                    hide_source: self.read_bool(source, "hideSource", false),
+                    recursive: self.read_bool(source, "recursive", false),
+                    generation: self.read_capture_generation(source),
+                })
+            };
+            return capture.map(|capture| ShaderTextureBinding {
+                name: name.to_string(),
+                source: ShaderTextureSource::Capture(Box::new(capture)),
+            });
+        }
+        if source == owner || self.effect_stack.contains(&source) {
+            self.diagnostics.push(format!(
+                "ShaderEffect {owner}: recursive texture source {name} ignored"
+            ));
+            return None;
+        }
+        // Arbitrary items are captured through the same offscreen capture path.
+        let capture = self.capture_source_object(source, owner, depth)?;
+        Some(ShaderTextureBinding {
+            name: name.to_string(),
+            source: ShaderTextureSource::Capture(Box::new(capture)),
+        })
     }
 
     fn read_mask_def(&mut self, object: ObjectId) -> Option<MaskDef> {
@@ -1050,6 +1304,7 @@ impl<'a> SceneBuilder<'a> {
             exclude_windows: true,
             hidden_sources: self.hidden_sources.clone(),
             allow_hidden: true,
+            pending_shader_textures: Vec::new(),
         };
         if let Some(root) = builder.push_object(None, mask_source, 0) {
             let mask_local = builder
@@ -2900,7 +3155,7 @@ impl<'a> SceneBuilder<'a> {
         group
     }
 
-    fn node_kind(&mut self, object: ObjectId, type_name: &str) -> NodeKind {
+    fn node_kind(&mut self, object: ObjectId, type_name: &str, depth: usize) -> NodeKind {
         match type_name {
             "Rectangle" => {
                 let width = self.read_number(object, "width", 0.0).max(0.0) as f32;
@@ -3015,7 +3270,7 @@ impl<'a> SceneBuilder<'a> {
                     fit,
                 }
             }
-            "ShaderEffect" => self.read_shader_effect(object),
+            "ShaderEffect" => self.read_shader_effect(object, depth),
             "Shape" => {
                 let mut width = self.read_number(object, "width", 0.0).max(0.0) as f32;
                 if width <= 0.0 {
@@ -3032,7 +3287,7 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
-    fn read_shader_effect(&mut self, object: ObjectId) -> NodeKind {
+    fn read_shader_effect(&mut self, object: ObjectId, depth: usize) -> NodeKind {
         let wgsl_prop = self.read_string(object, "wgsl", "");
         let shader_source = self.read_string(object, "shaderSource", "");
         let fragment = self.read_string(object, "fragmentShader", "");
@@ -3055,6 +3310,25 @@ impl<'a> SceneBuilder<'a> {
                     Ok(translated) => {
                         let uniforms =
                             self.read_shader_uniforms_named(object, &translated.uniforms);
+                        let mut textures = Vec::new();
+                        for sampler in &translated.texture_samplers {
+                            if let Some(binding) = self.read_shader_sampler_binding(
+                                object,
+                                sampler,
+                                depth,
+                            ) {
+                                textures.push(binding);
+                            } else {
+                                textures.push(ShaderTextureBinding {
+                                    name: sampler.clone(),
+                                    source: ShaderTextureSource::Image(ImageSource::from_bytes(
+                                        "kani-default-white",
+                                        vec![255, 255, 255, 255],
+                                    )),
+                                });
+                            }
+                        }
+                        self.pending_shader_textures = textures;
                         return NodeKind::Shader {
                             wgsl: translated.wgsl,
                             uniforms,
@@ -3103,9 +3377,66 @@ impl<'a> SceneBuilder<'a> {
                 "ShaderEffect {object}: invalid WGSL user shader: {err}"
             ));
         }
+        // WGSL shaders bind sampler2D properties declared as object-typed
+        // QML properties in declaration order.
+        let mut textures = Vec::new();
+        if let Some(obj) = self.engine.object(object) {
+            let props: Vec<(String, QmlValue)> = obj
+                .properties
+                .iter()
+                .map(|p| (p.name.clone(), p.value.clone()))
+                .collect();
+            for (name, _) in props {
+                if name.starts_with("__") {
+                    continue;
+                }
+                match self.engine.get_property(object, &name) {
+                    Ok(QmlValue::Object(source)) => {
+                        if let Some(binding) =
+                            self.shader_texture_from_object(object, &name, source, depth)
+                        {
+                            textures.push(binding);
+                        }
+                    }
+                    Ok(QmlValue::String(text))
+                        if !text.trim().is_empty()
+                            && matches!(name.as_str(), "source" | "texture" | "image" | "textureSource") =>
+                    {
+                        textures.push(ShaderTextureBinding {
+                            name,
+                            source: ShaderTextureSource::Image(ImageSource::from_path(
+                                resolve_image_path(&text, self.base_dir.as_deref()),
+                            )),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.pending_shader_textures = textures;
         NodeKind::Shader {
             wgsl: wgsl_source,
             uniforms: self.read_shader_uniforms(object),
+        }
+    }
+
+    fn read_shader_sampler_binding(
+        &mut self,
+        object: ObjectId,
+        sampler: &str,
+        depth: usize,
+    ) -> Option<ShaderTextureBinding> {
+        match self.engine.get_property(object, sampler).ok()? {
+            QmlValue::Object(source) => {
+                self.shader_texture_from_object(object, sampler, source, depth)
+            }
+            QmlValue::String(text) if !text.trim().is_empty() => Some(ShaderTextureBinding {
+                name: sampler.to_string(),
+                source: ShaderTextureSource::Image(ImageSource::from_path(
+                    resolve_image_path(&text, self.base_dir.as_deref()),
+                )),
+            }),
+            _ => None,
         }
     }
 
@@ -3579,8 +3910,8 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
-    fn read_effect(&mut self, object: ObjectId) -> Effect {
-        Effect {
+    fn read_effect(&mut self, object: ObjectId) -> (Effect, EffectParams) {
+        let effect = Effect {
             blur_enabled: self.read_bool(object, "blurEnabled", true),
             blur: self.read_number(object, "blur", 0.0) as f32,
             blur_max: self.read_number(object, "blurMax", 32.0) as f32,
@@ -3597,6 +3928,33 @@ impl<'a> SceneBuilder<'a> {
             saturation: self.read_number(object, "saturation", 1.0) as f32,
             colorization: self.read_number(object, "colorization", 0.0) as f32,
             colorization_color: self.read_color(object, "colorizationColor", Color::WHITE),
+        };
+        let mut params = EffectParams {
+            auto_padding: self.read_bool(object, "autoPaddingEnabled", true),
+            ..Default::default()
+        };
+        if let Some(rect) = self.read_rect_property(object, "paddingRect") {
+            params.padding_rect = Some(rect);
+        }
+        (effect, params)
+    }
+
+    fn read_rect_property(&self, object: ObjectId, name: &str) -> Option<[f32; 4]> {
+        match self.engine.get_property(object, name).ok()? {
+            QmlValue::Map(map) => {
+                let x = map.get("x").and_then(QmlValue::as_f64)? as f32;
+                let y = map.get("y").and_then(QmlValue::as_f64)? as f32;
+                let w = map.get("width").and_then(QmlValue::as_f64)? as f32;
+                let h = map.get("height").and_then(QmlValue::as_f64)? as f32;
+                Some([x, y, w, h])
+            }
+            QmlValue::Array(items) if items.len() >= 4 => Some([
+                items[0].as_f64()? as f32,
+                items[1].as_f64()? as f32,
+                items[2].as_f64()? as f32,
+                items[3].as_f64()? as f32,
+            ]),
+            _ => None,
         }
     }
 
@@ -3612,8 +3970,9 @@ impl<'a> SceneBuilder<'a> {
         }
         let node = self.scene.push_node(parent, NodeKind::Group);
         self.apply_common(node, object);
-        let effect = self.read_gfx_effect(object, type_name);
+        let (effect, params) = self.read_gfx_effect(object, type_name, depth);
         self.scene.set_effect(node, Some(effect));
+        self.scene.set_effect_params(node, Some(params));
         if type_name == "OpacityMask" {
             if let Some(mask) = self.read_gfx_mask_def(object, "maskSource") {
                 self.scene.set_mask(node, Some(mask));
@@ -3774,6 +4133,7 @@ impl<'a> SceneBuilder<'a> {
             exclude_windows: true,
             hidden_sources: self.hidden_sources.clone(),
             allow_hidden: true,
+            pending_shader_textures: Vec::new(),
         };
         if let Some(root) = builder.push_object(None, mask_source, 0) {
             let mask_local = builder
@@ -3795,12 +4155,18 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
-    fn read_gfx_effect(&mut self, object: ObjectId, type_name: &str) -> Effect {
+    fn read_gfx_effect(
+        &mut self,
+        object: ObjectId,
+        type_name: &str,
+        depth: usize,
+    ) -> (Effect, EffectParams) {
         let mut effect = Effect {
             blur_enabled: false,
             saturation: 1.0,
             ..Default::default()
         };
+        let mut params = EffectParams::default();
         match type_name {
             "ColorOverlay" => {
                 effect.colorization = 1.0;
@@ -3850,49 +4216,75 @@ impl<'a> SceneBuilder<'a> {
                 }
             }
             "GammaAdjust" => {
-                let gamma = self.read_number(object, "gamma", 1.0);
-                if (gamma - 1.0).abs() > 1e-4 {
-                    self.diagnostics.push(format!(
-                        "GammaAdjust {object}: gamma={gamma} is not supported by the offscreen effect renderer"
-                    ));
-                }
+                params.gamma = self.read_number(object, "gamma", 1.0).max(1e-4) as f32;
             }
             "Levels" => {
-                let min_in = self.read_number(object, "minimumInput", 0.0);
-                let max_in = self.read_number(object, "maximumInput", 1.0);
-                let min_out = self.read_number(object, "minimumOutput", 0.0);
-                let max_out = self.read_number(object, "maximumOutput", 1.0);
-                if min_in.abs() > 1e-4 || (max_in - 1.0).abs() > 1e-4 || min_out.abs() > 1e-4 || (max_out - 1.0).abs() > 1e-4 {
-                    self.diagnostics.push(format!(
-                        "Levels {object}: input/output levels are not supported by the offscreen effect renderer"
-                    ));
-                }
+                params.levels = [
+                    self.read_number(object, "minimumInput", 0.0) as f32,
+                    self.read_number(object, "maximumInput", 1.0) as f32,
+                    self.read_number(object, "minimumOutput", 0.0) as f32,
+                    self.read_number(object, "maximumOutput", 1.0) as f32,
+                ];
             }
             "Threshold" => {
-                self.diagnostics.push(format!(
-                    "Threshold {object}: threshold/maskSource processing is not supported by the offscreen effect renderer"
-                ));
+                params.op = 6;
+                params.threshold = self.read_number(object, "threshold", 0.0) as f32;
+                params.threshold_smoothness =
+                    self.read_number(object, "smoothness", 0.0).max(0.0) as f32;
+                if let Some(mask) = self.read_object_property(object, "maskSource") {
+                    params.aux_scene =
+                        self.build_world_aux_scene(object, mask, depth, "Threshold maskSource");
+                }
             }
             "Blend" => {
-                let mode = self.read_number(object, "mode", 0.0).round() as i64;
-                self.diagnostics.push(format!(
-                    "Blend {object}: blend mode {mode} is not supported by the offscreen effect renderer"
-                ));
+                params.op = 1;
+                let mode = self.read_number(object, "mode", 0.0).round() as i32;
+                if !(0..=14).contains(&mode) {
+                    self.diagnostics.push(format!(
+                        "Blend {object}: blend mode {mode} is not supported by the effect renderer"
+                    ));
+                    params.op = 0;
+                } else {
+                    params.blend_mode = mode;
+                }
+                if let Some(fg) = self
+                    .read_object_property(object, "foregroundSource")
+                    .or_else(|| self.read_object_property(object, "source"))
+                {
+                    params.aux_scene =
+                        self.build_world_aux_scene(object, fg, depth, "Blend foregroundSource");
+                }
             }
             "DisplacementMap" => {
-                self.diagnostics.push(format!(
-                    "DisplacementMap {object}: displacement mapping is not supported by the offscreen effect renderer"
-                ));
+                params.op = 2;
+                params.displacement = self.read_number(object, "displacement", 0.0) as f32;
+                if let Some(disp) = self.read_object_property(object, "displacementSource") {
+                    params.aux_scene = self.build_world_aux_scene(
+                        object,
+                        disp,
+                        depth,
+                        "DisplacementMap displacementSource",
+                    );
+                }
             }
             "Magnifier" => {
-                self.diagnostics.push(format!(
-                    "Magnifier {object}: magnification is not supported by the offscreen effect renderer"
-                ));
+                params.op = 3;
+                params.magnifier_zoom =
+                    self.read_number(object, "zoomFactor", 1.0).max(0.01) as f32;
+                params.magnifier_radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
             }
             "Perspective" => {
-                self.diagnostics.push(format!(
-                    "Perspective {object}: perspective transforms are not supported by the offscreen effect renderer"
-                ));
+                params.op = 4;
+                params.perspective_grid = self.read_bool(object, "grid", false);
+                if let Some(matrix) = self.read_matrix3_property(object) {
+                    params.perspective = matrix;
+                } else if self.read_object_property(object, "homography").is_some()
+                    || self.read_object_property(object, "matrix").is_some()
+                {
+                    self.diagnostics.push(format!(
+                        "Perspective {object}: non-numeric homography/matrix is not supported; identity transform applied"
+                    ));
+                }
             }
             "DropShadow" => {
                 let color = self.read_color(object, "color", Color::BLACK);
@@ -3926,9 +4318,8 @@ impl<'a> SceneBuilder<'a> {
                     self.read_number(object, "horizontalOffset", 0.0) as f32,
                     self.read_number(object, "verticalOffset", 0.0) as f32,
                 ];
-                self.diagnostics.push(format!(
-                    "InnerShadow {object}: inner shadow is approximated as an outer shadow"
-                ));
+                params.op = 5;
+                params.inner_shadow = true;
             }
             "Glow" => {
                 let radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
@@ -3959,54 +4350,146 @@ impl<'a> SceneBuilder<'a> {
                 effect.blur_max = radius;
             }
             "DirectionalBlur" => {
-                let radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
+                let mut radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
+                if radius <= 0.0 {
+                    radius = self.read_number(object, "length", 0.0).max(0.0) as f32;
+                }
                 let angle = self.read_number(object, "angle", 0.0);
                 effect.blur_enabled = radius > 0.0;
                 effect.blur = if radius > 0.0 { 1.0 } else { 0.0 };
                 effect.blur_max = radius;
-                if radius > 0.0 {
-                    self.diagnostics.push(format!(
-                        "DirectionalBlur {object}: angular blur (angle={angle}) is approximated as an isotropic blur"
-                    ));
-                }
+                params.blur_mode = BlurMode::Directional;
+                params.direction_angle = (angle as f32).to_radians();
             }
             "MaskedBlur" => {
                 let radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
                 effect.blur_enabled = radius > 0.0;
                 effect.blur = if radius > 0.0 { 1.0 } else { 0.0 };
                 effect.blur_max = radius;
-                self.diagnostics.push(format!(
-                    "MaskedBlur {object}: blur mask is ignored; uniform blur applied"
-                ));
+                params.blur_mode = BlurMode::Masked;
+                params.op = 9;
+                params.mask_blur_radius = radius;
+                if let Some(mask) = self.read_object_property(object, "maskSource") {
+                    params.aux_scene = self.build_world_aux_scene(
+                        object,
+                        mask,
+                        depth,
+                        "MaskedBlur maskSource",
+                    );
+                }
             }
             "ZoomBlur" => {
                 let length = self.read_number(object, "length", 0.0).max(0.0) as f32;
-                let radius = self.read_number(object, "samples", 0.0).max(0.0) as f32 * 0.25;
-                let max_radius = if length > 0.0 { length } else { radius };
+                let samples = self.read_number(object, "samples", 0.0).max(0.0) as f32;
+                let max_radius = if length > 0.0 { length } else { samples * 0.25 };
                 effect.blur_enabled = max_radius > 0.0;
                 effect.blur = if max_radius > 0.0 { 1.0 } else { 0.0 };
                 effect.blur_max = max_radius;
-                self.diagnostics.push(format!(
-                    "ZoomBlur {object}: radial zoom blur is approximated as an isotropic blur"
-                ));
+                params.blur_mode = BlurMode::Zoom;
+                params.op = 7;
+                params.zoom_length = max_radius;
+                if let Some(off) = self.read_point_property(object, "offset") {
+                    params.zoom_offset = off;
+                }
             }
             "RadialBlur" => {
-                let angle = self.read_number(object, "angle", 0.0).abs();
-                let radius = (angle / 10.0).max(0.0) as f32;
-                effect.blur_enabled = radius > 0.0;
-                effect.blur = if radius > 0.0 { 1.0 } else { 0.0 };
-                effect.blur_max = radius;
-                self.diagnostics.push(format!(
-                    "RadialBlur {object}: radial blur (angle={angle}) is approximated as an isotropic blur"
-                ));
+                let angle = self.read_number(object, "angle", 0.0).abs() as f32;
+                effect.blur_enabled = angle > 0.0;
+                effect.blur = if angle > 0.0 { 1.0 } else { 0.0 };
+                effect.blur_max = angle;
+                params.blur_mode = BlurMode::Radial;
+                params.op = 8;
+                params.radial_angle = angle;
             }
             "OpacityMask" => {}
             _ => {}
         }
-        effect
+        (effect, params)
     }
 
-    fn read_layer_effect(&mut self, object: ObjectId) -> Option<Effect> {
+    fn read_matrix3_property(&self, object: ObjectId) -> Option<[f32; 9]> {
+        for name in ["matrix", "homography"] {
+            match self.engine.get_property(object, name).ok() {
+                Some(QmlValue::Array(items)) if items.len() >= 9 => {
+                    let mut m = [0.0f32; 9];
+                    let mut ok = true;
+                    for (i, slot) in m.iter_mut().enumerate() {
+                        if let Some(v) = items[i].as_f64() {
+                            *slot = v as f32;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        return Some(m);
+                    }
+                }
+                Some(QmlValue::Map(map)) if map.len() >= 9 => {
+                    let cols = [
+                        "m11", "m12", "m13", "m21", "m22", "m23", "m31", "m32", "m33",
+                    ];
+                    let mut m = [0.0f32; 9];
+                    let mut ok = true;
+                    for (i, key) in cols.iter().enumerate() {
+                        if let Some(QmlValue::Number(v)) = map.get(*key) {
+                            m[i] = *v as f32;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        return Some(m);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn build_world_aux_scene(
+        &mut self,
+        owner: ObjectId,
+        source: ObjectId,
+        depth: usize,
+        label: &str,
+    ) -> Option<Scene> {
+        if source == owner || self.effect_stack.contains(&source) {
+            self.diagnostics.push(format!(
+                "{label} {owner}: recursive or invalid auxiliary source ignored"
+            ));
+            return None;
+        }
+        let mut stack = self.effect_stack.clone();
+        stack.push(source);
+        let mut builder = SceneBuilder {
+            engine: self.engine,
+            base_dir: self.base_dir,
+            video_frames: self.video_frames,
+            scene: Scene::new(),
+            diagnostics: Vec::new(),
+            layer_groups: self.layer_groups.clone(),
+            effect_stack: stack,
+            exclude_windows: true,
+            hidden_sources: self.hidden_sources.clone(),
+            allow_hidden: true,
+            pending_shader_textures: Vec::new(),
+        };
+        let scene = if let Some(root) = builder.push_object(None, source, depth + 1) {
+            builder.scene.set_visible(root, true);
+            builder.scene
+        } else {
+            Scene::new()
+        };
+        for diag in builder.diagnostics {
+            if diag.contains("recursive") || diag.contains("cycle") {
+                self.diagnostics.push(diag);
+            }
+        }
+        Some(scene)
+    }
+
+    fn read_layer_effect(&mut self, object: ObjectId) -> Option<(Effect, EffectParams)> {
         let group = *self.layer_groups.get(&object)?;
         if let Ok(QmlValue::Bool(false)) = self.engine.get_property(group, "enabled") {
             return None;

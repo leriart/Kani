@@ -23,12 +23,19 @@
 //! returned [`MediaFrame`] RGBA8 pixels. The backend contract, architecture
 //! and limitations are documented in `crates/kani-media/README.md`.
 
+pub mod audio;
 pub mod ffmpeg;
 pub mod hub;
 pub mod image;
 
 mod transport;
 
+pub use audio::{
+    AudioFormat, AudioMixer, AudioSink, AudioVoice, CommandAudioSink, MemoryAudioSink,
+    NullAudioSink, PcmClip, PlayerCommandKind, SoftwareAudioPlayer, available_player_command,
+    decode_audio_source, decode_audio_with_ffmpeg, decode_raw_pcm, decode_wav_bytes,
+    decode_wav_file, synthesize_tone,
+};
 pub use ffmpeg::{FfmpegCliBackend, ffmpeg_tools_available, parse_ffprobe_flat, tools_available};
 pub use hub::{
     BackendKind, CacheConfig, FrameFormat, HubStats, MediaHub, MediaSource, PixelFormat,

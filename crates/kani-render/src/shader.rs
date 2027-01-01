@@ -232,6 +232,8 @@ pub struct TranslatedGlsl {
     pub uniforms: Vec<GlslUniform>,
     /// Name of the `sampler2D` variable sampled by `texture2D`, when present.
     pub texture_sampler: Option<String>,
+    /// All `sampler2D` uniforms in declaration order (binding 1/2, 3/4, ...).
+    pub texture_samplers: Vec<String>,
 }
 
 /// Returns true when source looks like GLSL/QML ShaderEffect shader code
@@ -249,7 +251,7 @@ pub fn looks_like_glsl(source: &str) -> bool {
         || (lower.contains("uniform ") && lower.contains(';'))
 }
 
-const GLSL_VS_HEADER: &str = r#"
+const GLSL_VS_HEADER_BASE: &str = r#"
 struct Uniforms {
     transform: vec4<f32>,
     translation_size: vec4<f32>,
@@ -260,7 +262,9 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var kani_source_tex: texture_2d<f32>;
 @group(0) @binding(2) var kani_source_samp: sampler;
+"#;
 
+const GLSL_VS_REST: &str = r#"
 struct VsOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -292,6 +296,19 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {
     return out;
 }
 "#;
+
+fn glsl_header(sampler_count: usize) -> String {
+    let mut out = String::from(GLSL_VS_HEADER_BASE);
+    for i in 1..sampler_count.max(1) {
+        out.push_str(&format!(
+            "@group(0) @binding({}) var kani_source_tex_{i}: texture_2d<f32>;\n@group(0) @binding({}) var kani_source_samp_{i}: sampler;\n",
+            1 + 2 * i,
+            2 + 2 * i
+        ));
+    }
+    out.push_str(GLSL_VS_REST);
+    out
+}
 
 /// Translates a common subset of GLSL/QML fragment shaders into a complete
 /// WGSL user shader module suitable for [`validate_user_shader`].
@@ -486,30 +503,31 @@ pub fn translate_glsl_fragment(source: &str) -> Result<TranslatedGlsl, ShaderErr
             }
         }
     }
-    if samplers.len() > 1 {
+    if samplers.len() > MAX_USER_UNIFORM_VECTORS / 2 {
         return Err(ShaderError::new(format!(
-            "multiple sampler2D uniforms ({}) are not supported by the fallback translator",
-            samplers.join(", ")
+            "GLSL shader uses more than {} sampler2D uniforms",
+            MAX_USER_UNIFORM_VECTORS / 2
         )));
     }
     let texture_sampler = samplers.first().cloned();
+    let texture_samplers = samplers.clone();
 
     // Helper functions / zero-argument constructs.
     let mut body_wgsl = String::new();
     // Apply simple #define constant substitution.
     let mut translated_body = body.to_string();
     for (name, value) in &defines {
-        let replacement = convert_glsl_expr(value, texture_sampler.as_deref())?;
+        let replacement = convert_glsl_expr(value, &samplers)?;
         translated_body = replace_identifier(&translated_body, name, &replacement);
     }
     translate_glsl_block(
         &translated_body,
-        texture_sampler.as_deref(),
+        &samplers,
         &mut body_wgsl,
     )?;
 
     let mut out = String::new();
-    out.push_str(GLSL_VS_HEADER);
+    out.push_str(&glsl_header(samplers.len()));
     out.push_str("\n@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n");
     out.push_str("    let c = u.clip;\n");
     out.push_str("    if (in.world_pos.x < c.x || in.world_pos.y < c.y || in.world_pos.x > c.x + c.z || in.world_pos.y > c.y + c.w) { discard; }\n");
@@ -550,6 +568,7 @@ pub fn translate_glsl_fragment(source: &str) -> Result<TranslatedGlsl, ShaderErr
         wgsl: out,
         uniforms,
         texture_sampler,
+        texture_samplers,
     })
 }
 
@@ -661,7 +680,7 @@ fn replace_identifier(source: &str, name: &str, replacement: &str) -> String {
     out
 }
 
-fn convert_glsl_expr(expr: &str, texture_sampler: Option<&str>) -> Result<String, ShaderError> {
+fn convert_glsl_expr(expr: &str, samplers: &[String]) -> Result<String, ShaderError> {
     let mut s = expr.trim().to_string();
     if s.contains('?') {
         return Err(ShaderError::new(
@@ -693,7 +712,7 @@ fn convert_glsl_expr(expr: &str, texture_sampler: Option<&str>) -> Result<String
     s = s.replace("gl_PointCoord", "in.uv");
     s = s.replace("gl_FrontFacing", "true");
     // Expand kani_texture calls into textureSample with our fixed bindings.
-    s = expand_texture_calls(&s, texture_sampler)?;
+    s = expand_texture_calls(&s, samplers)?;
     // Expand mod(a, b) to `a - b * floor(a / b)` for literal/simple args.
     s = expand_mod_calls(&s);
     Ok(s)
@@ -753,7 +772,7 @@ fn replace_call(source: &str, from: &str, to: &str, arity: usize) -> String {
     out
 }
 
-fn expand_texture_calls(source: &str, sampler_name: Option<&str>) -> Result<String, ShaderError> {
+fn expand_texture_calls(source: &str, sampler_names: &[String]) -> Result<String, ShaderError> {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
     while let Some(pos) = rest.find("kani_texture(") {
@@ -770,15 +789,29 @@ fn expand_texture_calls(source: &str, sampler_name: Option<&str>) -> Result<Stri
             ));
         }
         let sampler = args[0].trim();
-        if let Some(expected) = sampler_name {
-            if sampler != expected {
-                return Err(ShaderError::new(format!(
-                    "unknown sampler `{sampler}` in texture2D() (declared: `{expected}`)"
-                )));
-            }
+        let index = sampler_names
+            .iter()
+            .position(|name| name == sampler)
+            .unwrap_or_else(|| {
+                if sampler_names.is_empty() {
+                    0
+                } else {
+                    usize::MAX
+                }
+            });
+        if index == usize::MAX {
+            return Err(ShaderError::new(format!(
+                "unknown sampler `{sampler}` in texture2D() (declared: {})",
+                sampler_names.join(", ")
+            )));
         }
-        let uv = convert_glsl_expr(args[1], sampler_name)?;
-        out.push_str(&format!("textureSample(kani_source_tex, kani_source_samp, {uv})"));
+        let uv = convert_glsl_expr(args[1], sampler_names)?;
+        let (tex, samp) = if index == 0 {
+            ("kani_source_tex".to_string(), "kani_source_samp".to_string())
+        } else {
+            (format!("kani_source_tex_{index}"), format!("kani_source_samp_{index}"))
+        };
+        out.push_str(&format!("textureSample({tex}, {samp}, {uv})"));
         rest = &after[close + 1..];
     }
     out.push_str(rest);
@@ -849,7 +882,7 @@ fn glsl_type_to_wgsl(ty: &str) -> Option<&'static str> {
 /// of emitting invalid code.
 fn translate_glsl_block(
     body: &str,
-    texture_sampler: Option<&str>,
+    samplers: &[String],
     out: &mut String,
 ) -> Result<(), ShaderError> {
     let mut stmt = String::new();
@@ -861,7 +894,7 @@ fn translate_glsl_block(
                 let header = stmt.trim();
                 if !header.is_empty() {
                     check_unsupported_stmt(header)?;
-                    let converted = translate_glsl_statement(header, texture_sampler)?;
+                    let converted = translate_glsl_statement(header, samplers)?;
                     emit_line(out, &converted);
                     stmt.clear();
                 }
@@ -872,7 +905,7 @@ fn translate_glsl_block(
                 let tail = stmt.trim();
                 if !tail.is_empty() {
                     check_unsupported_stmt(tail)?;
-                    let converted = translate_glsl_statement(tail, texture_sampler)?;
+                    let converted = translate_glsl_statement(tail, samplers)?;
                     emit_line(out, &converted);
                     stmt.clear();
                 }
@@ -886,7 +919,7 @@ fn translate_glsl_block(
                 let text = stmt.trim();
                 if !text.is_empty() {
                     check_unsupported_stmt(text)?;
-                    let converted = translate_glsl_statement(text, texture_sampler)?;
+                    let converted = translate_glsl_statement(text, samplers)?;
                     emit_line(out, &converted);
                 }
                 stmt.clear();
@@ -897,7 +930,7 @@ fn translate_glsl_block(
     let tail = stmt.trim();
     if !tail.is_empty() {
         check_unsupported_stmt(tail)?;
-        let converted = translate_glsl_statement(tail, texture_sampler)?;
+        let converted = translate_glsl_statement(tail, samplers)?;
         emit_line(out, &converted);
     }
     if brace_depth != 0 {
@@ -945,7 +978,7 @@ fn check_unsupported_stmt(stmt: &str) -> Result<(), ShaderError> {
 
 fn translate_glsl_statement(
     stmt: &str,
-    texture_sampler: Option<&str>,
+    samplers: &[String],
 ) -> Result<String, ShaderError> {
     let trimmed = stmt.trim();
     // Control-flow headers retain their trailing keyword (`if (...) {}` is
@@ -956,7 +989,7 @@ fn translate_glsl_statement(
         if let Some(rest) = trimmed.strip_prefix("else if") {
             return Ok(format!(
                 "else if {}",
-                convert_condition(rest.trim(), texture_sampler)?
+                convert_condition(rest.trim(), samplers)?
             ));
         }
         if first == "else" {
@@ -968,7 +1001,7 @@ fn translate_glsl_statement(
         let condition = trimmed[first.len()..].trim();
         return Ok(format!(
             "if {}",
-            convert_condition(condition, texture_sampler)?
+            convert_condition(condition, samplers)?
         ));
     }
     if first == "discard" {
@@ -978,12 +1011,12 @@ fn translate_glsl_statement(
         return Ok("return;".into());
     }
     if let Some(rest) = trimmed.strip_prefix("return") {
-        let expr = convert_glsl_expr(rest.trim(), texture_sampler)?;
+        let expr = convert_glsl_expr(rest.trim(), samplers)?;
         return Ok(format!("return {expr};"));
     }
     if first == "const" {
         // Ignore const qualifier and treat as local variable.
-        return translate_glsl_statement(&trimmed[5..], texture_sampler);
+        return translate_glsl_statement(&trimmed[5..], samplers);
     }
     // Local variable declaration: `type name = init` or `type name`.
     if let Some((ty, rest)) = split_decl_type(trimmed) {
@@ -1002,14 +1035,14 @@ fn translate_glsl_statement(
         }
         return match init {
             Some(expr) => {
-                let converted = convert_glsl_expr(expr, texture_sampler)?;
+                let converted = convert_glsl_expr(expr, samplers)?;
                 Ok(format!("var {name}: {wgsl_ty} = {converted};"))
             }
             None => Ok(format!("var {name}: {wgsl_ty};")),
         };
     }
     // Plain expression/assignment statement.
-    let converted = convert_glsl_expr(trimmed, texture_sampler)?;
+    let converted = convert_glsl_expr(trimmed, samplers)?;
     Ok(format!("{converted};"))
 }
 
@@ -1027,13 +1060,13 @@ fn split_decl_type(stmt: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn convert_condition(cond: &str, texture_sampler: Option<&str>) -> Result<String, ShaderError> {
+fn convert_condition(cond: &str, samplers: &[String]) -> Result<String, ShaderError> {
     let inner = cond
         .trim()
         .strip_prefix('(')
         .and_then(|s| s.strip_suffix(')'))
         .unwrap_or(cond.trim());
-    convert_glsl_expr(inner, texture_sampler)
+    convert_glsl_expr(inner, samplers)
 }
 
 #[cfg(test)]
@@ -1145,10 +1178,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("mat4"), "{}", err.message);
-        let err = translate_glsl_fragment(
-            "uniform sampler2D a; uniform sampler2D b; void main() { gl_FragColor = texture2D(a, vec2(0.0)); }",
+        let multi = translate_glsl_fragment(
+            "uniform sampler2D a; uniform sampler2D b; void main() { gl_FragColor = texture2D(b, vec2(0.0)); }",
         )
-        .unwrap_err();
-        assert!(err.message.contains("multiple sampler2D"), "{}", err.message);
+        .unwrap();
+        assert_eq!(multi.texture_samplers, vec!["a".to_string(), "b".to_string()]);
+        assert!(multi.wgsl.contains("kani_source_tex_1"), "{}", multi.wgsl);
+        assert!(multi.wgsl.contains("textureSample(kani_source_tex_1, kani_source_samp_1"), "{}", multi.wgsl);
     }
 }

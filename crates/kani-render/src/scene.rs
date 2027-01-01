@@ -413,6 +413,143 @@ pub struct MaskDef {
     pub invert: bool,
 }
 
+/// Captured offscreen scene for `ShaderEffectSource` and `ShaderEffect`
+/// sampler inputs. The scene is rendered into an offscreen texture of
+/// `texture_size` and sampled by name from user shaders.
+#[derive(Clone, Debug)]
+pub struct CaptureDef {
+    /// Stable key used to share one capture between a source item and any
+    /// shader sampling it in the same frame.
+    pub key: String,
+    pub scene: Scene,
+    pub texture_size: [u32; 2],
+    pub live: bool,
+    pub hide_source: bool,
+    pub recursive: bool,
+    /// Monotonic refresh generation; changed by `update()`/`scheduleUpdate()`.
+    pub generation: u64,
+}
+
+/// Source of a `ShaderEffect` sampler2D binding.
+#[derive(Clone, Debug)]
+pub enum ShaderTextureSource {
+    Capture(Box<CaptureDef>),
+    Image(ImageSource),
+}
+
+/// One named texture input bound to a `ShaderEffect` sampler2D property.
+#[derive(Clone, Debug)]
+pub struct ShaderTextureBinding {
+    pub name: String,
+    pub source: ShaderTextureSource,
+}
+
+/// Blur kernel selection for advanced GraphicalEffects blur effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BlurMode {
+    #[default]
+    Isotropic,
+    Directional,
+    Zoom,
+    Radial,
+    Masked,
+}
+
+/// Advanced effect parameters used by `MultiEffect` padding and
+/// `Qt5Compat.GraphicalEffects` color/blend/transform effects. Kept separate
+/// from [`Effect`] so existing scene/effect callers remain source compatible.
+#[derive(Clone, Debug)]
+pub struct EffectParams {
+    /// Advanced composite operation selector: 0 normal, 1 blend,
+    /// 2 displacement, 3 magnifier, 4 perspective, 5 inner shadow,
+    /// 6 threshold, 7 zoom blur, 8 radial blur, 9 masked blur.
+    pub op: u8,
+    /// Extend the offscreen layer bounds to include blur/shadow padding.
+    pub auto_padding: bool,
+    /// Optional explicit padding rectangle `[x, y, w, h]` in local coordinates.
+    pub padding_rect: Option<[f32; 4]>,
+    /// GammaAdjust gamma (1.0 is identity).
+    pub gamma: f32,
+    /// Levels `[minimumInput, maximumInput, minimumOutput, maximumOutput]`.
+    pub levels: [f32; 4],
+    /// Threshold cutoff and smoothness in `0..=1`.
+    pub threshold: f32,
+    pub threshold_smoothness: f32,
+    /// Blend mode index (Qt5Compat.Blend enum, 0 = Normal).
+    pub blend_mode: i32,
+    /// DisplacementMap scale.
+    pub displacement: f32,
+    /// Magnifier parameters.
+    pub magnifier_zoom: f32,
+    pub magnifier_radius: f32,
+    /// Perspective homography matrix (row-major 3x3, identity by default).
+    pub perspective: [f32; 9],
+    pub perspective_grid: bool,
+    /// True for InnerShadow (directional inner shadow rather than DropShadow).
+    pub inner_shadow: bool,
+    /// Directional / radial / masked blur selection.
+    pub blur_mode: BlurMode,
+    /// DirectionalBlur angle in radians.
+    pub direction_angle: f32,
+    /// ZoomBlur length (fraction of radius / pixels) and offset.
+    pub zoom_length: f32,
+    pub zoom_offset: [f32; 2],
+    /// RadialBlur angle in degrees.
+    pub radial_angle: f32,
+    /// Auxiliary captured scene (foregroundSource, displacementSource,
+    /// maskSource) rendered into the effect's second composite texture.
+    pub aux_scene: Option<Scene>,
+    /// MaskedBlur maximum radius in pixels.
+    pub mask_blur_radius: f32,
+}
+
+impl Default for EffectParams {
+    fn default() -> Self {
+        Self {
+            op: 0,
+            auto_padding: true,
+            padding_rect: None,
+            gamma: 1.0,
+            levels: [0.0, 1.0, 0.0, 1.0],
+            threshold: 0.0,
+            threshold_smoothness: 0.0,
+            blend_mode: 0,
+            displacement: 0.0,
+            magnifier_zoom: 1.0,
+            magnifier_radius: 0.0,
+            perspective: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            perspective_grid: false,
+            inner_shadow: false,
+            blur_mode: BlurMode::Isotropic,
+            direction_angle: 0.0,
+            zoom_length: 0.0,
+            zoom_offset: [0.0, 0.0],
+            radial_angle: 0.0,
+            aux_scene: None,
+            mask_blur_radius: 0.0,
+        }
+    }
+}
+
+impl EffectParams {
+    pub fn is_advanced(&self) -> bool {
+        self.op != 0
+            || self.inner_shadow
+            || self.blur_mode != BlurMode::Isotropic
+            || (self.gamma - 1.0).abs() > 1e-4
+            || self.levels != [0.0, 1.0, 0.0, 1.0]
+            || self.threshold.abs() > 1e-4
+            || self.threshold_smoothness.abs() > 1e-4
+            || self.blend_mode != 0
+            || self.displacement.abs() > 1e-4
+            || (self.magnifier_zoom - 1.0).abs() > 1e-4
+            || self.magnifier_radius > 0.0
+            || self.perspective_grid
+            || self.perspective != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+            || self.aux_scene.is_some()
+    }
+}
+
 /// What a node paints.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeKind {
@@ -469,6 +606,12 @@ pub struct Node {
     pub effect: Option<Effect>,
     /// Optional offscreen alpha mask applied after the effect.
     pub mask: Option<Box<MaskDef>>,
+    /// Optional advanced effect parameters (padding, color levels, blend...).
+    pub effect_params: Option<Box<EffectParams>>,
+    /// Optional captured source scene (`ShaderEffectSource`).
+    pub capture: Option<Box<CaptureDef>>,
+    /// Sampler2D texture inputs for `Shader` nodes.
+    pub shader_textures: Vec<ShaderTextureBinding>,
     /// Size in local pixels, used by rects/images/shaders and as the default
     /// clip bounds.
     pub size: [f32; 2],
@@ -487,6 +630,9 @@ impl Node {
             visible: true,
             effect: None,
             mask: None,
+            effect_params: None,
+            capture: None,
+            shader_textures: Vec::new(),
             size: [0.0, 0.0],
         }
     }
@@ -733,6 +879,43 @@ impl Scene {
             false
         }
     }
+    /// Sets (or clears) advanced effect parameters on a node.
+    pub fn set_effect_params(&mut self, id: NodeId, params: Option<EffectParams>) -> bool {
+        match self.node_mut(id) {
+            Some(n) => {
+                n.effect_params = params.map(Box::new);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Attaches or clears an offscreen source capture on a node.
+    pub fn set_capture(&mut self, id: NodeId, capture: Option<CaptureDef>) -> bool {
+        match self.node_mut(id) {
+            Some(n) => {
+                n.capture = capture.map(Box::new);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sets sampler2D texture bindings for a `Shader` node.
+    pub fn set_shader_textures(
+        &mut self,
+        id: NodeId,
+        textures: Vec<ShaderTextureBinding>,
+    ) -> bool {
+        match self.node_mut(id) {
+            Some(n) if matches!(n.kind, NodeKind::Shader { .. }) => {
+                n.shader_textures = textures;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn set_shape_paths(&mut self, id: NodeId, paths: Vec<ShapePath>) -> bool {
         match self.node_mut(id) {
             Some(n) => match &mut n.kind {
@@ -1113,6 +1296,9 @@ impl<'a> ResolveCtx<'a, '_> {
             depth,
             effect: node.effect.as_ref(),
             mask: node.mask.as_deref(),
+            effect_params: node.effect_params.as_deref(),
+            capture: node.capture.as_deref(),
+            shader_textures: &node.shader_textures,
         });
 
         if node.children.is_empty() {
@@ -1157,6 +1343,12 @@ pub struct ResolvedNode<'a> {
     pub effect: Option<&'a Effect>,
     /// Offscreen alpha mask attached to this node, if any.
     pub mask: Option<&'a MaskDef>,
+    /// Advanced effect parameters attached to this node, if any.
+    pub effect_params: Option<&'a EffectParams>,
+    /// Offscreen source capture attached to this node, if any.
+    pub capture: Option<&'a CaptureDef>,
+    /// Sampler2D texture inputs for a shader node.
+    pub shader_textures: &'a [ShaderTextureBinding],
 }
 
 impl ResolvedNode<'_> {

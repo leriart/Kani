@@ -3,9 +3,10 @@
 //! `AudioOutput`, `SoundEffect`, `MediaMetaData` and an explicitly unsupported
 //! `AudioInput` that reports deterministic errors instead of silently acting.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use qml_runtime::{Engine, ObjectId, QmlValue, MethodMeta, SignalMeta};
 use qml_syntax::PropertyKind;
@@ -63,6 +64,567 @@ fn set_if_changed(engine: &mut Engine, object: ObjectId, name: &str, value: QmlV
 
 fn emit(engine: &mut Engine, object: ObjectId, signal: &str, args: Vec<QmlValue>) {
     let _ = engine.emit_signal_now(object, signal, args);
+}
+
+
+// ===========================================================================
+// Deterministic headless software audio pipeline (PCM decode/mix/capture).
+// No audio device is opened by default; optional real process playback is
+// only used when RuntimeConfig::allow_real_processes is enabled.
+// ===========================================================================
+
+/// Sample rate used by the runtime software mixer.
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+/// Channel count used by the runtime software mixer.
+pub const AUDIO_CHANNELS: u16 = 2;
+
+thread_local! {
+    static AUDIO_CAPTURE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static AUDIO_LAST_CLOCK: Cell<f64> = const { Cell::new(f64::NAN) };
+    static SOUND_STATES: RefCell<HashMap<ObjectId, Rc<RefCell<SoundState>>>> =
+        RefCell::new(HashMap::new());
+    static PLAYER_AUDIO: RefCell<HashMap<ObjectId, PlayerAudioState>> =
+        RefCell::new(HashMap::new());
+}
+
+#[derive(Clone, Debug)]
+struct SimpleClip {
+    sample_rate: u32,
+    channels: u16,
+    samples: Vec<f32>,
+}
+
+impl SimpleClip {
+    #[allow(dead_code)]
+    fn duration_ms(&self) -> u64 {
+        let frames = self.frames() as u128;
+        let rate = self.sample_rate.max(1) as u128;
+        ((frames * 1000) / rate) as u64
+    }
+
+    fn frames(&self) -> usize {
+        self.samples.len() / self.channels.max(1) as usize
+    }
+}
+
+/// Drains and returns all PCM samples produced since the last call (interleaved
+/// f32 at [`AUDIO_SAMPLE_RATE`] / [`AUDIO_CHANNELS`]).
+pub fn take_audio_samples() -> Vec<f32> {
+    AUDIO_CAPTURE.with(|buf| std::mem::take(&mut *buf.borrow_mut()))
+}
+
+/// Current number of buffered PCM samples waiting to be drained.
+pub fn pending_audio_samples() -> usize {
+    AUDIO_CAPTURE.with(|buf| buf.borrow().len())
+}
+
+/// Clears buffered PCM samples.
+pub fn clear_audio_samples() {
+    AUDIO_CAPTURE.with(|buf| buf.borrow_mut().clear());
+}
+
+fn push_audio_samples(samples: &[f32]) {
+    if samples.is_empty() {
+        return;
+    }
+    AUDIO_CAPTURE.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        // Bound the deterministic capture buffer so long-running shells do not
+        // grow without bound when no consumer drains it.
+        if buf.len() + samples.len() > 4_000_000 {
+            let drop_count = buf.len() + samples.len() - 4_000_000;
+            let drop_count = drop_count.min(buf.len());
+            buf.drain(..drop_count);
+        }
+        buf.extend_from_slice(samples);
+    });
+}
+
+fn runtime_clock_delta(engine: &Engine, delta: u64) -> u64 {
+    if delta > 0 {
+        return delta;
+    }
+    let clock = engine.clock_ms();
+    AUDIO_LAST_CLOCK.with(|last| {
+        let prev = last.get();
+        last.set(clock);
+        if prev.is_nan() || clock < prev {
+            0
+        } else {
+            (clock - prev).round().max(0.0) as u64
+        }
+    })
+}
+
+fn decode_runtime_audio(source: &str) -> Result<SimpleClip, String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("empty audio source".into());
+    }
+    if let Some(rest) = trimmed.strip_prefix("test://") {
+        let mut freq = 440.0f32;
+        let mut duration_ms = 250u64;
+        for part in rest.split(['.', ':', '-']) {
+            if let Some(v) = part.strip_prefix("tone") {
+                if let Ok(f) = v.parse::<f32>() {
+                    freq = f;
+                }
+            }
+            if let Some(v) = part.strip_prefix("audio") {
+                if let Ok(ms) = v.parse::<u64>() {
+                    duration_ms = ms;
+                }
+            }
+        }
+        let frames = (duration_ms as u128 * AUDIO_SAMPLE_RATE as u128 / 1000) as usize;
+        let mut samples = Vec::with_capacity(frames * AUDIO_CHANNELS as usize);
+        for frame in 0..frames {
+            let t = frame as f32 / AUDIO_SAMPLE_RATE as f32;
+            let v = (2.0 * std::f32::consts::PI * freq * t).sin() * 0.5;
+            for _ in 0..AUDIO_CHANNELS {
+                samples.push(v);
+            }
+        }
+        return Ok(SimpleClip {
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+            samples,
+        });
+    }
+    let path = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".wav") || lower.ends_with(".wave") {
+        let bytes = std::fs::read(path).map_err(|err| format!("read {path}: {err}"))?;
+        return decode_runtime_wav(&bytes);
+    }
+    // Optional FFmpeg pipe decode for non-WAV media with audio.
+    let input = if path.starts_with('-') { format!("./{path}") } else { path.to_string() };
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i", &input, "-vn", "-sn", "-dn"])
+        .args(["-f", "f32le", "-ac", &AUDIO_CHANNELS.to_string()])
+        .args(["-ar", &AUDIO_SAMPLE_RATE.to_string(), "pipe:1"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|err| format!("ffmpeg audio spawn: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "ffmpeg audio decode failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let samples: Vec<f32> = output
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    if samples.is_empty() {
+        return Err("no audio samples decoded".into());
+    }
+    Ok(SimpleClip {
+        sample_rate: AUDIO_SAMPLE_RATE,
+        channels: AUDIO_CHANNELS,
+        samples,
+    })
+}
+
+fn decode_runtime_wav(bytes: &[u8]) -> Result<SimpleClip, String> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".into());
+    }
+    let mut offset = 12usize;
+    let mut format_tag = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits = 0u16;
+    let mut data: Option<&[u8]> = None;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let start = offset + 8;
+        let end = start.saturating_add(size).min(bytes.len());
+        let body = &bytes[start..end];
+        if id == b"fmt " && body.len() >= 16 {
+            format_tag = u16::from_le_bytes([body[0], body[1]]);
+            channels = u16::from_le_bytes([body[2], body[3]]);
+            sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            bits = u16::from_le_bytes([body[14], body[15]]);
+            if format_tag == 0xFFFE && body.len() >= 26 {
+                format_tag = u16::from_le_bytes([body[24], body[25]]);
+            }
+        } else if id == b"data" {
+            data = Some(body);
+        }
+        offset = start.saturating_add(size).saturating_add(size & 1);
+    }
+    if channels == 0 || sample_rate == 0 {
+        return Err("WAV missing fmt chunk".into());
+    }
+    let data = data.ok_or_else(|| "WAV missing data chunk".to_string())?;
+    let mut samples = Vec::new();
+    match (format_tag, bits) {
+        (1, 8) => {
+            for &b in data {
+                samples.push((b as f32 - 128.0) / 128.0);
+            }
+        }
+        (1, 16) => {
+            for chunk in data.chunks_exact(2) {
+                let v = i16::from_le_bytes([chunk[0], chunk[1]]);
+                samples.push(v as f32 / 32768.0);
+            }
+        }
+        (1, 24) => {
+            for chunk in data.chunks_exact(3) {
+                let v = i32::from_le_bytes([0, chunk[0], chunk[1], chunk[2]]) >> 8;
+                samples.push(v as f32 / 8_388_608.0);
+            }
+        }
+        (1, 32) => {
+            for chunk in data.chunks_exact(4) {
+                let v = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                samples.push(v as f32 / 2_147_483_648.0);
+            }
+        }
+        (3, 32) => {
+            for chunk in data.chunks_exact(4) {
+                samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        }
+        (tag, bits) => return Err(format!("unsupported WAV tag={tag} bits={bits}")),
+    }
+    if channels != AUDIO_CHANNELS || sample_rate != AUDIO_SAMPLE_RATE {
+        let src_ch = channels.max(1) as usize;
+        let src_frames = samples.len() / src_ch;
+        let out_frames = ((src_frames as u128 * AUDIO_SAMPLE_RATE as u128
+            / sample_rate.max(1) as u128) as usize).max(1);
+        let mut resampled = Vec::with_capacity(out_frames * AUDIO_CHANNELS as usize);
+        for i in 0..out_frames {
+            let src = (i as u128 * src_frames as u128 / out_frames as u128) as usize;
+            let src = src.min(src_frames.saturating_sub(1));
+            for ch in 0..AUDIO_CHANNELS as usize {
+                let s = samples
+                    .get(src * src_ch + ch.min(src_ch - 1))
+                    .copied()
+                    .unwrap_or(0.0);
+                resampled.push(s);
+            }
+        }
+        return Ok(SimpleClip {
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+            samples: resampled,
+        });
+    }
+    Ok(SimpleClip {
+        sample_rate,
+        channels,
+        samples,
+    })
+}
+
+#[derive(Debug)]
+struct SoundState {
+    source: String,
+    playing: bool,
+    loops: i64,
+    volume: f32,
+    muted: bool,
+    status: i64,
+    clip: Option<SimpleClip>,
+    loaded_source: String,
+    loaded_attempted: bool,
+    position_frames: usize,
+    loops_completed: i64,
+    /// PCM samples produced by this object so far.
+    produced_samples: u64,
+}
+
+impl SoundState {
+    fn new() -> Self {
+        Self {
+            source: String::new(),
+            playing: false,
+            loops: 1,
+            volume: 1.0,
+            muted: false,
+            status: 0,
+            clip: None,
+            loaded_source: String::new(),
+            loaded_attempted: false,
+            position_frames: 0,
+            loops_completed: 0,
+            produced_samples: 0,
+        }
+    }
+
+    fn ensure_loaded(&mut self) {
+        if self.loaded_source == self.source && self.loaded_attempted {
+            return;
+        }
+        self.loaded_source = self.source.clone();
+        self.loaded_attempted = true;
+        self.position_frames = 0;
+        self.loops_completed = 0;
+        if self.source.trim().is_empty() {
+            self.clip = None;
+            return;
+        }
+        // Missing/invalid files keep status Ready for QML compatibility but
+        // produce no PCM rather than erroring the shell.
+        self.clip = decode_runtime_audio(&self.source).ok();
+    }
+
+    fn restart(&mut self) {
+        self.ensure_loaded();
+        self.position_frames = 0;
+        self.loops_completed = 0;
+        self.produced_samples = 0;
+    }
+
+    fn render_frames(&mut self, frames: usize, out: &mut Vec<f32>) {
+        if !self.playing {
+            return;
+        }
+        let Some(clip) = &self.clip else {
+            return;
+        };
+        if clip.samples.is_empty() {
+            return;
+        }
+        let total = clip.frames();
+        let gain = if self.muted { 0.0 } else { self.volume.clamp(0.0, 1.0) };
+        let ch = AUDIO_CHANNELS as usize;
+        let before = out.len();
+        for _ in 0..frames {
+            if !self.playing || total == 0 {
+                break;
+            }
+            if self.position_frames >= total {
+                // QML SoundEffect loops: 1 = play once, n = play n times,
+                // -1 (Infinite) = forever.
+                if self.loops < 0 || self.loops_completed + 1 < self.loops.max(1) {
+                    self.loops_completed += 1;
+                    self.position_frames = 0;
+                } else {
+                    self.playing = false;
+                    break;
+                }
+            }
+            let frame = self.position_frames.min(total - 1);
+            for c in 0..ch {
+                let s = clip
+                    .samples
+                    .get(frame * ch + c.min(clip.channels.max(1) as usize - 1))
+                    .copied()
+                    .unwrap_or(0.0);
+                out.push(s * gain);
+            }
+            self.position_frames += 1;
+        }
+        self.produced_samples = self.produced_samples.saturating_add((out.len() - before) as u64);
+    }
+}
+
+#[derive(Debug)]
+struct PlayerAudioState {
+    source: String,
+    clip: Option<SimpleClip>,
+    attempted: bool,
+}
+
+pub(crate) fn forget_player_audio(object: ObjectId) {
+    PLAYER_AUDIO.with(|map| {
+        map.borrow_mut().remove(&object);
+    });
+}
+
+/// Called by the media flush hook after a MediaPlayer tick to advance/decode
+/// its audio stream and mix PCM for the elapsed interval.
+pub(crate) fn tick_player_audio(
+    engine: &mut Engine,
+    object: ObjectId,
+    source: &str,
+    position_ms: u64,
+    delta_ms: u64,
+    playing: bool,
+    has_audio: bool,
+    volume: f32,
+    muted: bool,
+    audio_output: Option<ObjectId>,
+) {
+    // Resolve AudioOutput volume/muted properties (read-only link).
+    let mut out_vol = 1.0f32;
+    let mut out_muted = false;
+    if let Some(output) = audio_output {
+        if let Ok(v) = engine.get_property(output, "volume") {
+            out_vol = v.as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+        }
+        if let Ok(m) = engine.get_property(output, "muted") {
+            out_muted = m.is_truthy();
+        }
+    }
+    let gain = if muted || out_muted {
+        0.0
+    } else {
+        (volume.clamp(0.0, 1.0) * out_vol).max(0.0)
+    };
+    PLAYER_AUDIO.with(|map| {
+        let mut map = map.borrow_mut();
+        if !has_audio || source.trim().is_empty() {
+            map.remove(&object);
+            return;
+        }
+        let entry = map.entry(object).or_insert_with(|| PlayerAudioState {
+            source: source.to_string(),
+            clip: None,
+            attempted: false,
+        });
+        if entry.source != source {
+            entry.source = source.to_string();
+            entry.clip = None;
+            entry.attempted = false;
+        }
+        if !entry.attempted {
+            entry.attempted = true;
+            entry.clip = decode_runtime_audio(source).ok();
+        }
+        let Some(clip) = &entry.clip else {
+            return;
+        };
+        if !playing || clip.frames() == 0 || clip.samples.is_empty() {
+            return;
+        }
+        let frames = (delta_ms as u128 * AUDIO_SAMPLE_RATE as u128 / 1000) as usize;
+        if frames == 0 {
+            return;
+        }
+        let ch = AUDIO_CHANNELS as usize;
+        let total = clip.frames();
+        let start_frame = (position_ms as u128 * clip.sample_rate as u128 / 1000) as usize;
+        let mut out = Vec::with_capacity(frames * ch);
+        for i in 0..frames {
+            let src = (start_frame + i) % total;
+            for c in 0..ch {
+                let s = clip
+                    .samples
+                    .get(src * ch + c.min(clip.channels.max(1) as usize - 1))
+                    .copied()
+                    .unwrap_or(0.0);
+                out.push(s * gain);
+            }
+        }
+        push_audio_samples(&out);
+    });
+}
+
+fn flush_audio_objects(engine: &mut Engine, delta: u64) {
+    let dt = runtime_clock_delta(engine, delta);
+    let ids = engine.object_ids();
+    let mut updates: Vec<(ObjectId, bool)> = Vec::new();
+    for id in ids {
+        if engine.type_name(id) != Some("SoundEffect") {
+            continue;
+        }
+        let state = SOUND_STATES.with(|map| map.borrow().get(&id).cloned());
+        let Some(state) = state else { continue };
+        {
+            let mut st = state.borrow_mut();
+            st.ensure_loaded();
+            let was = st.playing;
+            let mut out = Vec::new();
+            if dt > 0 && st.playing {
+                let frames = (dt as u128 * AUDIO_SAMPLE_RATE as u128 / 1000) as usize;
+                st.render_frames(frames, &mut out);
+            }
+            push_audio_samples(&out);
+            let now = st.playing;
+            if was && !now {
+                updates.push((id, false));
+            }
+        }
+    }
+    for (id, playing) in updates {
+        set_if_changed(engine, id, "playing", QmlValue::Bool(playing));
+    }
+}
+
+fn sync_shader_source_texture_sizes(engine: &mut Engine) {
+    let ids = engine.object_ids();
+    for id in ids {
+        if engine.type_name(id) != Some("ShaderEffectSource") {
+            continue;
+        }
+        let mut w = match engine.get_property(id, "width") {
+            Ok(QmlValue::Number(n)) if n > 0.0 => n,
+            _ => match engine.get_property(id, "implicitWidth") {
+                Ok(QmlValue::Number(n)) if n > 0.0 => n,
+                _ => 0.0,
+            },
+        };
+        let mut h = match engine.get_property(id, "height") {
+            Ok(QmlValue::Number(n)) if n > 0.0 => n,
+            _ => match engine.get_property(id, "implicitHeight") {
+                Ok(QmlValue::Number(n)) if n > 0.0 => n,
+                _ => 0.0,
+            },
+        };
+        if let Ok(QmlValue::Object(src)) = engine.get_property(id, "sourceItem") {
+            if w <= 0.0 {
+                if let Ok(QmlValue::Number(n)) = engine.get_property(src, "width") {
+                    w = n;
+                }
+            }
+            if h <= 0.0 {
+                if let Ok(QmlValue::Number(n)) = engine.get_property(src, "height") {
+                    h = n;
+                }
+            }
+        }
+        let w = (w.max(1.0).round()) as i64;
+        let h = (h.max(1.0).round()) as i64;
+        let current = engine.get_property(id, "textureSize").ok();
+        let prev_auto = (
+            engine
+                .get_property(id, "__kaniAutoTexW")
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            engine
+                .get_property(id, "__kaniAutoTexH")
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+        );
+        let should_update = match &current {
+            Some(QmlValue::Map(map)) => {
+                let cw = map.get("width").and_then(QmlValue::as_f64).unwrap_or(-1.0);
+                let ch = map.get("height").and_then(QmlValue::as_f64).unwrap_or(-1.0);
+                (cw == prev_auto.0 && ch == prev_auto.1) || map.is_empty()
+            }
+            Some(QmlValue::Array(items)) => {
+                items.len() < 2
+                    || (items[0].as_f64().unwrap_or(-1.0) == prev_auto.0
+                        && items[1].as_f64().unwrap_or(-1.0) == prev_auto.1)
+            }
+            Some(QmlValue::Undefined) | Some(QmlValue::Null) | None => true,
+            _ => false,
+        };
+        if should_update {
+            let mut map = BTreeMap::new();
+            map.insert("width".into(), QmlValue::Number(w as f64));
+            map.insert("height".into(), QmlValue::Number(h as f64));
+            let _ = engine.set_property(id, "textureSize", QmlValue::Map(map));
+            let _ = engine.set_property(id, "__kaniAutoTexW", QmlValue::Number(w as f64));
+            let _ = engine.set_property(id, "__kaniAutoTexH", QmlValue::Number(h as f64));
+        }
+    }
 }
 
 pub fn install_multimedia_types(engine: &mut Engine) {
@@ -402,51 +964,78 @@ fn install_media_extra_hooks(engine: &mut Engine) {
     });
 
     engine.register_native_factory("SoundEffect", |engine, object| {
-        let playing = Rc::new(RefCell::new(false));
-        engine.register_native_property_listener(object, "source", |engine, object, _n, value| {
-            let source = value.to_js_string();
-            let status = if source.trim().is_empty() { 0.0 } else { 2.0 };
-            set_if_changed(engine, object, "status", QmlValue::Number(status));
-            if get_bool(engine, object, "autoPlay", false) && status > 0.0 {
-                let _ = engine.invoke(object, "play", Vec::new());
+        let state = Rc::new(RefCell::new(SoundState::new()));
+        SOUND_STATES.with(|map| {
+            map.borrow_mut().insert(object, state.clone());
+        });
+        engine.add_native_property(
+            object,
+            "__kaniAudio",
+            PropertyKind::Int,
+            QmlValue::Number(1.0),
+            true,
+        );
+        engine.register_native_property_listener(object, "source", {
+            let state = state.clone();
+            move |engine, object, _n, value| {
+                let source = value.to_js_string();
+                let status: f64 = if source.trim().is_empty() { 0.0 } else { 2.0 };
+                {
+                    let mut st = state.borrow_mut();
+                    st.source = source;
+                    st.loaded_attempted = false;
+                    st.clip = None;
+                    st.position_frames = 0;
+                    st.loops_completed = 0;
+                    st.produced_samples = 0;
+                    st.status = status.round() as i64;
+                }
+                set_if_changed(engine, object, "status", QmlValue::Number(status));
+                if get_bool(engine, object, "autoPlay", false) && status > 0.0 {
+                    let _ = engine.invoke(object, "play", Vec::new());
+                }
             }
         });
-        engine.register_native_property_listener(object, "volume", |engine, object, _n, value| {
-            let volume = value.as_f64().unwrap_or(1.0).clamp(0.0, 1.0);
-            set_if_changed(engine, object, "volume", QmlValue::Number(volume));
-        });
-        let play_state = playing.clone();
-        engine.register_native_method(object, "play", move |engine, object, _args| {
-            let source = engine
-                .get_property(object, "source")
-                .ok()
-                .map(|v| v.to_js_string())
-                .unwrap_or_default();
-            if source.trim().is_empty() {
-                set_if_changed(engine, object, "status", QmlValue::Number(0.0));
-                return Ok(QmlValue::Undefined);
+        engine.register_native_property_listener(object, "loops", {
+            let state = state.clone();
+            move |_engine, _object, _n, value| {
+                state.borrow_mut().loops = value.as_f64().unwrap_or(1.0).round() as i64;
             }
-            if !*play_state.borrow() {
-                *play_state.borrow_mut() = true;
-                set_if_changed(engine, object, "playing", QmlValue::Bool(true));
-            }
-            Ok(QmlValue::Undefined)
         });
-        let stop_state = playing.clone();
-        engine.register_native_method(object, "stop", move |engine, object, _args| {
-            if *stop_state.borrow() {
-                *stop_state.borrow_mut() = false;
-                set_if_changed(engine, object, "playing", QmlValue::Bool(false));
+        engine.register_native_property_listener(object, "volume", {
+            let state = state.clone();
+            move |engine, object, _n, value| {
+                let volume = value.as_f64().unwrap_or(1.0).clamp(0.0, 1.0);
+                state.borrow_mut().volume = volume as f32;
+                set_if_changed(engine, object, "volume", QmlValue::Number(volume));
             }
-            Ok(QmlValue::Undefined)
         });
-        engine.register_native_method(object, "pause", |_e, _o, _a| Ok(QmlValue::Undefined));
+        engine.register_native_property_listener(object, "muted", {
+            let state = state.clone();
+            move |_engine, _object, _n, value| {
+                state.borrow_mut().muted = value.is_truthy();
+            }
+        });
         engine.register_native_property_listener(object, "playing", {
-            let state = playing.clone();
+            let state = state.clone();
             move |engine, object, _n, value| {
                 let want = value.is_truthy();
-                if *state.borrow() != want {
-                    *state.borrow_mut() = want;
+                let changed = {
+                    let mut st = state.borrow_mut();
+                    let changed = st.playing != want;
+                    if want && changed {
+                        if let Some(clip) = &st.clip {
+                            if clip.frames() > 0 && st.position_frames >= clip.frames() {
+                                st.position_frames = 0;
+                                st.loops_completed = 0;
+                                st.produced_samples = 0;
+                            }
+                        }
+                    }
+                    st.playing = want;
+                    changed
+                };
+                if changed {
                     if want {
                         emit(engine, object, "aboutToPlay", Vec::new());
                     }
@@ -454,6 +1043,107 @@ fn install_media_extra_hooks(engine: &mut Engine) {
                 }
             }
         });
+        engine.register_native_method(object, "play", {
+            let state = state.clone();
+            move |engine, object, _args| {
+                let source = {
+                    let mut st = state.borrow_mut();
+                    if st.source.trim().is_empty() {
+                        st.status = 0;
+                        None
+                    } else {
+                        st.restart();
+                        st.playing = true;
+                        Some(st.status)
+                    }
+                };
+                if source.is_none() {
+                    set_if_changed(engine, object, "status", QmlValue::Number(0.0));
+                    return Ok(QmlValue::Undefined);
+                }
+                set_if_changed(engine, object, "status", QmlValue::Number(2.0));
+                let _ = engine.set_property(object, "playing", QmlValue::Bool(true));
+                Ok(QmlValue::Undefined)
+            }
+        });
+        engine.register_native_method(object, "stop", {
+            let state = state.clone();
+            move |engine, object, _args| {
+                {
+                    let mut st = state.borrow_mut();
+                    st.playing = false;
+                    st.position_frames = 0;
+                    st.loops_completed = 0;
+                }
+                set_if_changed(engine, object, "playing", QmlValue::Bool(false));
+                Ok(QmlValue::Undefined)
+            }
+        });
+        engine.register_native_method(object, "pause", {
+            let state = state.clone();
+            move |engine, object, _args| {
+                state.borrow_mut().playing = false;
+                set_if_changed(engine, object, "playing", QmlValue::Bool(false));
+                Ok(QmlValue::Undefined)
+            }
+        });
+        engine.register_native_destroy_hook(object, move |_engine, object| {
+            SOUND_STATES.with(|map| {
+                map.borrow_mut().remove(&object);
+            });
+        });
+    });
+
+    // ShaderEffectSource methods for non-live capture refresh and textureSize.
+    mutate_type(engine, "ShaderEffectSource", |meta| {
+        for (prop, kind, value) in [
+            ("sourceItem", PropertyKind::Var, QmlValue::Undefined),
+            ("hideSource", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("live", PropertyKind::Bool, QmlValue::Bool(true)),
+            ("recursive", PropertyKind::Bool, QmlValue::Bool(false)),
+            ("textureSize", PropertyKind::Var, QmlValue::Undefined),
+            ("smooth", PropertyKind::Bool, QmlValue::Bool(true)),
+        ] {
+            ensure_prop(meta, prop, kind, value, false);
+        }
+        for method in ["update", "scheduleUpdate"] {
+            ensure_method(meta, method, &[]);
+        }
+        ensure_signal(meta, "update", &[]);
+    });
+    static NEXT_CAPTURE_UID: AtomicU64 = AtomicU64::new(1);
+    engine.register_native_factory("ShaderEffectSource", |engine, object| {
+        engine.add_native_property(
+            object,
+            "__kaniCaptureGen",
+            PropertyKind::Int,
+            QmlValue::Number(0.0),
+            false,
+        );
+        let uid = NEXT_CAPTURE_UID.fetch_add(1, Ordering::Relaxed);
+        engine.add_native_property(
+            object,
+            "__kaniCaptureUid",
+            PropertyKind::Int,
+            QmlValue::Number(uid as f64),
+            true,
+        );
+        let _ = engine.set_property(object, "__kaniCaptureUid", QmlValue::Number(uid as f64));
+        for method in ["update", "scheduleUpdate"] {
+            engine.register_native_method(object, method, |engine, object, _args| {
+                let generation = match engine.get_property(object, "__kaniCaptureGen") {
+                    Ok(QmlValue::Number(n)) => n.max(0.0).round() as u64 + 1,
+                    _ => 1,
+                };
+                let _ = engine.set_property(
+                    object,
+                    "__kaniCaptureGen",
+                    QmlValue::Number(generation as f64),
+                );
+                let _ = engine.emit_signal_now(object, "update", Vec::new());
+                Ok(QmlValue::Undefined)
+            });
+        }
     });
 
     engine.register_native_factory("AudioInput", |engine, object| {
@@ -572,4 +1262,8 @@ fn normalize_meta_key(key: &str) -> String {
 pub fn install_multimedia(engine: &mut Engine) {
     install_multimedia_types(engine);
     install_media_extra_hooks(engine);
+    engine.register_native_flush_hook(move |engine| {
+        flush_audio_objects(engine, 0);
+        sync_shader_source_texture_sizes(engine);
+    });
 }

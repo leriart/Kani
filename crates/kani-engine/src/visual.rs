@@ -111,6 +111,43 @@ pub fn register_visual_types(engine: &mut Engine) {
         )
         .with_property("source", PropertyKind::Var, QmlValue::Null);
     engine.register_type(shader);
+    let shader_source = visual_base(TypeMetadata::new("ShaderEffectSource"))
+        .with_property("sourceItem", PropertyKind::Var, QmlValue::Null)
+        .with_property("hideSource", PropertyKind::Bool, QmlValue::Bool(false))
+        .with_property("live", PropertyKind::Bool, QmlValue::Bool(true))
+        .with_property("recursive", PropertyKind::Bool, QmlValue::Bool(false))
+        .with_property("textureSize", PropertyKind::Var, QmlValue::Undefined)
+        .with_property("smooth", PropertyKind::Bool, QmlValue::Bool(true))
+        .with_property("wrapMode", PropertyKind::Int, QmlValue::Number(0.0))
+        .with_property("format", PropertyKind::Int, QmlValue::Number(0.0))
+        .with_method("update", &[], "Refresh a non-live capture")
+        .with_method("scheduleUpdate", &[], "Schedule a capture refresh")
+        .with_signal("update", &[]);
+    engine.register_type(shader_source);
+    engine.register_native_factory("ShaderEffectSource", |engine, object| {
+        engine.add_native_property(
+            object,
+            "__kaniCaptureGen",
+            PropertyKind::Int,
+            QmlValue::Number(0.0),
+            false,
+        );
+        for method in ["update", "scheduleUpdate"] {
+            engine.register_native_method(object, method, |engine, object, _args| {
+                let generation = match engine.get_property(object, "__kaniCaptureGen") {
+                    Ok(QmlValue::Number(n)) => n.max(0.0).round() as u64 + 1,
+                    _ => 1,
+                };
+                let _ = engine.set_property(
+                    object,
+                    "__kaniCaptureGen",
+                    QmlValue::Number(generation as f64),
+                );
+                let _ = engine.emit_signal_now(object, "update", Vec::new());
+                Ok(QmlValue::Undefined)
+            });
+        }
+    });
 
     // ---- Gradients --------------------------------------------------------
     let gradient = TypeMetadata::new("Gradient")

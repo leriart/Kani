@@ -75,8 +75,9 @@ pub use image::{
     ImageData, ImageDecodeLimits, ImageError, ImageLoader,
 };
 pub use scene::{
-    Affine2D, Border, ClipRect, Effect, ImageFit, ImageSource, MaskDef, Node, NodeId, NodeKind,
-    RectF, Scene, Transform,
+    Affine2D, BlurMode, Border, CaptureDef, ClipRect, Effect, EffectParams, ImageFit, ImageSource,
+    MaskDef, Node, NodeId, NodeKind, RectF, Scene, ShaderTextureBinding, ShaderTextureSource,
+    Transform,
 };
 pub use shape::{
     ear_clip, flatten_path, parse_svg_path, tessellate, FillRule, FlatContour, LineCap, LineJoin,
