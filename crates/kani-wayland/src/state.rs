@@ -7,8 +7,20 @@
 
 use std::collections::BTreeMap;
 
-use crate::input::InputRegion;
+use crate::clipboard::{
+    ClipboardError, ClipboardEvent, ClipboardRequest, ClipboardState, SelectionKind, SelectionOwner,
+};
+use crate::ime::{
+    AppliedTextEdit, InputMethodEvent, InputMethodRequest, InputMethodState, TextInputEvent,
+    TextInputRequest, TextInputState,
+};
+use crate::input::{InputRegion, Rect};
+use crate::pointer::{
+    GestureEvent, GestureState, InputRouter, PointerEvent, PointerFrame, PointerState,
+    TouchEvent, TouchFrame, TouchState,
+};
 use crate::pool::{SurfaceKey, SurfacePool};
+use crate::xkb::{KeyOutput, XkbError, XkbState};
 use crate::scale::{ScaleSnapshot, ScaleState, configured_size, xdg_configured_size};
 use crate::spec::{
     NamespaceClass, ResolvedSpec, SpecError, SurfaceKind, WindowSpec,
@@ -305,6 +317,34 @@ pub enum CompositorEvent {
     PopupDone {
         popup: PopupId,
     },
+    KeyboardKeymap {
+        keymap: String,
+    },
+    KeyboardModifiers {
+        serial: u32,
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        group: u32,
+    },
+    PointerAxis {
+        time: u32,
+        axis: crate::pointer::PointerAxis,
+        value: f64,
+        source: crate::pointer::AxisSource,
+        discrete: Option<i32>,
+    },
+    PointerAxisStop {
+        time: u32,
+        axis: crate::pointer::PointerAxis,
+    },
+    PointerFrame,
+    PointerCancel,
+    Touch(TouchEvent),
+    Gesture(GestureEvent),
+    TextInput(TextInputEvent),
+    InputMethod(InputMethodEvent),
+    Clipboard(ClipboardEvent),
 }
 
 /// Side effects produced by [`CompositorState`] for the real client.
@@ -379,6 +419,16 @@ pub enum Action {
     },
     GrabPopup {
         popup: PopupId,
+    },
+    PointerFrame(PointerFrame),
+    TouchFrame(TouchFrame),
+    TextInputRequest(TextInputRequest),
+    TextInputEdit(AppliedTextEdit),
+    InputMethodRequest(InputMethodRequest),
+    ClipboardRequest(ClipboardRequest),
+    ClipboardSelectionChanged {
+        selection: SelectionKind,
+        owner: SelectionOwner,
     },
 }
 
@@ -458,6 +508,18 @@ pub struct CompositorState {
     last_key: Option<KeyEvent>,
     pointer_position: (f64, f64),
     actions: Vec<Action>,
+    xkb: XkbState,
+    pointer: PointerState,
+    touch: TouchState,
+    gestures: GestureState,
+    text_input: TextInputState,
+    input_method: InputMethodState,
+    clipboard: ClipboardState,
+    input_router: InputRouter,
+    last_key_output: Option<KeyOutput>,
+    last_pointer_frame: Option<PointerFrame>,
+    last_touch_frame: Option<TouchFrame>,
+    last_text_input_edit: Option<AppliedTextEdit>,
 }
 
 impl Default for CompositorState {
@@ -483,6 +545,18 @@ impl CompositorState {
             last_key: None,
             pointer_position: (0.0, 0.0),
             actions: Vec::new(),
+            xkb: XkbState::new(),
+            pointer: PointerState::new(),
+            touch: TouchState::new(),
+            gestures: GestureState::new(),
+            text_input: TextInputState::new(),
+            input_method: InputMethodState::new(),
+            clipboard: ClipboardState::new(),
+            input_router: InputRouter::new(),
+            last_key_output: None,
+            last_pointer_frame: None,
+            last_touch_frame: None,
+            last_text_input_edit: None,
         }
     }
 
@@ -577,6 +651,164 @@ impl CompositorState {
         self.pointer_position
     }
 
+    pub fn xkb(&self) -> &XkbState {
+        &self.xkb
+    }
+
+    pub fn xkb_mut(&mut self) -> &mut XkbState {
+        &mut self.xkb
+    }
+
+    pub fn last_key_output(&self) -> Option<&KeyOutput> {
+        self.last_key_output.as_ref()
+    }
+
+    pub fn set_keymap_text(&mut self, text: &str) -> Result<(), XkbError> {
+        self.xkb.set_keymap_text(text)
+    }
+
+    pub fn pointer(&self) -> &PointerState {
+        &self.pointer
+    }
+
+    pub fn pointer_mut(&mut self) -> &mut PointerState {
+        &mut self.pointer
+    }
+
+    pub fn last_pointer_frame(&self) -> Option<&PointerFrame> {
+        self.last_pointer_frame.as_ref()
+    }
+
+    pub fn touch(&self) -> &TouchState {
+        &self.touch
+    }
+
+    pub fn touch_mut(&mut self) -> &mut TouchState {
+        &mut self.touch
+    }
+
+    pub fn last_touch_frame(&self) -> Option<&TouchFrame> {
+        self.last_touch_frame.as_ref()
+    }
+
+    pub fn gestures(&self) -> &GestureState {
+        &self.gestures
+    }
+
+    pub fn gestures_mut(&mut self) -> &mut GestureState {
+        &mut self.gestures
+    }
+
+    pub fn text_input(&self) -> &TextInputState {
+        &self.text_input
+    }
+
+    pub fn text_input_mut(&mut self) -> &mut TextInputState {
+        &mut self.text_input
+    }
+
+    pub fn input_method(&self) -> &InputMethodState {
+        &self.input_method
+    }
+
+    pub fn input_method_mut(&mut self) -> &mut InputMethodState {
+        &mut self.input_method
+    }
+
+    pub fn last_text_input_edit(&self) -> Option<&AppliedTextEdit> {
+        self.last_text_input_edit.as_ref()
+    }
+
+    pub fn clipboard(&self) -> &ClipboardState {
+        &self.clipboard
+    }
+
+    pub fn clipboard_mut(&mut self) -> &mut ClipboardState {
+        &mut self.clipboard
+    }
+
+    pub fn input_router(&self) -> &InputRouter {
+        &self.input_router
+    }
+
+    /// Topmost surface whose input region contains the point.
+    pub fn hit_test_input(&self, x: f64, y: f64) -> Option<FocusTarget> {
+        self.input_router.hit_test(x, y)
+    }
+
+    /// Enable text input for a surface and emit protocol request actions.
+    pub fn enable_text_input(&mut self, surface: SurfaceId) {
+        self.text_input.enable(surface);
+        self.drain_text_input_requests();
+    }
+
+    /// Disable text input and emit protocol request actions.
+    pub fn disable_text_input(&mut self) {
+        self.text_input.disable();
+        self.drain_text_input_requests();
+    }
+
+    /// Copy text to the clipboard and emit protocol offer actions.
+    pub fn copy_to_clipboard(
+        &mut self,
+        text: impl Into<String>,
+        now_ms: u64,
+    ) -> Result<(), ClipboardError> {
+        self.clipboard.copy_text(text, now_ms)?;
+        self.drain_clipboard_requests();
+        Ok(())
+    }
+
+    /// Claim the primary selection and emit protocol offer actions.
+    pub fn set_primary_selection(
+        &mut self,
+        text: impl Into<String>,
+        now_ms: u64,
+    ) -> Result<(), ClipboardError> {
+        self.clipboard.set_primary_text(text, now_ms)?;
+        self.drain_clipboard_requests();
+        Ok(())
+    }
+
+    pub fn clear_clipboard_selection(&mut self, selection: SelectionKind) {
+        self.clipboard.clear_selection(selection);
+        self.drain_clipboard_requests();
+    }
+
+    /// Emit pending text-input requests as actions (call after mutating the
+    /// `text_input_mut()` state directly).
+    pub fn drain_text_input_requests(&mut self) {
+        for request in self.text_input.take_requests() {
+            self.actions.push(Action::TextInputRequest(request));
+        }
+    }
+
+    /// Emit pending input-method requests as actions.
+    pub fn drain_input_method_requests(&mut self) {
+        for request in self.input_method.take_requests() {
+            self.actions.push(Action::InputMethodRequest(request));
+        }
+    }
+
+    /// Emit pending clipboard requests as actions.
+    pub fn drain_clipboard_requests(&mut self) {
+        for request in self.clipboard.take_requests() {
+            self.actions.push(Action::ClipboardRequest(request));
+        }
+    }
+
+    /// Set the cursor rectangle for the active text input and emit requests.
+    pub fn set_text_input_cursor_rectangle(&mut self, rect: Rect) {
+        self.text_input.set_cursor_rectangle(rect);
+        self.drain_text_input_requests();
+    }
+
+    /// Commit pending text-input state and emit requests.
+    pub fn commit_text_input(&mut self) {
+        self.text_input.commit();
+        self.drain_text_input_requests();
+    }
+
     /// Allocate a fresh [`OutputId`] for a newly bound `wl_output`.
     pub fn new_output_id(&self) -> OutputId {
         let next = self
@@ -639,6 +871,10 @@ impl CompositorState {
             pending_xdg_size: None,
         };
         self.surfaces.insert(acquired.id, record);
+        self.input_router.set_region(
+            FocusTarget::Surface(acquired.id),
+            input_region.clone(),
+        );
         self.actions.push(Action::CreateSurface {
             surface: acquired.id,
             generation: acquired.generation,
@@ -726,6 +962,8 @@ impl CompositorState {
         let region_changed = record.input_region != new_region;
         if region_changed {
             record.input_region = new_region.clone();
+            self.input_router
+                .set_region(FocusTarget::Surface(id), new_region.clone());
         }
         let scale = record.scale;
         self.actions.push(Action::ApplySpec {
@@ -765,6 +1003,7 @@ impl CompositorState {
     }
 
     fn destroy_role(&mut self, record: &SurfaceState) {
+        self.input_router.remove(FocusTarget::Surface(record.id));
         self.actions.push(Action::DestroySurface {
             surface: record.id,
             generation: record.generation,
@@ -812,6 +1051,8 @@ impl CompositorState {
             return Err(StateError::SurfaceDestroyed(id));
         }
         record.input_region = region.clone();
+        self.input_router
+            .set_region(FocusTarget::Surface(id), region.clone());
         self.actions.push(Action::SetInputRegion {
             surface: id,
             region,
@@ -822,6 +1063,7 @@ impl CompositorState {
 
     /// Permanently destroy the pool slot of a closed/destroyed surface.
     pub fn discard_surface(&mut self, id: SurfaceId) -> bool {
+        self.input_router.remove(FocusTarget::Surface(id));
         self.surfaces.remove(&id);
         self.popups.retain(|_, popup| popup.parent != id);
         self.pool.discard(id)
@@ -1215,6 +1457,7 @@ impl CompositorState {
                     serial,
                 };
                 self.last_key = Some(key_event);
+                self.last_key_output = self.xkb.handle_key(key, state);
                 // Escape (evdev keycode 1) dismisses a focused popup.
                 if state == KeyState::Pressed && key == 1 {
                     if let Some(FocusTarget::Popup(id)) = self.keyboard_focus {
@@ -1225,23 +1468,34 @@ impl CompositorState {
             CompositorEvent::PointerEnter { target, x, y } => {
                 self.pointer_position = (x, y);
                 self.set_pointer_focus(Some(target));
+                let _ = self.pointer.handle_event(PointerEvent::Enter { target, x, y });
             }
             CompositorEvent::PointerLeave { target } => {
                 if self.pointer_focus == Some(target) {
                     self.set_pointer_focus(None);
                 }
+                let _ = self.pointer.handle_event(PointerEvent::Leave { target });
             }
             CompositorEvent::PointerMotion { x, y } => {
                 self.pointer_position = (x, y);
+                let _ = self.pointer.handle_event(PointerEvent::Motion {
+                    time: self.pointer.time(),
+                    x,
+                    y,
+                });
             }
             CompositorEvent::PointerButton {
-                button: _,
-                state: _,
-                time: _,
-                serial: _,
+                button,
+                state,
+                time,
+                serial,
             } => {
-                // Pointer button state is kept by the real client's input
-                // layer; the pure model only tracks focus.
+                let _ = self.pointer.handle_event(PointerEvent::Button {
+                    time,
+                    button,
+                    state,
+                    serial,
+                });
             }
             CompositorEvent::PopupConfigure {
                 popup,
@@ -1271,6 +1525,89 @@ impl CompositorState {
             }
             CompositorEvent::PopupDone { popup } => {
                 let _ = self.close_popup(popup);
+            }
+            CompositorEvent::KeyboardKeymap { keymap } => {
+                let _ = self.xkb.set_keymap_text(&keymap);
+            }
+            CompositorEvent::KeyboardModifiers {
+                serial,
+                depressed,
+                latched,
+                locked,
+                group,
+            } => {
+                self.xkb
+                    .update_modifiers(serial, depressed, latched, locked, group);
+            }
+            CompositorEvent::PointerAxis {
+                time,
+                axis,
+                value,
+                source,
+                discrete,
+            } => {
+                let _ = self.pointer.handle_event(PointerEvent::Axis {
+                    time,
+                    axis,
+                    value,
+                    source,
+                    discrete,
+                });
+            }
+            CompositorEvent::PointerAxisStop { time, axis } => {
+                let _ = self
+                    .pointer
+                    .handle_event(PointerEvent::AxisStop { time, axis });
+            }
+            CompositorEvent::PointerFrame => {
+                if let Some(frame) = self.pointer.handle_event(PointerEvent::Frame) {
+                    self.pointer_position = frame.position;
+                    self.last_pointer_frame = Some(frame.clone());
+                    self.actions.push(Action::PointerFrame(frame));
+                }
+            }
+            CompositorEvent::PointerCancel => {
+                let _ = self.pointer.handle_event(PointerEvent::Cancel);
+            }
+            CompositorEvent::Touch(event) => {
+                if let Some(frame) = self.touch.handle_event(event) {
+                    self.last_touch_frame = Some(frame.clone());
+                    self.actions.push(Action::TouchFrame(frame));
+                }
+            }
+            CompositorEvent::Gesture(event) => {
+                let _ = self.gestures.handle_event(event);
+            }
+            CompositorEvent::TextInput(event) => {
+                if let Some(edit) = self.text_input.handle_event(event) {
+                    self.last_text_input_edit = Some(edit.clone());
+                    self.actions.push(Action::TextInputEdit(edit));
+                }
+            }
+            CompositorEvent::InputMethod(event) => {
+                self.input_method.handle_event(event);
+                self.drain_input_method_requests();
+            }
+            CompositorEvent::Clipboard(event) => {
+                let selection_change = match &event {
+                    ClipboardEvent::Selection { selection, .. } => {
+                        let before = self.clipboard.selection_owner(*selection);
+                        Some((*selection, before))
+                    }
+                    _ => None,
+                };
+                self.clipboard.handle_event(event);
+                self.drain_clipboard_requests();
+                if let Some((selection, before)) = selection_change {
+                    let after = self.clipboard.selection_owner(selection);
+                    if before != after {
+                        self.actions
+                            .push(Action::ClipboardSelectionChanged {
+                                selection,
+                                owner: after,
+                            });
+                    }
+                }
             }
         }
     }

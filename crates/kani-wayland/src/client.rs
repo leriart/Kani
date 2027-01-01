@@ -11,14 +11,14 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::fmt;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, FromRawFd};
 
 use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{BindError, GlobalError, GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region,
-    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
 };
 use wayland_client::{
     ConnectError, Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
@@ -36,6 +36,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 use crate::handle::SurfaceHandle;
 use crate::input::{InputRegion, Rect};
+use crate::pointer::{AxisSource as InputAxisSource, PointerAxis, TouchEvent};
 use crate::scale::ScaleState;
 use crate::spec::{
     Anchors, KeyboardInteractivity, Layer, ResolvedSpec, SurfaceKind, WindowSpec,
@@ -217,6 +218,7 @@ struct LivePopup {
 struct SeatRuntime {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    touch: Option<wl_touch::WlTouch>,
     name: Option<String>,
 }
 
@@ -225,6 +227,7 @@ impl SeatRuntime {
         Self {
             keyboard: None,
             pointer: None,
+            touch: None,
             name: None,
         }
     }
@@ -250,6 +253,9 @@ struct ClientState {
     wl_targets: HashMap<ObjectId, FocusTarget>,
     last_input_serial: u32,
     pending_redraws: Vec<FrameInfo>,
+    axis_source: InputAxisSource,
+    axis_discrete: [Option<i32>; 2],
+    last_touch_time: u32,
 }
 
 impl ClientState {
@@ -279,6 +285,9 @@ impl ClientState {
             wl_targets: HashMap::new(),
             last_input_serial: 0,
             pending_redraws: Vec::new(),
+            axis_source: InputAxisSource::Wheel,
+            axis_discrete: [None, None],
+            last_touch_time: 0,
         }
     }
 
@@ -760,6 +769,16 @@ impl WaylandClient {
                 }
                 self.state.retry_pending_grabs();
             }
+            // Input/IME/clipboard actions are consumed by the headless model
+            // and future protocol adapters; the minimal live client ignores
+            // them until the corresponding globals are bound.
+            Action::PointerFrame(_)
+            | Action::TouchFrame(_)
+            | Action::TextInputRequest(_)
+            | Action::TextInputEdit(_)
+            | Action::InputMethodRequest(_)
+            | Action::ClipboardRequest(_)
+            | Action::ClipboardSelectionChanged { .. } => {}
         }
         Ok(())
     }
@@ -1215,6 +1234,88 @@ fn anchor_bits(anchors: Anchors) -> zwlr_layer_surface_v1::Anchor {
     zwlr_layer_surface_v1::Anchor::from_bits_truncate(anchors.bits_u32())
 }
 
+fn map_pointer_axis(axis: WEnum<wl_pointer::Axis>) -> Option<PointerAxis> {
+    match axis {
+        WEnum::Value(wl_pointer::Axis::VerticalScroll) => Some(PointerAxis::VerticalScroll),
+        WEnum::Value(wl_pointer::Axis::HorizontalScroll) => Some(PointerAxis::HorizontalScroll),
+        _ => None,
+    }
+}
+
+fn pointer_axis_index(axis: WEnum<wl_pointer::Axis>) -> Option<usize> {
+    match axis {
+        WEnum::Value(wl_pointer::Axis::VerticalScroll) => Some(0),
+        WEnum::Value(wl_pointer::Axis::HorizontalScroll) => Some(1),
+        _ => None,
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _touch: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_touch::Event::Down {
+                serial,
+                time,
+                surface,
+                id,
+                x,
+                y,
+            } => {
+                state.last_input_serial = serial;
+                state.last_touch_time = time;
+                if let Some(target) = state.resolve_target(&surface) {
+                    state.model.handle_event(CompositorEvent::Touch(TouchEvent::Down {
+                        id,
+                        target,
+                        x,
+                        y,
+                        time,
+                        serial,
+                    }));
+                }
+            }
+            wl_touch::Event::Up { serial, time, id } => {
+                state.last_input_serial = serial;
+                state.last_touch_time = time;
+                state.model.handle_event(CompositorEvent::Touch(TouchEvent::Up {
+                    id,
+                    time,
+                    serial,
+                }));
+            }
+            wl_touch::Event::Motion { time, id, x, y } => {
+                state.last_touch_time = time;
+                state.model.handle_event(CompositorEvent::Touch(TouchEvent::Motion {
+                    id,
+                    x,
+                    y,
+                    time,
+                }));
+            }
+            wl_touch::Event::Frame => {
+                state
+                    .model
+                    .handle_event(CompositorEvent::Touch(TouchEvent::Frame {
+                        time: state.last_touch_time,
+                    }));
+            }
+            wl_touch::Event::Cancel => {
+                state
+                    .model
+                    .handle_event(CompositorEvent::Touch(TouchEvent::Cancel));
+            }
+            _ => {}
+        }
+    }
+}
+
 fn keyboard_mode(
     mode: KeyboardInteractivity,
     layer_shell_version: u32,
@@ -1483,6 +1584,11 @@ impl Dispatch<wl_seat::WlSeat, ()> for ClientState {
                 {
                     runtime.pointer = Some(seat.get_pointer(qh, ()));
                 }
+                if capabilities.contains(wl_seat::Capability::Touch)
+                    && runtime.touch.is_none()
+                {
+                    runtime.touch = Some(seat.get_touch(qh, ()));
+                }
                 if state.primary_seat.is_none() {
                     state.primary_seat = Some(seat.clone());
                 }
@@ -1544,6 +1650,38 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientState {
                     state: key_state,
                     time,
                     serial,
+                });
+            }
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                if matches!(format, WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)) {
+                    let mut file = File::from(fd);
+                    let mut keymap = String::new();
+                    if file
+                        .by_ref()
+                        .take(size.min(8 * 1024 * 1024) as u64)
+                        .read_to_string(&mut keymap)
+                        .is_ok()
+                    {
+                        state
+                            .model
+                            .handle_event(CompositorEvent::KeyboardKeymap { keymap });
+                    }
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                serial,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            } => {
+                state.last_input_serial = serial;
+                state.model.handle_event(CompositorEvent::KeyboardModifiers {
+                    serial,
+                    depressed: mods_depressed,
+                    latched: mods_latched,
+                    locked: mods_locked,
+                    group,
                 });
             }
             _ => {}
@@ -1612,6 +1750,52 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
                     time,
                     serial,
                 });
+            }
+            wl_pointer::Event::AxisSource { axis_source } => {
+                state.axis_source = match axis_source {
+                    WEnum::Value(wl_pointer::AxisSource::Wheel) => InputAxisSource::Wheel,
+                    WEnum::Value(wl_pointer::AxisSource::Finger) => InputAxisSource::Finger,
+                    WEnum::Value(wl_pointer::AxisSource::Continuous) => {
+                        InputAxisSource::Continuous
+                    }
+                    WEnum::Value(wl_pointer::AxisSource::WheelTilt) => InputAxisSource::WheelTilt,
+                    _ => InputAxisSource::Wheel,
+                };
+            }
+            wl_pointer::Event::AxisDiscrete { axis, discrete } => {
+                if let Some(index) = pointer_axis_index(axis) {
+                    state.axis_discrete[index] = Some(discrete);
+                }
+            }
+            wl_pointer::Event::Axis {
+                time,
+                axis,
+                value,
+            } => {
+                if let Some(axis) = map_pointer_axis(axis) {
+                    let index = match axis {
+                        PointerAxis::VerticalScroll => 0,
+                        PointerAxis::HorizontalScroll => 1,
+                    };
+                    let discrete = state.axis_discrete[index].take();
+                    state.model.handle_event(CompositorEvent::PointerAxis {
+                        time,
+                        axis,
+                        value,
+                        source: state.axis_source,
+                        discrete,
+                    });
+                }
+            }
+            wl_pointer::Event::AxisStop { time, axis } => {
+                if let Some(axis) = map_pointer_axis(axis) {
+                    state
+                        .model
+                        .handle_event(CompositorEvent::PointerAxisStop { time, axis });
+                }
+            }
+            wl_pointer::Event::Frame => {
+                state.model.handle_event(CompositorEvent::PointerFrame);
             }
             _ => {}
         }

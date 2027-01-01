@@ -28,20 +28,47 @@
 //! ```
 
 pub mod client;
+pub mod clipboard;
 pub mod event_loop;
 pub mod handle;
+pub mod ime;
 pub mod input;
+pub mod pointer;
 pub mod pool;
 pub mod scale;
 pub mod spec;
 pub mod state;
+pub mod xkb;
 
 pub use client::{ClientError, FrameInfo, SurfaceCapabilities, WaylandClient};
+pub use clipboard::{
+    ClipboardContent, ClipboardError, ClipboardEvent, ClipboardHistoryEntry, ClipboardOffer,
+    ClipboardRequest, ClipboardState, ClipboardTransfer, DndAction, DndState, OfferId,
+    OfferOrigin, SelectionKind, SelectionOwner, SelectionState, TransferId, DEFAULT_MAX_HISTORY,
+    DEFAULT_MAX_TRANSFER_BYTES, MIME_HTML, MIME_PNG, MIME_TEXT, MIME_TEXT_PLAIN, MIME_URI_LIST,
+    MIME_UTF8,
+};
 pub use event_loop::EventLoop;
 pub use handle::SurfaceHandle;
+pub use ime::{
+    AppliedTextEdit, ContentType, DispatchOutcome, EngineInputAdapter, InputMethodEvent,
+    InputMethodRequest, InputMethodState, KeyTextDispatch, Preedit, SurroundingText,
+    TextChangeCause, TextInputEvent, TextInputRequest, TextInputState, content_hint,
+    content_purpose,
+};
 pub use input::{InputRegion, Rect};
+pub use pointer::{
+    ActiveGesture, AxisSource, AxisValue, BTN_BACK, BTN_EXTRA, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE,
+    BTN_RIGHT, BTN_SIDE, BTN_TASK, DetectedGesture, GestureConfig, GestureError, GestureEvent,
+    GestureKind, GesturePhase, GestureState, GestureSummary, InputRouter, PointerAxis, PointerEvent,
+    PointerFrame, PointerState, TouchEvent, TouchFrame, TouchGestureRecognizer, TouchPoint,
+    TouchState,
+};
 pub use pool::{AcquiredSlot, PoolSlot, SurfaceKey, SurfacePool};
 pub use scale::{ScaleSnapshot, ScaleState, configured_size, xdg_configured_size};
+pub use xkb::{
+    KeyChord, KeyOutput, Keysym, Modifiers, XkbError, XkbKeymap, XkbState, keysym_from_name,
+};
 pub use spec::{
     Anchors, ExclusiveZonePolicy, KeyboardInteractivity, Layer, Margins, NamespaceClass,
     ResolvedSpec, SpecError, SurfaceKind, WindowSpec,
