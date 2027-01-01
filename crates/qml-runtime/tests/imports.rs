@@ -50,3 +50,12 @@ fn load_str_uses_explicit_shell_root_for_root_imports() {
     assert_eq!(engine.get_property(root, "answer").unwrap(), QmlValue::Number(7.0));
     assert_eq!(engine.get_property(root, "value").unwrap(), QmlValue::Number(42.0));
 }
+
+#[test]
+fn pragma_library_modules_share_state_across_importers() {
+    let mut engine = Engine::new();
+    engine.set_shell_root(fixture(""));
+    let root = engine.load_file(fixture("library_shared.qml")).unwrap();
+    assert_eq!(engine.get_property(root, "total").unwrap(), QmlValue::Number(6.0));
+    assert!(engine.diagnostics().is_empty(), "{:?}", engine.diagnostics());
+}

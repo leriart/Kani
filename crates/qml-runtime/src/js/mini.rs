@@ -2634,6 +2634,12 @@ impl<'a> Interp<'a> {
         }
         let mut last = QmlValue::Undefined;
         for stmt in statements {
+            // Function declarations were installed above (hoisted); executing
+            // them again would create duplicate closures and overwrite the
+            // hoisted binding.
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                continue;
+            }
             match self.exec_stmt(stmt)? {
                 JsFlow::Normal(value) => last = value,
                 other => return Ok(other),
@@ -2947,6 +2953,127 @@ impl<'a> Interp<'a> {
         None
     }
 
+    /// Fast read of a member from a local map/array without deep-cloning the
+    /// whole container first. Returns `None` when the full member resolution
+    /// path is needed (accessors, prototypes, methods).
+    fn local_member_fast(&self, name: &str, property: &str) -> Option<QmlValue> {
+        for scope in self.scopes.iter().rev() {
+            let borrowed = scope.borrow();
+            let Some(value) = borrowed.get(name) else {
+                continue;
+            };
+            return match value {
+                QmlValue::Map(map) => {
+                    if is_internal_key(property) {
+                        None
+                    } else if let Some(value) = map.get(property) {
+                        Some(value.clone())
+                    } else if !matches!(
+                        property,
+                        "toString" | "valueOf" | "hasOwnProperty" | "propertyIsEnumerable"
+                    ) && !map.keys().any(|key| is_internal_key(key))
+                    {
+                        Some(QmlValue::Undefined)
+                    } else {
+                        None
+                    }
+                }
+                QmlValue::Array(values) => {
+                    if property == "length" {
+                        Some(QmlValue::Number(values.len() as f64))
+                    } else {
+                        parse_index(property).map(|index| {
+                            values.get(index).cloned().unwrap_or(QmlValue::Undefined)
+                        })
+                    }
+                }
+                QmlValue::String(text) => {
+                    if property == "length" {
+                        Some(QmlValue::Number(text.chars().count() as f64))
+                    } else if let Some(index) = parse_index(property) {
+                        Some(
+                            text.chars()
+                                .nth(index)
+                                .map(|ch| QmlValue::String(ch.to_string()))
+                                .unwrap_or(QmlValue::Undefined),
+                        )
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+
+    fn local_is_indexable(&self, name: &str) -> bool {
+        for scope in self.scopes.iter().rev() {
+            let borrowed = scope.borrow();
+            let Some(value) = borrowed.get(name) else {
+                continue;
+            };
+            return matches!(
+                value,
+                QmlValue::Array(_) | QmlValue::Map(_) | QmlValue::String(_)
+            );
+        }
+        false
+    }
+
+    fn local_index_fast(&self, name: &str, index: &QmlValue) -> Option<QmlValue> {
+        for scope in self.scopes.iter().rev() {
+            let borrowed = scope.borrow();
+            let Some(value) = borrowed.get(name) else {
+                continue;
+            };
+            return match value {
+                QmlValue::Array(values) => {
+                    if let Some(index) = index_to_usize(index) {
+                        Some(values.get(index).cloned().unwrap_or(QmlValue::Undefined))
+                    } else if index.to_js_string() == "length" {
+                        Some(QmlValue::Number(values.len() as f64))
+                    } else {
+                        Some(QmlValue::Undefined)
+                    }
+                }
+                QmlValue::String(text) => {
+                    let key = index.to_js_string();
+                    if key == "length" {
+                        Some(QmlValue::Number(text.chars().count() as f64))
+                    } else if let Some(index) = index_to_usize(index) {
+                        Some(
+                            text.chars()
+                                .nth(index)
+                                .map(|ch| QmlValue::String(ch.to_string()))
+                                .unwrap_or(QmlValue::Undefined),
+                        )
+                    } else {
+                        Some(QmlValue::Undefined)
+                    }
+                }
+                QmlValue::Map(map) => {
+                    let key = index.to_js_string();
+                    if is_internal_key(&key) {
+                        None
+                    } else if let Some(value) = map.get(&key) {
+                        Some(value.clone())
+                    } else if !matches!(
+                        key.as_str(),
+                        "toString" | "valueOf" | "hasOwnProperty" | "propertyIsEnumerable"
+                    ) && !map.keys().any(|key| is_internal_key(key))
+                    {
+                        Some(QmlValue::Undefined)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+
     fn local_scope(&self, name: &str) -> Option<Scope> {
         for scope in self.scopes.iter().rev() {
             if scope.borrow().contains_key(name) {
@@ -3080,21 +3207,16 @@ impl<'a> Interp<'a> {
             }
             initial.insert("arguments".to_string(), QmlValue::Array(args.clone()));
         }
-        let mut fast_bound: Vec<(usize, String)> = Vec::new();
-        let mut slow_bind = false;
-        for (index, param) in closure.params.iter().enumerate() {
-            match &param.pattern {
-                Pattern::Ident(name) if !param.rest => fast_bound.push((index, name.clone())),
-                _ => {
-                    slow_bind = true;
-                    break;
-                }
-            }
-        }
+        let slow_bind = closure
+            .params
+            .iter()
+            .any(|param| param.rest || !matches!(param.pattern, Pattern::Ident(_)));
         if !slow_bind {
-            for (index, name) in fast_bound {
-                let value = args.get(index).cloned().unwrap_or(QmlValue::Undefined);
-                initial.insert(name, value);
+            for (index, param) in closure.params.iter().enumerate() {
+                if let Pattern::Ident(name) = &param.pattern {
+                    let value = args.get(index).cloned().unwrap_or(QmlValue::Undefined);
+                    initial.insert(name.clone(), value);
+                }
             }
         }
         let params_scope = Rc::new(RefCell::new(initial));
@@ -4295,7 +4417,12 @@ impl<'a> Interp<'a> {
             }
             Expr::Member { object, property } => {
                 if let Expr::Ident(name) = object.as_ref() {
-                    if self.lookup_local(name).is_none() {
+                    if matches!(
+                        name.as_str(),
+                        "Object" | "Array" | "String" | "Number" | "Boolean"
+                            | "Math" | "JSON" | "Date" | "RegExp" | "console"
+                    ) && self.lookup_local(name).is_none()
+                    {
                         if matches!(
                             name.as_str(),
                             "Object" | "Array" | "String" | "Number" | "Boolean"
@@ -4378,10 +4505,26 @@ impl<'a> Interp<'a> {
                         }
                     }
                 }
+                if let Expr::Ident(name) = object.as_ref() {
+                    if let Some(value) = self.local_member_fast(name, property) {
+                        return Ok(value);
+                    }
+                }
                 let object_value = self.eval_expr(object)?;
                 self.read_member(&object_value, property)
             }
             Expr::Index { object, index } => {
+                if let Expr::Ident(name) = object.as_ref() {
+                    if self.local_is_indexable(name) && expr_is_pure_index(index) {
+                        let index_value = self.eval_expr(index)?;
+                        if let Some(value) = self.local_index_fast(name, &index_value) {
+                            return Ok(value);
+                        }
+                        if let Some(object_value) = self.lookup_local(name) {
+                            return self.read_index(&object_value, &index_value);
+                        }
+                    }
+                }
                 let object_value = self.eval_expr(object)?;
                 let index_value = self.eval_expr(index)?;
                 self.read_index(&object_value, &index_value)
@@ -4524,6 +4667,23 @@ impl<'a> Interp<'a> {
                 if !is_internal_key(property) {
                     if let Some(value) = map.get(property) {
                         return Ok(value.clone());
+                    }
+                    if !map.keys().any(|key| is_internal_key(key)) {
+                        return Ok(match property {
+                            "toString" => QmlValue::Function(FunctionRef::Builtin(
+                                "Object.toString".into(),
+                            )),
+                            "valueOf" => QmlValue::Function(FunctionRef::Builtin(
+                                "Object.valueOf".into(),
+                            )),
+                            "hasOwnProperty" => QmlValue::Function(FunctionRef::Builtin(
+                                "Object.hasOwnProperty".into(),
+                            )),
+                            "propertyIsEnumerable" => QmlValue::Function(FunctionRef::Builtin(
+                                "Object.propertyIsEnumerable".into(),
+                            )),
+                            _ => QmlValue::Undefined,
+                        });
                     }
                 }
                 if let Some(QmlValue::String(pattern)) = map.get("__regex") {
@@ -4827,6 +4987,11 @@ impl<'a> Interp<'a> {
                 Err(JsError::new(format!("unknown identifier '{name}'")))
             }
             AssignTarget::Member { object, property } => {
+                if let Expr::Ident(name) = object.as_ref() {
+                    if let Some(value) = self.local_member_fast(name, property) {
+                        return Ok(value);
+                    }
+                }
                 let object_value = self.eval_expr(object)?;
                 self.read_member(&object_value, property)
             }
@@ -5234,7 +5399,12 @@ impl<'a> Interp<'a> {
         // Special-cased global namespaces and constructors.
         if let Expr::Member { object, property } = callee {
             if let Expr::Ident(namespace) = object.as_ref() {
-                if self.lookup_local(namespace).is_none() {
+                if matches!(
+                    namespace.as_str(),
+                    "Math" | "console" | "Date" | "Qt" | "Array" | "Number" | "Object"
+                        | "String" | "JSON"
+                ) && self.lookup_local(namespace).is_none()
+                {
                     match namespace.as_str() {
                         "Math" => {
                             let args = self.eval_args(args_expr)?;
@@ -5604,53 +5774,61 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            if property == "call" {
-                if let Some(result) = self.try_prototype_call(object, args_expr)? {
-                    return Ok(result);
-                }
-            }
-            if is_callback_method(property) && !args_expr.is_empty() {
-                if let Some(result) = self.try_array_callback_method(object, property, args_expr)? {
-                    return Ok(result);
-                }
-            }
             if matches!(
                 property.as_str(),
-                "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "sort" | "fill" | "copyWithin"
+                "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "fill" | "copyWithin"
             ) {
                 if let Some(result) = self.try_mutate_array_method(object, property, args_expr)? {
                     return Ok(result);
                 }
             }
-            let mut receiver = self.eval_expr(object)?;
-            let args = self.eval_args(args_expr)?;
-            let write_back = match &receiver {
-                QmlValue::Array(_) => matches!(
-                    property.as_str(),
-                    "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "sort" | "fill" | "copyWithin"
-                ),
-                QmlValue::Map(map) => {
-                    map.contains_key("__date_ms")
-                        || map.contains_key("__set")
-                        || map.contains_key("__map")
-                        || map.contains_key("__ctor")
-                        || map.contains_key("__regex")
-                        || matches!(map.get(property), Some(QmlValue::Function(_)))
+            if property == "call" {
+                let receiver = self.eval_expr(object)?;
+                if let Some(result) = self.try_prototype_call_value(&receiver, args_expr)? {
+                    return Ok(result);
                 }
-                _ => false,
-            };
-            let result = self.call_method_on_value_mut(&mut receiver, property, args)?;
-            if write_back {
-                if let Ok(target) = expr_to_target((**object).clone()) {
-                    let _ = self.write_target(&target, receiver);
-                }
+                let args = self.eval_args(args_expr)?;
+                return self.finish_member_call(object, receiver, property, args);
             }
-            Ok(result)
+            let receiver = self.eval_expr(object)?;
+            let args = self.eval_args(args_expr)?;
+            self.finish_member_call(object, receiver, property, args)
         } else {
             let callee_value = self.eval_expr(callee)?;
             let args = self.eval_args(args_expr)?;
             self.invoke_value(callee_value, args)
         }
+    }
+
+    fn finish_member_call(
+        &mut self,
+        object: &Expr,
+        mut receiver: QmlValue,
+        property: &str,
+        args: Vec<QmlValue>,
+    ) -> Result<QmlValue, JsError> {
+        let write_back = match &receiver {
+            QmlValue::Array(_) => matches!(
+                property,
+                "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "sort" | "fill" | "copyWithin"
+            ),
+            QmlValue::Map(map) => {
+                map.contains_key("__date_ms")
+                    || map.contains_key("__set")
+                    || map.contains_key("__map")
+                    || map.contains_key("__ctor")
+                    || map.contains_key("__regex")
+                    || matches!(map.get(property), Some(QmlValue::Function(_)))
+            }
+            _ => false,
+        };
+        let result = self.call_method_on_value_mut(&mut receiver, property, args)?;
+        if write_back {
+            if let Ok(target) = expr_to_target(object.clone()) {
+                let _ = self.write_target(&target, receiver);
+            }
+        }
+        Ok(result)
     }
 
     fn array_from_call(&mut self, args: &[QmlValue]) -> Result<QmlValue, JsError> {
@@ -6244,7 +6422,7 @@ impl<'a> Interp<'a> {
     }
 
     fn eval_args(&mut self, args_expr: &[Expr]) -> Result<Vec<QmlValue>, JsError> {
-        let mut args = Vec::new();
+        let mut args = Vec::with_capacity(args_expr.len());
         for arg in args_expr {
             if let Expr::Spread(inner) = arg {
                 let spread = self.eval_expr(inner)?;
@@ -6709,14 +6887,13 @@ impl<'a> Interp<'a> {
         Ok(current)
     }
 
-    fn try_prototype_call(
+    fn try_prototype_call_value(
         &mut self,
-        object: &Expr,
+        receiver_value: &QmlValue,
         args_expr: &[Expr],
     ) -> Result<Option<QmlValue>, JsError> {
-        let target = self.eval_expr(object)?;
-        let kind = match target {
-            QmlValue::Function(FunctionRef::Builtin(kind)) => kind,
+        let kind = match receiver_value {
+            QmlValue::Function(FunctionRef::Builtin(kind)) => kind.clone(),
             _ => return Ok(None),
         };
         let Some((proto_name, method)) = kind.split_once('.') else {
@@ -6816,77 +6993,31 @@ impl<'a> Interp<'a> {
         Ok(Some(result))
     }
 
-    fn try_array_callback_method(
-        &mut self,
-        object: &Expr,
-        method: &str,
-        args_expr: &[Expr],
-    ) -> Result<Option<QmlValue>, JsError> {
-        let receiver = self.eval_expr(object)?;
-        let QmlValue::Array(values) = receiver else {
-            return Ok(None);
-        };
-        let Some(callback_expr) = args_expr.first() else {
-            return Ok(None);
-        };
-        let callback = self.eval_expr(callback_expr)?;
-        if !matches!(callback, QmlValue::Function(_)) {
-            return Ok(None);
-        }
-        let mut args = Vec::with_capacity(args_expr.len());
-        args.push(callback);
-        for expr in args_expr.iter().skip(1) {
-            args.push(self.eval_expr(expr)?);
-        }
-        let result = self.call_array_callback_values(&values, method, &args)?;
-        if method == "sort" {
-            if let QmlValue::Array(sorted) = &result {
-                if let Ok(target) = expr_to_target(object.clone()) {
-                    let _ = self.write_target(&target, QmlValue::Array(sorted.clone()));
-                }
-            }
-        }
-        Ok(Some(result))
-    }
-
     fn try_mutate_array_method(
         &mut self,
         object: &Expr,
         method: &str,
         args_expr: &[Expr],
     ) -> Result<Option<QmlValue>, JsError> {
-        // Only mutate when the receiver is an assignable path (local ident,
-        // member or index). Temporary literals stay immutable.
-        let target = match expr_to_target(object.clone()) {
-            Ok(target) => target,
-            Err(_) => return Ok(None),
-        };
-        // Fast path: local array slot.
-        if let AssignTarget::Ident(name) = &target {
-            let is_local_array = matches!(self.lookup_local(name), Some(QmlValue::Array(_)));
-            if is_local_array {
-                let args = self.eval_args(args_expr)?;
-                if let Some(scope) = self.local_scope(name) {
-                    let mut borrowed = scope.borrow_mut();
-                    if let Some(QmlValue::Array(values)) = borrowed.get_mut(name) {
-                        let result = mutate_array_in_place(values, method, &args)?;
-                        return Ok(Some(result));
-                    }
-                }
-                return Ok(None);
-            }
-            if self.lookup_local(name).is_some() {
-                return Ok(None);
-            }
-        }
-        let current = self.read_target(&target)?;
-        let QmlValue::Array(mut values) = current else {
+        // Fast path for local array slots: mutate in place without cloning the
+        // receiver first. Other receivers continue through the generic path
+        // (which evaluates the receiver and arguments exactly once).
+        let Expr::Ident(name) = object else {
             return Ok(None);
         };
+        let is_local_array = matches!(self.lookup_local(name), Some(QmlValue::Array(_)));
+        if !is_local_array {
+            return Ok(None);
+        }
         let args = self.eval_args(args_expr)?;
-        let result = mutate_array_in_place(&mut values, method, &args)?;
-        self.write_target(&target, QmlValue::Array(values))?;
-        Ok(Some(result))
+        if let Some(scope) = self.local_scope(name) {
+            let mut borrowed = scope.borrow_mut();
+            if let Some(QmlValue::Array(values)) = borrowed.get_mut(name) {
+                let result = mutate_array_in_place(values, method, &args)?;
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
     }
 
     fn call_qml_function(
@@ -7034,6 +7165,22 @@ fn parse_index(property: &str) -> Option<usize> {
         return None;
     }
     property.parse::<usize>().ok()
+}
+
+fn expr_is_pure_index(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(_) | Expr::String(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined
+        | Expr::Ident(_) => true,
+        Expr::Unary { op, expr }
+            if matches!(op, UnOp::Not | UnOp::Neg | UnOp::Pos | UnOp::BitNot) =>
+        {
+            expr_is_pure_index(expr)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_is_pure_index(left) && expr_is_pure_index(right)
+        }
+        _ => false,
+    }
 }
 
 fn index_to_usize(index: &QmlValue) -> Option<usize> {

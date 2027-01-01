@@ -1176,3 +1176,39 @@ fn destructuring_member_targets_spread_getters_freeze_and_arguments() {
     assert_eq!(v[12], QmlValue::Bool(false));
     assert_eq!(v[13], QmlValue::Bool(true));
 }
+
+#[test]
+fn hoisting_member_receivers_and_callbacks_evaluate_once() {
+    let mut js = MiniJs::new();
+    let value = eval(
+        &mut js,
+        r#"
+        var ref = declared;
+        function declared() { return 1; }
+        var firstIdentity = ref === declared;
+
+        var receiverCalls = 0;
+        function getArray() { receiverCalls += 1; return [1, 2]; }
+        getArray().push(3);
+
+        var callbackCalls = 0;
+        function makeCallback() { callbackCalls += 1; return x => x * 2; }
+        var mapped = [1, 2, 3].map(makeCallback());
+
+        var target = { base: 4, add(a, b) { return this.base + a + b; } };
+        var targetCalls = 0;
+        function getTarget() { targetCalls += 1; return target; }
+        var sum = Object.prototype.hasOwnProperty.call(getTarget(), "base")
+            ? getTarget().add.call(getTarget(), 2, 3) : 0;
+
+        [firstIdentity, receiverCalls, callbackCalls, mapped[2], targetCalls, sum]
+        "#,
+    );
+    let QmlValue::Array(v) = value else { panic!("expected array"); };
+    assert_eq!(v[0], QmlValue::Bool(true));
+    assert_eq!(v[1], QmlValue::Number(1.0));
+    assert_eq!(v[2], QmlValue::Number(1.0));
+    assert_eq!(v[3], QmlValue::Number(6.0));
+    assert_eq!(v[4], QmlValue::Number(3.0));
+    assert_eq!(v[5], QmlValue::Number(9.0));
+}

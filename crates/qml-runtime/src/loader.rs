@@ -75,6 +75,50 @@ impl ImportContext {
     }
 }
 
+fn script_is_pragma_library(source: &str) -> bool {
+    let mut in_block_comment = false;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if in_block_comment {
+            if let Some(rest) = trimmed.split_once("*/").map(|(_, rest)| rest) {
+                in_block_comment = false;
+                let rest = rest.trim();
+                if !rest.is_empty() {
+                    return rest == ".pragma library";
+                }
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/*") {
+            if rest.contains("*/") {
+                let after = rest.split_once("*/").map(|(_, after)| after.trim()).unwrap_or("");
+                if after.is_empty() {
+                    continue;
+                }
+                return after == ".pragma library";
+            }
+            in_block_comment = true;
+            continue;
+        }
+        return trimmed == ".pragma library";
+    }
+    false
+}
+
+/// Parsed pieces of an imported JavaScript module, cached by source path so
+/// repeated QML imports only evaluate module state instead of re-scanning the
+/// file every time.
+#[derive(Debug, Clone)]
+pub(crate) struct ScriptTemplate {
+    pub pragma_library: bool,
+    pub functions: Vec<FunctionDef>,
+    pub constants: Vec<(String, String)>,
+    pub iifes: Vec<String>,
+}
+
 /// Result of one incremental asynchronous instantiation step.
 pub(crate) struct AsyncNode {
     /// Object created (or synchronously instantiated subtree root).
@@ -1018,6 +1062,8 @@ impl Engine {
         }
         self.singletons
             .retain(|_, object| self.objects.contains_key(object));
+        self.library_scripts
+            .retain(|_, object| self.objects.contains_key(object));
     }
 
     fn resolve_type(
@@ -1468,43 +1514,84 @@ impl Engine {
         imports: &ImportContext,
     ) -> Result<(), LoadError> {
         for (alias, path) in &imports.scripts {
-            let source = std::fs::read_to_string(path).map_err(|error| LoadError::Io {
-                path: path.display().to_string(),
-                message: error.to_string(),
-            })?;
-            let functions = parse_script_functions(&source);
-            let constants = parse_script_constants(&source);
-            let iifes = parse_script_iifes(&source);
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let template = if let Some(template) = self.script_templates.get(&canonical) {
+                Rc::clone(template)
+            } else {
+                let source = std::fs::read_to_string(path).map_err(|error| LoadError::Io {
+                    path: path.display().to_string(),
+                    message: error.to_string(),
+                })?;
+                let pragma_library = script_is_pragma_library(&source);
+                let template = Rc::new(ScriptTemplate {
+                    pragma_library,
+                    functions: parse_script_functions(&source),
+                    constants: parse_script_constants(&source),
+                    iifes: parse_script_iifes(&source),
+                });
+                self.script_templates
+                    .insert(canonical.clone(), Rc::clone(&template));
+                template
+            };
+            // `.pragma library` modules are process-wide singletons in QML:
+            // install and initialize them once per engine instead of cloning
+            // their constants for every importing component instance.
+            if template.pragma_library {
+                if let Some(existing) = self.library_scripts.get(&canonical).copied() {
+                    if self.objects.contains_key(&existing) {
+                        if let Some(scope_data) = self.scopes.get_mut(&scope) {
+                            scope_data.ids.insert(alias.clone(), existing);
+                        }
+                        continue;
+                    }
+                }
+            }
             let script_id = self.allocate_object_id();
+            let (script_scope, script_scope_object) = if template.pragma_library {
+                let script_scope = self.allocate_scope_id();
+                self.insert_scope(ScopeData {
+                    id: script_scope,
+                    parent: None,
+                    scope_object: script_id,
+                    ids: FastMap::default(),
+                    components: FastMap::default(),
+                });
+                (script_scope, script_id)
+            } else {
+                (scope, scope_object)
+            };
             let mut object = QmlObject::new(
                 script_id,
                 "Script",
                 BuiltinKind::Generic,
-                scope,
-                scope_object,
+                script_scope,
+                script_scope_object,
             );
             object.id_name = None;
-            for function in functions {
-                object.functions.insert(function.name.clone(), function);
+            for function in &template.functions {
+                object.functions.insert(function.name.clone(), function.clone());
             }
             self.insert_object(object);
             if let Some(scope_data) = self.scopes.get_mut(&scope) {
                 scope_data.ids.insert(alias.clone(), script_id);
             }
+            if template.pragma_library {
+                self.library_scripts.insert(canonical, script_id);
+            }
             // Export top-level constants as script-object values so functions
             // and `Namespace.NAME` references resolve them. Unsupported
             // initializers are skipped without breaking the import.
-            for (name, expr) in constants {
+            for (name, expr) in &template.constants {
                 let wrapped = format!("({expr})");
                 let value = self
                     .eval_constant(script_id, &wrapped)
                     .unwrap_or(QmlValue::Undefined);
                 if let Some(object) = self.objects.get_mut(&script_id) {
-                    object.dynamic_properties.insert(name, value);
+                    object.dynamic_properties.insert(name.clone(), value);
                 }
             }
-            for iife in iifes {
-                let _ = self.eval_constant(script_id, &iife);
+            for iife in &template.iifes {
+                let _ = self.eval_constant(script_id, iife);
             }
         }
         Ok(())
