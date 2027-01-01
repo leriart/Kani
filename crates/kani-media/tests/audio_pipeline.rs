@@ -2,9 +2,10 @@
 //! Deterministic software audio tests (no audio device or live process).
 
 use kani_media::{
-    AudioFormat, AudioMixer, AudioSink, MemoryAudioSink, NullAudioSink, PcmClip,
-    SoftwareAudioPlayer, decode_audio_source, decode_audio_with_ffmpeg, decode_raw_pcm,
-    decode_wav_bytes, decode_wav_file, ffmpeg_tools_available, synthesize_tone,
+    AudioBackendKind, AudioFormat, AudioMixer, AudioSink, CommandAudioSink, MemoryAudioSink,
+    NullAudioSink, PcmClip, PlayerCommandKind, SoftwareAudioPlayer, decode_audio_source,
+    decode_audio_with_ffmpeg, decode_raw_pcm, decode_wav_bytes, decode_wav_file,
+    ffmpeg_tools_available, resolve_audio_backend_with, synthesize_tone,
 };
 
 fn wav_16bit_stereo(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
@@ -176,4 +177,131 @@ fn ffmpeg_pcm_pipe_decode_when_available() {
     assert!(peak > 0.2 && peak <= 0.6, "peak {peak}");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_file(&wav_path);
+}
+
+#[test]
+fn backend_resolution_capture_fallback_and_explicit_command() {
+    // Isolated/tests: never real.
+    assert_eq!(
+        resolve_audio_backend_with(false, Some("pw-play"), Some("/bin/cat"), None),
+        AudioBackendKind::Capture
+    );
+    // Explicit capture override wins over PATH detection.
+    assert_eq!(
+        resolve_audio_backend_with(true, Some("capture"), None, Some("/usr/bin")),
+        AudioBackendKind::Capture
+    );
+    // Unknown backend label deterministically falls back to capture.
+    assert_eq!(
+        resolve_audio_backend_with(true, Some("nonsense-backend"), None, Some("/usr/bin")),
+        AudioBackendKind::Capture
+    );
+    // Explicit sink path: kind inferred from file name.
+    assert_eq!(
+        resolve_audio_backend_with(true, None, Some("/tmp/mock/pw-play"), None),
+        AudioBackendKind::Command {
+            kind: PlayerCommandKind::PwPlay,
+            program: "/tmp/mock/pw-play".to_string(),
+        }
+    );
+    assert_eq!(
+        resolve_audio_backend_with(true, None, Some("/tmp/mock/my-player"), None),
+        AudioBackendKind::Command {
+            kind: PlayerCommandKind::Generic,
+            program: "/tmp/mock/my-player".to_string(),
+        }
+    );
+    // Player label with a mock PATH directory.
+    let dir = std::env::temp_dir().join(format!("kani-media-backend-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("paplay"), b"#!/bin/sh\ncat >/dev/null\n").unwrap();
+    let path = dir.to_string_lossy().into_owned();
+    assert_eq!(
+        resolve_audio_backend_with(true, Some("paplay"), None, Some(&path)),
+        AudioBackendKind::Command {
+            kind: PlayerCommandKind::PaPlay,
+            program: "paplay".to_string(),
+        }
+    );
+    // Label whose program is absent from the mock PATH falls back.
+    assert_eq!(
+        resolve_audio_backend_with(true, Some("pw-play"), None, Some(&path)),
+        AudioBackendKind::Capture
+    );
+    // auto detection picks the mock paplay (skipping absent pw-*).
+    assert_eq!(
+        resolve_audio_backend_with(true, Some("auto"), None, Some(&path)),
+        AudioBackendKind::Command {
+            kind: PlayerCommandKind::PaPlay,
+            program: "paplay".to_string(),
+        }
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn command_sink_mock_child_cleanup_and_stats() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("kani-media-cmdsink-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock = dir.join("mock-player");
+    std::fs::write(&mock, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+    let mut perms = std::fs::metadata(&mock).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock, perms).unwrap();
+    let fmt = AudioFormat::new(48_000, 2);
+    let mut sink = CommandAudioSink::with_command(
+        fmt,
+        PlayerCommandKind::Generic,
+        &mock.to_string_lossy(),
+    )
+    .expect("mock command sink spawns");
+    assert!(sink.is_real());
+    assert!(sink.child_pid() > 0);
+    sink.write(fmt, &[0.25, -0.25, 0.5, -0.5]);
+    let stats = sink.stats();
+    assert_eq!(stats.written_frames, 2);
+    assert!(!stats.failed);
+    assert_eq!(stats.label, format!("generic:{}", mock.display()));
+    // Explicit shutdown kills/reaps; drop after shutdown is a no-op.
+    sink.shutdown();
+    assert!(!sink.child_running());
+    drop(sink);
+    // Missing program yields no sink (deterministic fallback upstream).
+    assert!(
+        CommandAudioSink::with_command(
+            fmt,
+            PlayerCommandKind::Generic,
+            "/nonexistent/kani-mock-player",
+        )
+        .is_none()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn software_player_seek_and_stats() {
+    let fmt = AudioFormat::new(48_000, 2);
+    let clip = synthesize_tone(fmt, 440.0, 100, 0.5);
+    let mut player = SoftwareAudioPlayer::new(fmt, Box::new(MemoryAudioSink::new()));
+    player.load_clip(clip);
+    player.play();
+    let _ = player.render_ms(20);
+    assert!(player.position_ms() > 0);
+    player.seek_ms(10);
+    assert!((player.position_ms() as i64 - 10).abs() <= 1);
+    player.seek_fraction(0.5);
+    assert!((player.position_ms() as i64 - 50).abs() <= 1);
+    player.set_volume(0.5);
+    assert_eq!(player.volume(), 0.5);
+    player.set_muted(true);
+    assert!(player.muted());
+    player.set_loops(2);
+    assert_eq!(player.loops(), 2);
+    let stats = player.sink_stats();
+    assert!(!stats.is_real);
+    assert_eq!(stats.label, "memory");
+    player.clear_and_shutdown();
+    assert_eq!(player.duration_ms(), 0);
 }

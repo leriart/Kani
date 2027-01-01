@@ -59,8 +59,9 @@ pub use ipc::{
     IPC_CAPABILITIES, IPC_PROTOCOL, IPC_PROTOCOL_VERSION,
 };
 pub use state::{
-    parse_screens, ClipboardSelection, RuntimeConfig, Screen, WaylandProtocolAction,
-    WaylandProtocolBackend, WaylandProtocolEvent,
+    parse_screens, AudioBackendConfig, AudioPlayerKind, ClipboardSelection, RuntimeConfig,
+    Screen, WaylandProtocolAction, WaylandProtocolBackend, WaylandProtocolEvent,
+    audio_program_available, resolve_audio_backend_config,
 };
 pub use x11::{
     X11HeadlessAction, X11HeadlessBackend, X11HeadlessPanel, X11HeadlessScreen, X11HeadlessWindow,
@@ -246,6 +247,13 @@ pub(crate) fn install_runtime_into(
     greetd::install_greetd_types(engine);
     platform::install_platform_types(engine);
 
+    // Install the resolved production audio backend (capture/null in
+    // isolated/test configs; a real PCM player child only when real
+    // processes are enabled and a command is available).
+    {
+        let resolved = shared.borrow().config.resolved_audio_backend();
+        qt_multimedia::install_audio_backend(resolved);
+    }
     crate::trace::phase("runtime_types_registered", "");
     quickshell::register_variants_hooks(engine, shared.clone());
     io::register_io_hooks(engine, shared.clone());
@@ -502,7 +510,29 @@ impl Runtime {
         Ok(root)
     }
 
+    /// Observable audio backend state/statistics (capture vs real command,
+    /// frames routed, child pid/running, diagnostics).
+    pub fn audio_backend_stats(&self) -> qt_multimedia::AudioBackendStats {
+        qt_multimedia::audio_backend_stats()
+    }
+
+    /// Per-MediaPlayer audio statistics for one object id from this
+    /// runtime's engine (frames produced / last gain / has clip).
+    pub fn player_audio_stats(&self, object: ObjectId) -> qt_multimedia::PlayerAudioStats {
+        qt_multimedia::player_audio_stats(object)
+    }
+
+    /// Kill/reap any real audio child and drop per-object audio state.
+    /// Called automatically on reload/unload; exposed for embedders/tests.
+    pub fn shutdown_audio(&mut self) {
+        qt_multimedia::shutdown_audio_backend();
+    }
+
     fn finish_reload(&mut self, root: ObjectId) {
+        // Reap any real audio child from the previous generation before it
+        // is destroyed below (destroy hooks clean up per-object state;
+        // this guarantees no orphan player processes after reload).
+        qt_multimedia::shutdown_audio_backend();
         self.release_wayland_protocol_resources();
         let previous_root = self.root.replace(root);
         let generation = {
@@ -530,6 +560,7 @@ impl Runtime {
     }
 
     fn begin_reload(&mut self) {
+        qt_multimedia::shutdown_audio_backend();
         self.release_wayland_protocol_resources();
         let generation = {
             let mut registry = ipc::lock_registry(&self.ipc);

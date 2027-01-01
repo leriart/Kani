@@ -24,7 +24,7 @@ use kani_host::{
     fallback_window_config, screens_from_outputs, HeadlessReport, HeadlessShell, ShellHost,
     X11LiveController,
 };
-use kani_runtime::{QmlCacheConfig, RuntimeConfig};
+use kani_runtime::{AudioBackendConfig, AudioPlayerKind, QmlCacheConfig, RuntimeConfig};
 use kani_session::{PopupRequest, ScreenInfo, SessionPlan, WindowId};
 use kani_wayland::{KeyState, PopupId, SurfacePhase};
 
@@ -183,6 +183,47 @@ fn runtime_config(isolated: bool) -> RuntimeConfig {
             .unwrap_or(true);
         let has_system_bus = system.is_some() || legacy.is_some();
         config = config.with_polkit_agent(polkit_enabled && has_system_bus);
+        // Production audio wiring: honour explicit `KANI_AUDIO_SINK` /
+        // `KANI_AUDIO_BACKEND` overrides, otherwise auto-detect the first
+        // available PCM player (pw-cat/pw-play/paplay/ffplay/aplay/cat).
+        // Detection only checks file existence on PATH (or an explicit
+        // path); the player child is spawned by the runtime only when real
+        // processes are enabled (non-isolated) and is killed/reaped on
+        // stop, destroy and reload. When no player is available the runtime
+        // deterministically falls back to the capture/null sink.
+        if let Some(program) = env_nonempty("KANI_AUDIO_SINK") {
+            let file_name = Path::new(&program)
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&program)
+                .to_string();
+            let kind = AudioPlayerKind::from_label(&file_name)
+                .unwrap_or(AudioPlayerKind::Generic);
+            config = config.with_audio_backend(AudioBackendConfig::Command {
+                program,
+                kind,
+            });
+        } else if let Some(backend) = env_nonempty("KANI_AUDIO_BACKEND") {
+            let lower = backend.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "capture" | "off" | "null" | "memory" | "none" => {
+                    config = config.with_audio_backend(AudioBackendConfig::Capture);
+                }
+                "auto" | "detect" => {
+                    config = config.with_audio_backend(AudioBackendConfig::Auto);
+                }
+                _ => {
+                    if let Some(kind) = AudioPlayerKind::from_label(&lower) {
+                        config = config.with_audio_backend(AudioBackendConfig::Command {
+                            program: kind.program_name().to_string(),
+                            kind,
+                        });
+                    } else {
+                        config = config.with_audio_backend(AudioBackendConfig::Capture);
+                    }
+                }
+            }
+        }
         config
     }
 }

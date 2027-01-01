@@ -31,10 +31,12 @@ pub mod image;
 mod transport;
 
 pub use audio::{
-    AudioFormat, AudioMixer, AudioSink, AudioVoice, CommandAudioSink, MemoryAudioSink,
-    NullAudioSink, PcmClip, PlayerCommandKind, SoftwareAudioPlayer, available_player_command,
-    decode_audio_source, decode_audio_with_ffmpeg, decode_raw_pcm, decode_wav_bytes,
-    decode_wav_file, synthesize_tone,
+    AUDIO_BACKEND_ENV, AUDIO_SINK_ENV, AudioBackendKind, AudioFormat, AudioMixer, AudioSink,
+    AudioSinkStats, AudioVoice, CommandAudioSink, MemoryAudioSink, NullAudioSink, PcmClip,
+    PlayerCommandKind, SoftwareAudioPlayer, audio_backend_from_environment,
+    available_player_command, available_player_command_in_path, decode_audio_source,
+    decode_audio_with_ffmpeg, decode_raw_pcm, decode_wav_bytes, decode_wav_file,
+    resolve_audio_backend, resolve_audio_backend_with, synthesize_tone,
 };
 pub use ffmpeg::{FfmpegCliBackend, ffmpeg_tools_available, parse_ffprobe_flat, tools_available};
 pub use hub::{

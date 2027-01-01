@@ -590,6 +590,27 @@ pub fn decode_audio_source(source: &str, format: AudioFormat) -> Result<PcmClip,
     decode_audio_with_ffmpeg(path, format)
 }
 
+/// Observable state of an [`AudioSink`] (backend label, real-device flag,
+/// cumulative frames and failure state) for diagnostics and tests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioSinkStats {
+    pub label: String,
+    pub is_real: bool,
+    pub written_frames: u64,
+    pub failed: bool,
+}
+
+impl AudioSinkStats {
+    pub fn capture_null() -> Self {
+        Self {
+            label: "capture/null".to_string(),
+            is_real: false,
+            written_frames: 0,
+            failed: false,
+        }
+    }
+}
+
 /// Audio output sink abstraction. Implementations receive interleaved f32
 /// samples in `AudioFormat`; `write` must never block forever and must be
 /// safe in tests (the deterministic memory sink simply appends).
@@ -600,6 +621,19 @@ pub trait AudioSink: fmt::Debug {
     fn is_real(&self) -> bool {
         false
     }
+    /// Backend state snapshot for diagnostics/tests.
+    fn stats(&self) -> AudioSinkStats {
+        AudioSinkStats {
+            label: "custom".to_string(),
+            is_real: self.is_real(),
+            written_frames: 0,
+            failed: false,
+        }
+    }
+    /// Release real resources (process sinks kill/reap their child). The
+    /// default implementation (memory/null sinks) has nothing to release;
+    /// dropping the sink always performs the same cleanup.
+    fn shutdown(&mut self) {}
 }
 
 /// Deterministic in-memory sink for tests (records produced PCM frames).
@@ -678,6 +712,15 @@ impl AudioSink for MemoryAudioSink {
         self.write_frames += (samples.len() / format.channels.max(1) as usize) as u64;
         self.samples.extend_from_slice(samples);
     }
+
+    fn stats(&self) -> AudioSinkStats {
+        AudioSinkStats {
+            label: "memory".to_string(),
+            is_real: false,
+            written_frames: self.write_frames,
+            failed: false,
+        }
+    }
 }
 
 /// Sink that discards audio (default headless behavior).
@@ -686,6 +729,10 @@ pub struct NullAudioSink;
 
 impl AudioSink for NullAudioSink {
     fn write(&mut self, _format: AudioFormat, _samples: &[f32]) {}
+
+    fn stats(&self) -> AudioSinkStats {
+        AudioSinkStats::capture_null()
+    }
 }
 
 /// Supported external player command for optional real audio output.
@@ -696,32 +743,215 @@ pub enum PlayerCommandKind {
     PaPlay,
     Ffplay,
     APlay,
+    /// Generic raw-player invocation used when a caller supplies an explicit
+    /// executable path (e.g. a test mock) without a known argument profile:
+    /// no arguments are passed, raw f32le PCM is written to stdin.
+    Generic,
+}
+
+impl PlayerCommandKind {
+    /// Stable lowercase backend label used in diagnostics/stats.
+    pub fn label(&self) -> &'static str {
+        match self {
+            PlayerCommandKind::PwCat => "pw-cat",
+            PlayerCommandKind::PwPlay => "pw-play",
+            PlayerCommandKind::PaPlay => "paplay",
+            PlayerCommandKind::Ffplay => "ffplay",
+            PlayerCommandKind::APlay => "aplay",
+            PlayerCommandKind::Generic => "generic",
+        }
+    }
+
+    /// Resolves a backend label (`pw-cat`, `pw-play`, `paplay`, `ffplay`,
+    /// `aplay`, `cat`, `generic`) to its argument profile. Unknown labels
+    /// return `None`.
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "pw-cat" | "pwcat" => Some(PlayerCommandKind::PwCat),
+            "pw-play" | "pwplay" => Some(PlayerCommandKind::PwPlay),
+            "paplay" | "pa-play" => Some(PlayerCommandKind::PaPlay),
+            "ffplay" => Some(PlayerCommandKind::Ffplay),
+            "aplay" => Some(PlayerCommandKind::APlay),
+            "cat" | "generic" | "mock" => Some(PlayerCommandKind::Generic),
+            _ => None,
+        }
+    }
+
+    /// Default executable name for this profile.
+    pub fn program_name(&self) -> &'static str {
+        match self {
+            PlayerCommandKind::PwCat => "pw-cat",
+            PlayerCommandKind::PwPlay => "pw-play",
+            PlayerCommandKind::PaPlay => "paplay",
+            PlayerCommandKind::Ffplay => "ffplay",
+            PlayerCommandKind::APlay => "aplay",
+            PlayerCommandKind::Generic => "cat",
+        }
+    }
 }
 
 /// Returns the first available command-line PCM player on `PATH`.
 pub fn available_player_command() -> Option<(PlayerCommandKind, String)> {
+    available_player_command_in_path(None)
+}
+
+/// Searches for a PCM player executable, optionally restricted to an
+/// explicit `PATH` string (used by tests to point at a mock directory
+/// without mutating the process environment or touching a live device).
+/// Detection only inspects file existence; it never spawns a process.
+pub fn available_player_command_in_path(
+    path_override: Option<&str>,
+) -> Option<(PlayerCommandKind, String)> {
     for (kind, name) in [
         (PlayerCommandKind::PwCat, "pw-cat"),
         (PlayerCommandKind::PwPlay, "pw-play"),
         (PlayerCommandKind::PaPlay, "paplay"),
         (PlayerCommandKind::Ffplay, "ffplay"),
         (PlayerCommandKind::APlay, "aplay"),
+        (PlayerCommandKind::Generic, "cat"),
     ] {
-        if command_available(name) {
+        if command_available_in_path(name, path_override) {
             return Some((kind, name.to_string()));
         }
     }
     None
 }
 
-fn command_available(name: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
+fn command_available_in_path(name: &str, path_override: Option<&str>) -> bool {
+    let paths = match path_override {
+        Some(raw) => std::env::split_paths(raw).collect::<Vec<_>>(),
+        None => {
+            let Some(paths) = std::env::var_os("PATH") else {
+                return false;
+            };
+            std::env::split_paths(&paths).collect()
+        }
     };
-    std::env::split_paths(&paths).any(|dir| {
-        let candidate = dir.join(name);
-        candidate.is_file()
+    paths.iter().any(|dir| dir.join(name).is_file())
+}
+
+/// Resolved production audio backend (see [`resolve_audio_backend`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AudioBackendKind {
+    /// No real device: deterministic capture/null sink only.
+    Capture,
+    /// Explicitly selected external PCM player process.
+    Command {
+        kind: PlayerCommandKind,
+        program: String,
+    },
+}
+
+impl AudioBackendKind {
+    pub fn label(&self) -> String {
+        match self {
+            AudioBackendKind::Capture => "capture".to_string(),
+            AudioBackendKind::Command { kind, program } => {
+                format!("{}:{}", kind.label(), program)
+            }
+        }
+    }
+
+    pub fn is_real(&self) -> bool {
+        matches!(self, AudioBackendKind::Command { .. })
+    }
+}
+
+/// Environment override variables honoured by [`resolve_audio_backend`] /
+/// [`audio_backend_from_environment`]:
+///
+/// * `KANI_AUDIO_BACKEND` — `capture`/`null`/`off`/`memory`, a known player
+///   label (`pw-cat`, `pw-play`, `paplay`, `ffplay`, `aplay`), or `auto`.
+/// * `KANI_AUDIO_SINK` — explicit executable path/name for the player
+///   process (takes precedence over backend-label program resolution).
+pub const AUDIO_BACKEND_ENV: &str = "KANI_AUDIO_BACKEND";
+pub const AUDIO_SINK_ENV: &str = "KANI_AUDIO_SINK";
+
+fn audio_env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok().and_then(|v| {
+        let trimmed = v.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
     })
+}
+
+/// Resolves the production audio backend from explicit overrides.
+///
+/// Precedence: `KANI_AUDIO_SINK` (explicit program; kind inferred from the
+/// file name when recognisable, otherwise generic raw-cat) >
+/// `KANI_AUDIO_BACKEND` (`capture`/`off`/`null`/`memory` force capture;
+/// a player label selects that program; `auto`/unknown falls through to
+/// PATH detection) > first available player on `PATH` when `allow_real`
+/// is true. When `allow_real` is false (isolated/tests) the result is
+/// always [`AudioBackendKind::Capture`] and no device/process is touched.
+/// Detection never spawns a process; spawning happens only in
+/// [`CommandAudioSink::with_command`].
+pub fn resolve_audio_backend(allow_real: bool) -> AudioBackendKind {
+    resolve_audio_backend_with(
+        allow_real,
+        audio_env_value(AUDIO_BACKEND_ENV).as_deref(),
+        audio_env_value(AUDIO_SINK_ENV).as_deref(),
+        None,
+    )
+}
+
+/// [`resolve_audio_backend`] with injectable override values and an optional
+/// explicit `PATH` string (for deterministic tests with mock commands).
+pub fn resolve_audio_backend_with(
+    allow_real: bool,
+    backend_env: Option<&str>,
+    sink_env: Option<&str>,
+    path_override: Option<&str>,
+) -> AudioBackendKind {
+    if !allow_real {
+        return AudioBackendKind::Capture;
+    }
+    if let Some(program) = sink_env.map(str::trim).filter(|v| !v.is_empty()) {
+        let file_name = std::path::Path::new(program)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(program);
+        let kind = PlayerCommandKind::from_label(file_name)
+            .unwrap_or(PlayerCommandKind::Generic);
+        return AudioBackendKind::Command {
+            kind,
+            program: program.to_string(),
+        };
+    }
+    if let Some(raw) = backend_env.map(str::trim).filter(|v| !v.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        match lower.as_str() {
+            "capture" | "off" | "null" | "memory" | "none" => {
+                return AudioBackendKind::Capture;
+            }
+            "auto" | "detect" => {}
+            _ => {
+                if let Some(kind) = PlayerCommandKind::from_label(&lower) {
+                    let program = kind.program_name().to_string();
+                    let available = if program.contains('/') {
+                        std::path::Path::new(&program).is_file()
+                    } else {
+                        command_available_in_path(&program, path_override)
+                    };
+                    if available {
+                        return AudioBackendKind::Command { kind, program };
+                    }
+                    return AudioBackendKind::Capture;
+                }
+                // Unknown label: deterministic capture fallback.
+                return AudioBackendKind::Capture;
+            }
+        }
+    }
+    match available_player_command_in_path(path_override) {
+        Some((kind, program)) => AudioBackendKind::Command { kind, program },
+        None => AudioBackendKind::Capture,
+    }
+}
+
+/// Resolves the backend from the process environment (see
+/// [`resolve_audio_backend`]); kept as a named entry point for embedders.
+pub fn audio_backend_from_environment(allow_real: bool) -> AudioBackendKind {
+    resolve_audio_backend(allow_real)
 }
 
 /// Optional real playback sink writing raw f32le PCM to an external player
@@ -824,6 +1054,7 @@ impl CommandAudioSink {
                     "-",
                 ]);
             }
+            PlayerCommandKind::Generic => {}
         }
         command
             .stdin(Stdio::piped())
@@ -856,6 +1087,16 @@ impl CommandAudioSink {
 
     pub fn has_failed(&self) -> bool {
         self.failed
+    }
+
+    /// Child process id (for diagnostics/tests; `0` once reaped).
+    pub fn child_pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// True while the child has not yet been observed to exit.
+    pub fn child_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     fn shutdown(&mut self) {
@@ -899,11 +1140,32 @@ impl AudioSink for CommandAudioSink {
     fn is_real(&self) -> bool {
         true
     }
+
+    fn stats(&self) -> AudioSinkStats {
+        AudioSinkStats {
+            label: format!("{}:{}", self.backend.label(), self.command),
+            is_real: true,
+            written_frames: self.written_frames,
+            failed: self.failed,
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.shutdown_take();
+    }
+}
+
+impl CommandAudioSink {
+    fn shutdown_take(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Drop for CommandAudioSink {
     fn drop(&mut self) {
-        self.shutdown();
+        self.shutdown_take();
     }
 }
 
@@ -1144,6 +1406,17 @@ impl AudioMixer {
             voice.playing = playing;
         }
     }
+
+    /// Backend state snapshot of the underlying sink.
+    pub fn sink_stats(&self) -> AudioSinkStats {
+        self.sink.stats()
+    }
+
+    /// Kill/reap any real child process behind the sink (no-op for
+    /// memory/null sinks).
+    pub fn shutdown_sink(&mut self) {
+        self.sink.shutdown();
+    }
 }
 
 /// Software single-clip audio player used by SoundEffect/MediaPlayer style
@@ -1252,6 +1525,62 @@ impl SoftwareAudioPlayer {
 
     pub fn render_ms(&mut self, delta_ms: u64) -> Vec<f32> {
         self.mixer.render_ms(delta_ms)
+    }
+
+    /// Seeks the active voice (clamped to the clip); resets loop counters
+    /// when seeking strictly inside the clip.
+    pub fn seek_ms(&mut self, ms: u64) {
+        if let Some(voice) = self.mixer.voice_mut(0) {
+            voice.seek_ms(ms);
+            voice.loops_completed = 0;
+        }
+    }
+
+    pub fn seek_fraction(&mut self, fraction: f32) {
+        let duration = self.duration_ms();
+        if duration == 0 {
+            return;
+        }
+        let clamped = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.seek_ms(((duration as f32) * clamped).round() as u64);
+    }
+
+    pub fn loops_completed(&self) -> i64 {
+        self.mixer.voice(0).map(|v| v.loops_completed).unwrap_or(0)
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn loops(&self) -> i64 {
+        self.loops
+    }
+
+    /// Backend state snapshot of the underlying sink.
+    pub fn sink_stats(&self) -> AudioSinkStats {
+        self.mixer.sink_stats()
+    }
+
+    /// Kill/reap any real child process behind the sink.
+    pub fn shutdown(&mut self) {
+        self.mixer.shutdown_sink();
+    }
+
+    /// Drops the loaded clip and voice and kills/reaps any real child
+    /// process behind the sink (reload/destroy cleanup path).
+    pub fn clear_and_shutdown(&mut self) {
+        self.mixer.clear();
+        self.clip = None;
+        self.mixer.shutdown_sink();
     }
 }
 

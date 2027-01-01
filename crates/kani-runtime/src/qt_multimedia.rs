@@ -5,12 +5,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use qml_runtime::{Engine, ObjectId, QmlValue, MethodMeta, SignalMeta};
 use qml_syntax::PropertyKind;
 
+use crate::state::{AudioBackendConfig, AudioPlayerKind};
 use crate::types::{add_prop, install_enum, mutate_type};
 
 fn ensure_prop(meta: &mut qml_runtime::TypeMetadata, name: &str, kind: PropertyKind, default: QmlValue, readonly: bool) {
@@ -70,13 +73,318 @@ fn emit(engine: &mut Engine, object: ObjectId, signal: &str, args: Vec<QmlValue>
 // ===========================================================================
 // Deterministic headless software audio pipeline (PCM decode/mix/capture).
 // No audio device is opened by default; optional real process playback is
-// only used when RuntimeConfig::allow_real_processes is enabled.
+// only used when RuntimeConfig::allow_real_processes is enabled and the
+// resolved backend is a command (see `AudioBackendConfig`).
+//
+// Production wiring: SoundEffect and MediaPlayer PCM is always produced by
+// the software mixer (so QML state and the deterministic capture stay exact),
+// and additionally routed to a real PCM player child process when the
+// runtime is not isolated. `AudioOutput` contributes volume/mute gain to
+// linked MediaPlayers. Children are killed/reaped on stop, destroy and
+// reload, so no orphan processes are left behind. Isolated/test runtimes
+// resolve to the capture backend and never spawn an audio process.
 // ===========================================================================
 
 /// Sample rate used by the runtime software mixer.
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 /// Channel count used by the runtime software mixer.
 pub const AUDIO_CHANNELS: u16 = 2;
+
+/// Observable snapshot of the runtime audio backend (label, real-device
+/// flag, frames routed to the real sink and to capture, child state).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioBackendStats {
+    pub label: String,
+    pub is_real: bool,
+    pub command: Option<String>,
+    pub kind: Option<String>,
+    pub frames_to_sink: u64,
+    pub frames_to_capture: u64,
+    pub child_pid: Option<u32>,
+    pub child_running: bool,
+    pub failed: bool,
+    pub diagnostic: String,
+}
+
+impl Default for AudioBackendStats {
+    fn default() -> Self {
+        Self {
+            label: "capture".to_string(),
+            is_real: false,
+            command: None,
+            kind: None,
+            frames_to_sink: 0,
+            frames_to_capture: 0,
+            child_pid: None,
+            child_running: false,
+            failed: false,
+            diagnostic: "capture/null sink (deterministic, no device)".to_string(),
+        }
+    }
+}
+
+/// Real PCM player child process (raw f32le on stdin). Killed/reaped on
+/// drop so stop/destroy/reload never leave orphans.
+#[derive(Debug)]
+struct CommandSink {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    kind: AudioPlayerKind,
+    program: String,
+    written_frames: u64,
+    failed: bool,
+}
+
+impl CommandSink {
+    fn spawn(kind: AudioPlayerKind, program: &str) -> Option<Self> {
+        let mut command = Command::new(program);
+        match kind {
+            AudioPlayerKind::PwCat => {
+                command.args([
+                    "--playback",
+                    "--format",
+                    "f32",
+                    "--rate",
+                    &AUDIO_SAMPLE_RATE.to_string(),
+                    "--channels",
+                    &AUDIO_CHANNELS.to_string(),
+                    "-",
+                ]);
+            }
+            AudioPlayerKind::PwPlay => {
+                command.args([
+                    "--format",
+                    "f32",
+                    "--rate",
+                    &AUDIO_SAMPLE_RATE.to_string(),
+                    "--channels",
+                    &AUDIO_CHANNELS.to_string(),
+                    "-",
+                ]);
+            }
+            AudioPlayerKind::PaPlay => {
+                command.args([
+                    "--raw",
+                    "--format=float32le",
+                    &format!("--rate={AUDIO_SAMPLE_RATE}"),
+                    &format!("--channels={AUDIO_CHANNELS}"),
+                ]);
+            }
+            AudioPlayerKind::Ffplay => {
+                command.args([
+                    "-v",
+                    "error",
+                    "-nodisp",
+                    "-autoexit",
+                    "-f",
+                    "f32le",
+                    "-ar",
+                    &AUDIO_SAMPLE_RATE.to_string(),
+                    "-ac",
+                    &AUDIO_CHANNELS.to_string(),
+                    "-i",
+                    "pipe:0",
+                ]);
+            }
+            AudioPlayerKind::APlay => {
+                command.args([
+                    "-q",
+                    "-t",
+                    "raw",
+                    "-f",
+                    "FLOAT_LE",
+                    "-r",
+                    &AUDIO_SAMPLE_RATE.to_string(),
+                    "-c",
+                    &AUDIO_CHANNELS.to_string(),
+                    "-",
+                ]);
+            }
+            AudioPlayerKind::Generic => {}
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().ok()?;
+        let stdin = child.stdin.take();
+        Some(Self {
+            child,
+            stdin,
+            kind,
+            program: program.to_string(),
+            written_frames: 0,
+            failed: false,
+        })
+    }
+
+    fn write(&mut self, samples: &[f32]) {
+        if self.failed {
+            return;
+        }
+        let Some(stdin) = self.stdin.as_mut() else {
+            self.failed = true;
+            return;
+        };
+        let mut bytes = Vec::with_capacity(samples.len() * 4);
+        for sample in samples {
+            bytes.extend_from_slice(&sample.clamp(-1.0, 1.0).to_le_bytes());
+        }
+        match stdin.write_all(&bytes).and_then(|_| stdin.flush()) {
+            Ok(()) => {
+                self.written_frames +=
+                    (samples.len() / AUDIO_CHANNELS.max(1) as usize) as u64;
+            }
+            Err(_) => {
+                self.failed = true;
+                self.shutdown();
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn poll_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for CommandSink {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Per-thread audio backend state installed from the runtime config.
+#[derive(Debug)]
+struct AudioBackendState {
+    resolved: AudioBackendConfig,
+    sink: Option<CommandSink>,
+    frames_to_capture: u64,
+    diagnostic: String,
+}
+
+impl Default for AudioBackendState {
+    fn default() -> Self {
+        Self {
+            resolved: AudioBackendConfig::Capture,
+            sink: None,
+            frames_to_capture: 0,
+            diagnostic: "capture/null sink (deterministic, no device)".to_string(),
+        }
+    }
+}
+
+impl AudioBackendState {
+    fn install(&mut self, resolved: AudioBackendConfig) {
+        self.shutdown_sink();
+        self.resolved = resolved.clone();
+        match &resolved {
+            AudioBackendConfig::Capture => {
+                self.diagnostic =
+                    "capture/null sink (deterministic, no device)".to_string();
+            }
+            AudioBackendConfig::Command { program, kind } => {
+                match CommandSink::spawn(*kind, program) {
+                    Some(sink) => {
+                        self.diagnostic = format!(
+                            "real PCM playback via {} ({})",
+                            kind.label(),
+                            program
+                        );
+                        self.sink = Some(sink);
+                    }
+                    None => {
+                        self.diagnostic = format!(
+                            "audio command '{program}' unavailable; capture fallback"
+                        );
+                        self.resolved = AudioBackendConfig::Capture;
+                    }
+                }
+            }
+            AudioBackendConfig::Auto => {
+                self.resolved = AudioBackendConfig::Capture;
+                self.diagnostic =
+                    "capture/null sink (deterministic, no device)".to_string();
+            }
+        }
+    }
+
+    fn shutdown_sink(&mut self) {
+        if let Some(mut sink) = self.sink.take() {
+            sink.shutdown();
+        }
+    }
+
+    fn write(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        self.frames_to_capture +=
+            (samples.len() / AUDIO_CHANNELS.max(1) as usize) as u64;
+        if let Some(sink) = self.sink.as_mut() {
+            sink.write(samples);
+        }
+    }
+
+    fn stats(&mut self) -> AudioBackendStats {
+        let (label, is_real, command, kind, frames_to_sink, child_pid, child_running, failed) =
+            match (&self.resolved, &mut self.sink) {
+                (
+                    AudioBackendConfig::Command { program, kind },
+                    Some(sink),
+                ) => {
+                    let running = sink.poll_running();
+                    (
+                        format!("{}:{program}", kind.label()),
+                        true,
+                        Some(program.clone()),
+                        Some(kind.label().to_string()),
+                        sink.written_frames,
+                        Some(sink.child.id()),
+                        running,
+                        sink.failed,
+                    )
+                }
+                (AudioBackendConfig::Command { program, kind }, None) => (
+                    format!("{}:{program}", kind.label()),
+                    true,
+                    Some(program.clone()),
+                    Some(kind.label().to_string()),
+                    0,
+                    None,
+                    false,
+                    true,
+                ),
+                _ => (
+                    "capture".to_string(),
+                    false,
+                    None,
+                    None,
+                    0,
+                    None,
+                    false,
+                    false,
+                ),
+            };
+        AudioBackendStats {
+            label,
+            is_real,
+            command,
+            kind,
+            frames_to_sink,
+            frames_to_capture: self.frames_to_capture,
+            child_pid,
+            child_running,
+            failed,
+            diagnostic: self.diagnostic.clone(),
+        }
+    }
+}
 
 thread_local! {
     static AUDIO_CAPTURE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
@@ -85,6 +393,45 @@ thread_local! {
         RefCell::new(HashMap::new());
     static PLAYER_AUDIO: RefCell<HashMap<ObjectId, PlayerAudioState>> =
         RefCell::new(HashMap::new());
+    static AUDIO_BACKEND: RefCell<AudioBackendState> =
+        const { RefCell::new(AudioBackendState {
+            resolved: AudioBackendConfig::Capture,
+            sink: None,
+            frames_to_capture: 0,
+            diagnostic: String::new(),
+        }) };
+    static AUDIO_OUTPUT_STATES: RefCell<HashMap<ObjectId, Rc<RefCell<AudioOutputState>>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Installs the resolved audio backend for this thread (called by the
+/// runtime constructor from `RuntimeConfig`). Any previous real child is
+/// killed/reaped first (reload-safe).
+pub(crate) fn install_audio_backend(resolved: AudioBackendConfig) {
+    AUDIO_BACKEND.with(|backend| {
+        backend.borrow_mut().install(resolved);
+    });
+}
+
+/// Kills/reaps the real audio child (if any) and drops all per-object audio
+/// state. Called on runtime reload/unload so no orphan processes remain.
+pub(crate) fn shutdown_audio_backend() {
+    AUDIO_BACKEND.with(|backend| {
+        backend.borrow_mut().shutdown_sink();
+    });
+    SOUND_STATES.with(|map| map.borrow_mut().clear());
+    PLAYER_AUDIO.with(|map| map.borrow_mut().clear());
+    AUDIO_OUTPUT_STATES.with(|map| map.borrow_mut().clear());
+}
+
+/// Observable backend state/statistics query for tests and diagnostics.
+pub fn audio_backend_stats() -> AudioBackendStats {
+    AUDIO_BACKEND.with(|backend| backend.borrow_mut().stats())
+}
+
+/// Resolved backend label (`capture` or `<kind>:<program>`).
+pub fn audio_backend_label() -> String {
+    audio_backend_stats().label
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +485,31 @@ fn push_audio_samples(samples: &[f32]) {
         }
         buf.extend_from_slice(samples);
     });
+    // Route the same mixed PCM to the real backend when one is installed.
+    // In capture mode (audio_backend_stats().is_real == false) the backend
+    // write only updates capture frame counters and never touches a device.
+    AUDIO_BACKEND.with(|backend| {
+        backend.borrow_mut().write(samples);
+    });
+}
+
+/// Mirror of an `AudioOutput` object's volume/mute for backend statistics
+/// and linked `MediaPlayer` gain resolution.
+#[derive(Debug, Default)]
+struct AudioOutputState {
+    volume: f32,
+    muted: bool,
+    frames_routed: u64,
+}
+
+impl AudioOutputState {
+    fn new() -> Self {
+        Self {
+            volume: 1.0,
+            muted: false,
+            frames_routed: 0,
+        }
+    }
 }
 
 fn runtime_clock_delta(engine: &Engine, delta: u64) -> u64 {
@@ -388,6 +760,34 @@ impl SoundState {
         self.produced_samples = 0;
     }
 
+    fn duration_ms(&self) -> u64 {
+        self.clip
+            .as_ref()
+            .map(|clip| clip.duration_ms())
+            .unwrap_or(0)
+    }
+
+    fn position_ms(&self) -> u64 {
+        let rate = AUDIO_SAMPLE_RATE.max(1) as u128;
+        ((self.position_frames as u128 * 1000) / rate) as u64
+    }
+
+    fn seek_ms(&mut self, ms: u64) {
+        self.ensure_loaded();
+        let Some(clip) = &self.clip else {
+            self.position_frames = 0;
+            return;
+        };
+        let total = clip.frames();
+        if total == 0 {
+            self.position_frames = 0;
+            return;
+        }
+        let frames = ((ms as u128 * AUDIO_SAMPLE_RATE as u128) / 1000) as usize;
+        self.position_frames = frames.min(total.saturating_sub(1));
+        self.loops_completed = 0;
+    }
+
     fn render_frames(&mut self, frames: usize, out: &mut Vec<f32>) {
         if !self.playing {
             return;
@@ -437,12 +837,41 @@ struct PlayerAudioState {
     source: String,
     clip: Option<SimpleClip>,
     attempted: bool,
+    produced_frames: u64,
+    last_gain: f32,
 }
 
 pub(crate) fn forget_player_audio(object: ObjectId) {
     PLAYER_AUDIO.with(|map| {
         map.borrow_mut().remove(&object);
     });
+}
+
+/// Per-MediaPlayer audio statistics (frames routed to the backend and the
+/// last applied gain) for tests/diagnostics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerAudioStats {
+    pub frames_produced: u64,
+    pub last_gain: f32,
+    pub has_clip: bool,
+}
+
+/// Statistics query for one MediaPlayer object (0 when unknown).
+pub fn player_audio_stats(object: ObjectId) -> PlayerAudioStats {
+    PLAYER_AUDIO.with(|map| {
+        map.borrow()
+            .get(&object)
+            .map(|state| PlayerAudioStats {
+                frames_produced: state.produced_frames,
+                last_gain: state.last_gain,
+                has_clip: state.clip.is_some(),
+            })
+            .unwrap_or(PlayerAudioStats {
+                frames_produced: 0,
+                last_gain: 0.0,
+                has_clip: false,
+            })
+    })
 }
 
 /// Called by the media flush hook after a MediaPlayer tick to advance/decode
@@ -485,12 +914,16 @@ pub(crate) fn tick_player_audio(
             source: source.to_string(),
             clip: None,
             attempted: false,
+            produced_frames: 0,
+            last_gain: 0.0,
         });
         if entry.source != source {
             entry.source = source.to_string();
             entry.clip = None;
             entry.attempted = false;
+            entry.produced_frames = 0;
         }
+        entry.last_gain = gain;
         if !entry.attempted {
             entry.attempted = true;
             entry.clip = decode_runtime_audio(source).ok();
@@ -520,6 +953,17 @@ pub(crate) fn tick_player_audio(
                 out.push(s * gain);
             }
         }
+        entry.produced_frames = entry.produced_frames.saturating_add(frames as u64);
+        // Attribute routed frames to the linked AudioOutput for stats.
+        if let Some(output) = audio_output {
+            AUDIO_OUTPUT_STATES.with(|states| {
+                if let Some(state) = states.borrow_mut().get_mut(&output) {
+                    let mut state = state.borrow_mut();
+                    state.frames_routed =
+                        state.frames_routed.saturating_add(frames as u64);
+                }
+            });
+        }
         push_audio_samples(&out);
     });
 }
@@ -532,6 +976,7 @@ fn flush_audio_objects(engine: &mut Engine, delta: u64) {
     let states: Vec<(ObjectId, Rc<RefCell<SoundState>>)> = SOUND_STATES
         .with(|map| map.borrow().iter().map(|(id, state)| (*id, state.clone())).collect());
     let mut updates: Vec<(ObjectId, bool)> = Vec::new();
+    let mut position_updates: Vec<(ObjectId, u64)> = Vec::new();
     for (id, state) in states {
         if engine.object(id).is_none() {
             continue;
@@ -554,10 +999,16 @@ fn flush_audio_objects(engine: &mut Engine, delta: u64) {
             if was && !now {
                 updates.push((id, false));
             }
+            if now || was {
+                position_updates.push((id, st.position_ms()));
+            }
         }
     }
     for (id, playing) in updates {
         set_if_changed(engine, id, "playing", QmlValue::Bool(playing));
+    }
+    for (id, position) in position_updates {
+        set_if_changed(engine, id, "position", QmlValue::Number(position as f64));
     }
 }
 
@@ -730,6 +1181,8 @@ pub fn install_multimedia_types(engine: &mut Engine) {
             ("deviceId", PropertyKind::String, QmlValue::String(String::new())),
             ("isDefault", PropertyKind::Bool, QmlValue::Bool(true)),
             ("hasAudio", PropertyKind::Bool, QmlValue::Bool(true)),
+            ("backend", PropertyKind::String, QmlValue::String("capture".into())),
+            ("backendFrames", PropertyKind::Real, QmlValue::Number(0.0)),
         ] {
             ensure_prop(meta, prop, kind, value, false);
         }
@@ -761,6 +1214,9 @@ pub fn install_multimedia_types(engine: &mut Engine) {
             ("playing", PropertyKind::Bool, QmlValue::Bool(false), false),
             ("category", PropertyKind::String, QmlValue::String(String::new()), false),
             ("autoPlay", PropertyKind::Bool, QmlValue::Bool(false), false),
+            ("position", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("duration", PropertyKind::Real, QmlValue::Number(0.0), true),
+            ("backend", PropertyKind::String, QmlValue::String("capture".into()), true),
         ] {
             ensure_prop(meta, prop, kind, value, readonly);
         }
@@ -771,6 +1227,7 @@ pub fn install_multimedia_types(engine: &mut Engine) {
             ("loopsChanged", vec![]),
             ("volumeChanged", vec![]),
             ("mutedChanged", vec![]),
+            ("positionChanged", vec![]),
             ("aboutToPlay", vec![]),
         ] {
             ensure_signal(meta, signal, &params);
@@ -778,6 +1235,10 @@ pub fn install_multimedia_types(engine: &mut Engine) {
         for method in ["play", "stop", "pause"] {
             ensure_method(meta, method, &[]);
         }
+        ensure_method(meta, "seek", &["position"]);
+        ensure_method(meta, "setVolume", &["volume"]);
+        ensure_method(meta, "setMuted", &["muted"]);
+        ensure_method(meta, "setLoops", &["loops"]);
     });
     install_enum(engine, "SoundEffect", &[
         ("Null", 0.0),
@@ -948,12 +1409,35 @@ fn install_media_extra_hooks(engine: &mut Engine) {
     }
 
     engine.register_native_factory("AudioOutput", |engine, object| {
-        engine.register_native_property_listener(object, "volume", |engine, object, _n, value| {
-            let volume = value.as_f64().unwrap_or(1.0).clamp(0.0, 1.0);
-            set_if_changed(engine, object, "volume", QmlValue::Number(volume));
+        let state = Rc::new(RefCell::new(AudioOutputState::new()));
+        AUDIO_OUTPUT_STATES.with(|map| {
+            map.borrow_mut().insert(object, state.clone());
         });
+        let _ = engine.set_property(
+            object,
+            "backend",
+            QmlValue::String(audio_backend_label()),
+        );
+        {
+            let state = state.clone();
+            engine.register_native_property_listener(object, "volume", move |engine, object, _n, value| {
+                let volume = value.as_f64().unwrap_or(1.0);
+                let volume = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 };
+                state.borrow_mut().volume = volume as f32;
+                set_if_changed(engine, object, "volume", QmlValue::Number(volume));
+                emit(engine, object, "volumeChanged", Vec::new());
+            });
+        }
+        {
+            let state = state.clone();
+            engine.register_native_property_listener(object, "muted", move |engine, object, _n, value| {
+                state.borrow_mut().muted = value.is_truthy();
+                emit(engine, object, "mutedChanged", Vec::new());
+            });
+        }
         engine.register_native_method(object, "setVolume", |engine, object, args| {
-            let volume = args.first().and_then(QmlValue::as_f64).unwrap_or(1.0).clamp(0.0, 1.0);
+            let volume = args.first().and_then(QmlValue::as_f64).unwrap_or(1.0);
+            let volume = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 };
             let _ = engine.set_property(object, "volume", QmlValue::Number(volume));
             Ok(QmlValue::Undefined)
         });
@@ -965,7 +1449,15 @@ fn install_media_extra_hooks(engine: &mut Engine) {
         engine.register_native_method(object, "setDevice", |engine, object, args| {
             let value = args.first().cloned().unwrap_or(QmlValue::Null);
             let _ = engine.set_property(object, "device", value);
+            emit(engine, object, "deviceChanged", Vec::new());
             Ok(QmlValue::Undefined)
+        });
+        let state_for_destroy = state.clone();
+        engine.register_native_destroy_hook(object, move |_engine, object| {
+            let _ = &state_for_destroy;
+            AUDIO_OUTPUT_STATES.with(|map| {
+                map.borrow_mut().remove(&object);
+            });
         });
     });
 
@@ -986,7 +1478,7 @@ fn install_media_extra_hooks(engine: &mut Engine) {
             move |engine, object, _n, value| {
                 let source = value.to_js_string();
                 let status: f64 = if source.trim().is_empty() { 0.0 } else { 2.0 };
-                {
+                let (duration, position) = {
                     let mut st = state.borrow_mut();
                     st.source = source;
                     st.loaded_attempted = false;
@@ -995,8 +1487,18 @@ fn install_media_extra_hooks(engine: &mut Engine) {
                     st.loops_completed = 0;
                     st.produced_samples = 0;
                     st.status = status.round() as i64;
-                }
+                    st.ensure_loaded();
+                    (st.duration_ms(), st.position_ms())
+                };
                 set_if_changed(engine, object, "status", QmlValue::Number(status));
+                set_if_changed(engine, object, "duration", QmlValue::Number(duration as f64));
+                set_if_changed(engine, object, "position", QmlValue::Number(position as f64));
+                set_if_changed(
+                    engine,
+                    object,
+                    "backend",
+                    QmlValue::String(audio_backend_label()),
+                );
                 if get_bool(engine, object, "autoPlay", false) && status > 0.0 {
                     let _ = engine.invoke(object, "play", Vec::new());
                 }
@@ -1004,22 +1506,26 @@ fn install_media_extra_hooks(engine: &mut Engine) {
         });
         engine.register_native_property_listener(object, "loops", {
             let state = state.clone();
-            move |_engine, _object, _n, value| {
+            move |engine, object, _n, value| {
                 state.borrow_mut().loops = value.as_f64().unwrap_or(1.0).round() as i64;
+                emit(engine, object, "loopsChanged", Vec::new());
             }
         });
         engine.register_native_property_listener(object, "volume", {
             let state = state.clone();
             move |engine, object, _n, value| {
-                let volume = value.as_f64().unwrap_or(1.0).clamp(0.0, 1.0);
+                let raw = value.as_f64().unwrap_or(1.0);
+                let volume = if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 1.0 };
                 state.borrow_mut().volume = volume as f32;
                 set_if_changed(engine, object, "volume", QmlValue::Number(volume));
+                emit(engine, object, "volumeChanged", Vec::new());
             }
         });
         engine.register_native_property_listener(object, "muted", {
             let state = state.clone();
-            move |_engine, _object, _n, value| {
+            move |engine, object, _n, value| {
                 state.borrow_mut().muted = value.is_truthy();
+                emit(engine, object, "mutedChanged", Vec::new());
             }
         });
         engine.register_native_property_listener(object, "playing", {
@@ -1090,6 +1596,52 @@ fn install_media_extra_hooks(engine: &mut Engine) {
             move |engine, object, _args| {
                 state.borrow_mut().playing = false;
                 set_if_changed(engine, object, "playing", QmlValue::Bool(false));
+                Ok(QmlValue::Undefined)
+            }
+        });
+        engine.register_native_method(object, "seek", {
+            let state = state.clone();
+            move |engine, object, args| {
+                let ms = args
+                    .first()
+                    .and_then(QmlValue::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.0) as u64;
+                let position = {
+                    let mut st = state.borrow_mut();
+                    st.seek_ms(ms);
+                    st.position_ms()
+                };
+                set_if_changed(engine, object, "position", QmlValue::Number(position as f64));
+                emit(engine, object, "positionChanged", Vec::new());
+                Ok(QmlValue::Undefined)
+            }
+        });
+        engine.register_native_method(object, "setVolume", {
+            let state = state.clone();
+            move |engine, object, args| {
+                let raw = args.first().and_then(QmlValue::as_f64).unwrap_or(1.0);
+                let volume = if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 1.0 };
+                state.borrow_mut().volume = volume as f32;
+                let _ = engine.set_property(object, "volume", QmlValue::Number(volume));
+                Ok(QmlValue::Undefined)
+            }
+        });
+        engine.register_native_method(object, "setMuted", {
+            let state = state.clone();
+            move |engine, object, args| {
+                let muted = args.first().map(|v| v.is_truthy()).unwrap_or(false);
+                state.borrow_mut().muted = muted;
+                let _ = engine.set_property(object, "muted", QmlValue::Bool(muted));
+                Ok(QmlValue::Undefined)
+            }
+        });
+        engine.register_native_method(object, "setLoops", {
+            let state = state.clone();
+            move |engine, object, args| {
+                let loops = args.first().and_then(QmlValue::as_f64).unwrap_or(1.0).round() as i64;
+                state.borrow_mut().loops = loops;
+                let _ = engine.set_property(object, "loops", QmlValue::Number(loops as f64));
                 Ok(QmlValue::Undefined)
             }
         });
@@ -1272,4 +1824,10 @@ pub fn install_multimedia(engine: &mut Engine) {
         flush_audio_objects(engine, 0);
         sync_shader_source_texture_sizes(engine);
     });
+    // Global audio diagnostics: expose the resolved backend (capture vs
+    // real command) on every engine object graph via the `backend` props
+    // already installed on AudioOutput/SoundEffect. On a fresh install
+    // (reload with a new engine) the previous real child is reaped here so
+    // reload/destroy never leave orphans.
+    shutdown_audio_backend();
 }

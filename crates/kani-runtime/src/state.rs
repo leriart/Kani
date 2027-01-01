@@ -166,6 +166,191 @@ fn default_screens() -> Vec<Screen> {
     vec![Screen::default()]
 }
 
+/// Explicit audio backend selection injected through [`RuntimeConfig`].
+/// Environment overrides (`KANI_AUDIO_BACKEND` / `KANI_AUDIO_SINK`) are only
+/// honoured when the field is [`AudioBackendConfig::Auto`] (or when the
+/// caller resolves via [`AudioBackendConfig::from_environment`]), and a real
+/// device/process is only ever used when `RuntimeConfig` also permits real
+/// processes and the component is not isolated.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioBackendConfig {
+    /// Use environment overrides, then the first available PCM player on
+    /// `PATH` (pw-cat/pw-play/paplay/ffplay/aplay/cat); deterministic
+    /// capture/null fallback when none is available.
+    Auto,
+    /// Always use the deterministic capture/null sink (no device, no child
+    /// process). Capture samples remain observable in tests.
+    Capture,
+    /// Spawn the given PCM player executable (bare name resolved through
+    /// `PATH`, or an explicit path such as a test mock). Raw f32le PCM is
+    /// written to its stdin; the child is killed/reaped on stop, destroy
+    /// and reload.
+    Command { program: String, kind: AudioPlayerKind },
+}
+
+impl Default for AudioBackendConfig {
+    fn default() -> Self {
+        AudioBackendConfig::Auto
+    }
+}
+
+/// Argument profile for an external PCM player process (mirrors
+/// `kani_media::PlayerCommandKind` without a cross-crate dependency).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPlayerKind {
+    PwCat,
+    PwPlay,
+    PaPlay,
+    Ffplay,
+    APlay,
+    /// No arguments; raw f32le PCM on stdin (e.g. `cat`, test mocks).
+    Generic,
+}
+
+impl AudioPlayerKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioPlayerKind::PwCat => "pw-cat",
+            AudioPlayerKind::PwPlay => "pw-play",
+            AudioPlayerKind::PaPlay => "paplay",
+            AudioPlayerKind::Ffplay => "ffplay",
+            AudioPlayerKind::APlay => "aplay",
+            AudioPlayerKind::Generic => "generic",
+        }
+    }
+
+    pub fn program_name(self) -> &'static str {
+        match self {
+            AudioPlayerKind::PwCat => "pw-cat",
+            AudioPlayerKind::PwPlay => "pw-play",
+            AudioPlayerKind::PaPlay => "paplay",
+            AudioPlayerKind::Ffplay => "ffplay",
+            AudioPlayerKind::APlay => "aplay",
+            AudioPlayerKind::Generic => "cat",
+        }
+    }
+
+    /// Resolves a backend label to its argument profile; `None` if unknown.
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "pw-cat" | "pwcat" => Some(AudioPlayerKind::PwCat),
+            "pw-play" | "pwplay" => Some(AudioPlayerKind::PwPlay),
+            "paplay" | "pa-play" => Some(AudioPlayerKind::PaPlay),
+            "ffplay" => Some(AudioPlayerKind::Ffplay),
+            "aplay" => Some(AudioPlayerKind::APlay),
+            "cat" | "generic" | "mock" => Some(AudioPlayerKind::Generic),
+            _ => None,
+        }
+    }
+}
+
+/// Environment variable selecting the audio backend
+/// (`capture`/`off`/`null`/`memory`, a player label such as `pw-play`, or
+/// `auto`).
+pub const KANI_AUDIO_BACKEND_ENV: &str = "KANI_AUDIO_BACKEND";
+/// Environment variable giving the explicit audio player executable.
+pub const KANI_AUDIO_SINK_ENV: &str = "KANI_AUDIO_SINK";
+
+fn audio_env_trimmed(name: &str) -> Option<String> {
+    std::env::var(name).ok().and_then(|value| {
+        let trimmed = value.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    })
+}
+
+/// True when `program` (bare name or path) is an existing file, searching
+/// `path_override` (or the process `PATH`) for bare names. Never spawns a
+/// process or touches an audio device.
+pub fn audio_program_available(program: &str, path_override: Option<&str>) -> bool {
+    if program.trim().is_empty() {
+        return false;
+    }
+    if program.contains('/') || program.contains('\\') {
+        return Path::new(program).is_file();
+    }
+    let dirs: Vec<PathBuf> = match path_override {
+        Some(raw) => std::env::split_paths(raw).collect(),
+        None => match std::env::var_os("PATH") {
+            Some(paths) => std::env::split_paths(&paths).collect(),
+            None => Vec::new(),
+        },
+    };
+    dirs.iter().any(|dir| dir.join(program).is_file())
+}
+
+/// Resolves an [`AudioBackendConfig`] to the concrete backend that may be
+/// used, honouring `allow_real` (isolated/tests must pass `false`, which
+/// always yields [`AudioBackendConfig::Capture`]). `path_override` replaces
+/// the process `PATH` for deterministic tests with mock commands.
+pub fn resolve_audio_backend_config(
+    config: &AudioBackendConfig,
+    allow_real: bool,
+    path_override: Option<&str>,
+) -> AudioBackendConfig {
+    if !allow_real {
+        return AudioBackendConfig::Capture;
+    }
+    match config {
+        AudioBackendConfig::Capture => AudioBackendConfig::Capture,
+        AudioBackendConfig::Command { program, kind } => {
+            if audio_program_available(program, path_override) {
+                AudioBackendConfig::Command {
+                    program: program.clone(),
+                    kind: *kind,
+                }
+            } else {
+                AudioBackendConfig::Capture
+            }
+        }
+        AudioBackendConfig::Auto => {
+            if let Some(program) = audio_env_trimmed(KANI_AUDIO_SINK_ENV) {
+                let file_name = Path::new(&program)
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&program)
+                    .to_string();
+                let kind = AudioPlayerKind::from_label(&file_name)
+                    .unwrap_or(AudioPlayerKind::Generic);
+                return AudioBackendConfig::Command { program, kind };
+            }
+            if let Some(raw) = audio_env_trimmed(KANI_AUDIO_BACKEND_ENV) {
+                let lower = raw.to_ascii_lowercase();
+                match lower.as_str() {
+                    "capture" | "off" | "null" | "memory" | "none" => {
+                        return AudioBackendConfig::Capture;
+                    }
+                    "auto" | "detect" => {}
+                    _ => {
+                        if let Some(kind) = AudioPlayerKind::from_label(&lower) {
+                            let program = kind.program_name().to_string();
+                            return if audio_program_available(&program, path_override) {
+                                AudioBackendConfig::Command { program, kind }
+                            } else {
+                                AudioBackendConfig::Capture
+                            };
+                        }
+                        return AudioBackendConfig::Capture;
+                    }
+                }
+            }
+            for kind in [
+                AudioPlayerKind::PwCat,
+                AudioPlayerKind::PwPlay,
+                AudioPlayerKind::PaPlay,
+                AudioPlayerKind::Ffplay,
+                AudioPlayerKind::APlay,
+                AudioPlayerKind::Generic,
+            ] {
+                let program = kind.program_name().to_string();
+                if audio_program_available(&program, path_override) {
+                    return AudioBackendConfig::Command { program, kind };
+                }
+            }
+            AudioBackendConfig::Capture
+        }
+    }
+}
+
 /// Configuration for [`crate::Runtime`]. All fields are injectable for tests.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -239,6 +424,13 @@ pub struct RuntimeConfig {
     /// has loaded the new generation. Headless standalone runtimes default to
     /// false and complete the request in place.
     pub managed_reload: bool,
+    /// Audio output backend for `SoundEffect`/`AudioOutput`/`MediaPlayer`.
+    /// Defaults to [`AudioBackendConfig::Auto`], which resolves the
+    /// `KANI_AUDIO_BACKEND`/`KANI_AUDIO_SINK` environment overrides and then
+    /// the first available PCM player, falling back deterministically to the
+    /// capture/null sink. Real processes are spawned only when
+    /// `allow_real_processes` is true and the runtime is not isolated.
+    pub audio_backend: AudioBackendConfig,
 }
 
 impl Default for RuntimeConfig {
@@ -271,6 +463,7 @@ impl Default for RuntimeConfig {
             greetd_socket: None,
             dialog_backend: DialogBackend::default(),
             managed_reload: false,
+            audio_backend: AudioBackendConfig::Auto,
         }
     }
 }
@@ -282,6 +475,8 @@ impl RuntimeConfig {
             read_process_env: false,
             allow_real_reads: false,
             icon_search_paths: Vec::new(),
+            allow_real_processes: false,
+            audio_backend: AudioBackendConfig::Capture,
             ..Self::default()
         }
     }
@@ -422,6 +617,28 @@ impl RuntimeConfig {
     pub fn with_managed_reload(mut self, managed: bool) -> Self {
         self.managed_reload = managed;
         self
+    }
+
+    /// Sets the explicit audio output backend (see
+    /// [`AudioBackendConfig`]). Production shells keep
+    /// [`AudioBackendConfig::Auto`] (environment overrides +
+    /// `pw-play`/`paplay`/`aplay`/`ffplay` detection) with the
+    /// deterministic capture fallback; tests inject a mock command path
+    /// or [`AudioBackendConfig::Capture`].
+    pub fn with_audio_backend(mut self, backend: AudioBackendConfig) -> Self {
+        self.audio_backend = backend;
+        self
+    }
+
+    /// Resolves the effective audio backend for this config. Real
+    /// processes require `allow_real_processes`; isolated configs always
+    /// resolve to capture and never open a device.
+    pub fn resolved_audio_backend(&self) -> AudioBackendConfig {
+        resolve_audio_backend_config(
+            &self.audio_backend,
+            self.allow_real_processes,
+            None,
+        )
     }
 }
 
