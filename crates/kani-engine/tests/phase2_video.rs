@@ -304,3 +304,139 @@ fn wallpaper_panel_with_video_output_delivers_frames_in_window_scene() {
     );
     let _ = Screen::default();
 }
+
+fn open_fd_count() -> Option<usize> {
+    std::fs::read_dir("/proc/self/fd")
+        .ok()
+        .map(|entries| entries.count())
+}
+
+#[test]
+fn video_frame_updates_mark_runtime_frame_dirty() {
+    if skip("video_frame_updates_mark_runtime_frame_dirty") {
+        return;
+    }
+    let dir = TempDir::new("dirty");
+    let video = dir.path.join("clip.mp4");
+    if !make_video(&video) {
+        return;
+    }
+    let video_src = video.to_string_lossy();
+    let qml = format!(
+        r#"
+        import QtQuick
+        import QtMultimedia
+        Item {{
+            width: 160; height: 80
+            MediaPlayer {{ id: player; source: "{video_src}"; autoPlay: true; loops: -1; videoOutput: out }}
+            VideoOutput {{ id: out; x: 0; y: 0; width: 64; height: 48 }}
+            Video {{ x: 64; y: 0; width: 64; height: 48; source: "{video_src}"; autoPlay: true; loops: -1 }}
+        }}
+        "#
+    );
+    let mut runtime = make_runtime();
+    runtime.load_str(&qml).expect("media shell loads");
+    runtime.flush();
+    // Drain the initial load dirty state.
+    let _ = runtime.take_frame_dirty();
+    runtime.tick(150.0);
+    runtime.flush();
+    assert!(
+        runtime.take_frame_dirty(),
+        "a decoded video frame update must mark the shell frame dirty"
+    );
+    // An unchanged static scene should eventually settle clean.
+    let mut runtime = make_runtime();
+    runtime
+        .load_str("import QtQuick\nRectangle { width: 32; height: 32; color: \"#112233\" }\n")
+        .expect("static loads");
+    runtime.flush();
+    let _ = runtime.take_frame_dirty();
+    runtime.flush();
+    assert!(!runtime.take_frame_dirty(), "static flush must not stay dirty");
+}
+
+#[test]
+fn repeated_video_framebuffer_create_destroy_does_not_leak_fds() {
+    if skip("repeated_video_framebuffer_create_destroy_does_not_leak_fds") {
+        return;
+    }
+    let dir = TempDir::new("fdleak");
+    let video = dir.path.join("clip.mp4");
+    if !make_video(&video) {
+        return;
+    }
+    let video_src = video.to_string_lossy();
+    let qml = format!(
+        r#"
+        import QtQuick
+        import QtMultimedia
+        Item {{
+            width: 128; height: 64
+            MediaPlayer {{ id: player; source: "{video_src}"; autoPlay: true; loops: -1; videoOutput: out }}
+            VideoOutput {{ id: out; x: 0; y: 0; width: 64; height: 48 }}
+            VideoFrameRelay {{ id: relay; x: 64; y: 0; width: 64; height: 48; source: player }}
+        }}
+        "#
+    );
+    let make_generation = || {
+        let mut runtime = make_runtime();
+        runtime.load_str(&qml).expect("media shell loads");
+        runtime.tick(120.0);
+        runtime.flush();
+        drop(runtime);
+    };
+    // Warm up lazily-initialized process resources (fonts/thread pools/etc.).
+    make_generation();
+    let before = open_fd_count();
+    for _ in 0..6 {
+        make_generation();
+    }
+    if let (Some(before), Some(after)) = (before, open_fd_count()) {
+        assert!(
+            after <= before + 4,
+            "repeated video framebuffer create/destroy leaked fds: {before} -> {after}"
+        );
+    }
+}
+
+#[test]
+fn live_video_frame_slot_update_marks_shell_dirty_without_ffmpeg() {
+    use std::sync::Arc;
+    use kani_runtime::state::{alloc_live_frame_slot, clear_live_frame_slot, store_live_frame, LiveVideoFrame};
+    use qml_runtime::QmlValue;
+
+    let mut runtime = make_runtime();
+    runtime
+        .load_str("import QtQuick\nItem { width: 16; height: 16 }\n")
+        .expect("static shell loads");
+    runtime.flush();
+    let _ = runtime.take_frame_dirty();
+
+    let root = runtime.engine().root().expect("root");
+    let slot = alloc_live_frame_slot();
+    runtime
+        .engine_mut()
+        .set_property(root, "__kaniFrameSlot", QmlValue::Number(slot as f64))
+        .expect("slot property");
+    runtime.flush();
+    let _ = runtime.take_frame_dirty();
+
+    // Publishing a frame into the runtime slot does not touch any QML
+    // property; the shell's video revision tracking must still mark dirty.
+    store_live_frame(
+        slot,
+        Arc::new(LiveVideoFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255],
+            sequence: 99,
+        }),
+    );
+    runtime.flush();
+    assert!(
+        runtime.take_frame_dirty(),
+        "live video frame slot update must mark shell dirty"
+    );
+    clear_live_frame_slot(slot);
+}

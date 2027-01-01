@@ -505,6 +505,8 @@ pub struct Scene {
     roots: Vec<NodeId>,
     free: Vec<u32>,
     live: usize,
+    /// Optional rounded-corner radius (local pixels) for a node's clip rect.
+    clip_radii: HashMap<NodeId, f32>,
 }
 
 impl Scene {
@@ -653,6 +655,36 @@ impl Scene {
             }
             None => false,
         }
+    }
+
+    /// Sets (or clears) the corner radius applied to this node's clip rect.
+    /// A radius of zero keeps a plain rectangular clip.
+    pub fn set_clip_radius(&mut self, id: NodeId, radius: f32) -> bool {
+        if !self.is_live(id) {
+            return false;
+        }
+        let radius = if radius.is_finite() { radius.max(0.0) } else { 0.0 };
+        if radius > 0.0 {
+            self.clip_radii.insert(id, radius);
+        } else {
+            self.clip_radii.remove(&id);
+        }
+        true
+    }
+
+    /// Returns the local rounded-clip radius for `id` (0 when rectangular).
+    pub fn clip_radius(&self, id: NodeId) -> f32 {
+        self.clip_radii.get(&id).copied().unwrap_or(0.0)
+    }
+
+    /// Convenience setter for a rounded clip rect (clip + corner radius).
+    pub fn set_rounded_clip(
+        &mut self,
+        id: NodeId,
+        clip: Option<ClipRect>,
+        radius: f32,
+    ) -> bool {
+        self.set_clip(id, clip) && self.set_clip_radius(id, radius)
     }
 
     pub fn set_z(&mut self, id: NodeId, z: i32) -> bool {
@@ -898,6 +930,7 @@ impl Scene {
                 self.slots[idx].generation = self.slots[idx].generation.wrapping_add(1);
                 self.free.push(rid.index);
                 self.live -= 1;
+                self.clip_radii.remove(&rid);
             }
         }
         true
@@ -909,6 +942,7 @@ impl Scene {
         self.roots.clear();
         self.free.clear();
         self.live = 0;
+        self.clip_radii.clear();
     }
 
     /// Root node ids in insertion order.
@@ -919,6 +953,51 @@ impl Scene {
     /// Children of `id` in insertion order.
     pub fn children(&self, id: NodeId) -> &[NodeId] {
         self.node(id).map(|n| n.children.as_slice()).unwrap_or(&[])
+    }
+
+    /// Applies a uniform scale factor to every root transform. This is used
+    /// when a scene authored in logical pixels is rendered into a physical
+    /// (fractional DPR) buffer: root translations and scale factors are
+    /// multiplied by `factor` while child geometry remains local.
+    pub fn scale_all(&mut self, factor: f32) -> bool {
+        if !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        self.scale_all_xy(factor, factor)
+    }
+
+    /// Applies separate x/y scale factors to every root transform.
+    pub fn scale_all_xy(&mut self, sx: f32, sy: f32) -> bool {
+        if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+            return false;
+        }
+        for idx in 0..self.slots.len() {
+            let Some(node) = self.slots[idx].node.as_mut() else {
+                continue;
+            };
+            if node.parent.is_some() {
+                continue;
+            }
+            node.transform.translation[0] *= sx;
+            node.transform.translation[1] *= sy;
+            node.transform.scale[0] *= sx;
+            node.transform.scale[1] *= sy;
+        }
+        true
+    }
+
+    /// Returns a scaled clone of the scene (logical -> physical pixels).
+    pub fn scaled(&self, factor: f32) -> Scene {
+        let mut copy = self.clone();
+        copy.scale_all(factor);
+        copy
+    }
+
+    /// Returns a clone scaled independently on x and y.
+    pub fn scaled_xy(&self, sx: f32, sy: f32) -> Scene {
+        let mut copy = self.clone();
+        copy.scale_all_xy(sx, sy);
+        copy
     }
 
     /// Traverses the scene and resolves inherited transform, opacity and clip,
@@ -933,7 +1012,7 @@ impl Scene {
             out: &mut out,
         };
         for &root in &self.roots {
-            ctx.visit(root, Affine2D::IDENTITY, 1.0, None, 0);
+            ctx.visit(root, Affine2D::IDENTITY, 1.0, None, 0.0, 0);
         }
         out
     }
@@ -959,6 +1038,7 @@ impl<'a> ResolveCtx<'a, '_> {
         parent_transform: Affine2D,
         parent_opacity: f32,
         parent_clip: Option<RectF>,
+        parent_clip_radius: f32,
         depth: usize,
     ) {
         let Some(node) = self.scene.node(id) else {
@@ -967,17 +1047,28 @@ impl<'a> ResolveCtx<'a, '_> {
         if !node.visible {
             return;
         }
-        let opacity = parent_opacity * node.opacity;
+        let local_opacity = node.opacity.clamp(0.0, 1.0);
+        let opacity = parent_opacity * local_opacity;
         if opacity <= 0.0 {
             return;
         }
         let world = parent_transform.then(node.transform.to_affine());
 
         // Local clip is transformed to a world-space AABB and intersected
-        // with the inherited clip.
-        let local_clip_world = node.clip.map(|c| {
-            world.transform_rect(c.x, c.y, c.width.max(0.0), c.height.max(0.0))
+        // with the inherited clip. A rounded local clip also carries a
+        // world-space radius derived from the transform's average scale.
+        let local_radius = self.scene.clip_radius(id);
+        let local_clip = node.clip.map(|c| {
+            let effective_radius = local_radius
+                .max(0.0)
+                .min(c.width.abs() * 0.5)
+                .min(c.height.abs() * 0.5);
+            (
+                effective_radius,
+                world.transform_rect(c.x, c.y, c.width.max(0.0), c.height.max(0.0)),
+            )
         });
+        let local_clip_world = local_clip.map(|(_, rect)| rect);
         let clip = match (parent_clip, local_clip_world) {
             (Some(a), Some(b)) => {
                 let inter = a.intersect(&b);
@@ -986,7 +1077,10 @@ impl<'a> ResolveCtx<'a, '_> {
                 }
                 Some(inter)
             }
-            (Some(a), None) => Some(a),
+            (Some(a), None) => {
+                let _ = a;
+                Some(a)
+            }
             (None, Some(b)) => {
                 if b.is_empty() {
                     return;
@@ -995,6 +1089,15 @@ impl<'a> ResolveCtx<'a, '_> {
             }
             (None, None) => None,
         };
+        let own_rounded_clip = local_clip.is_some_and(|(r, _)| r > 0.0);
+        let clip_radius = if let Some((r, _)) = local_clip {
+            let sx = (world.m00 * world.m00 + world.m10 * world.m10).sqrt();
+            let sy = (world.m01 * world.m01 + world.m11 * world.m11).sqrt();
+            let scale = ((sx + sy) * 0.5).max(0.0);
+            r * scale
+        } else {
+            parent_clip_radius
+        };
 
         self.out.push(ResolvedNode {
             id,
@@ -1002,7 +1105,10 @@ impl<'a> ResolveCtx<'a, '_> {
             size: node.size,
             transform: world,
             opacity,
+            local_opacity,
             clip,
+            clip_radius,
+            own_rounded_clip,
             z: node.z,
             depth,
             effect: node.effect.as_ref(),
@@ -1021,7 +1127,7 @@ impl<'a> ResolveCtx<'a, '_> {
                 .unwrap_or(i32::MAX)
         });
         for cid in children {
-            self.visit(cid, world, opacity, clip, depth + 1);
+            self.visit(cid, world, opacity, clip, clip_radius, depth + 1);
         }
     }
 }
@@ -1036,8 +1142,14 @@ pub struct ResolvedNode<'a> {
     pub transform: Affine2D,
     /// Effective opacity (ancestors multiplied).
     pub opacity: f32,
+    /// Local opacity of this node only (before ancestor multiplication).
+    pub local_opacity: f32,
     /// Effective clip rectangle in world pixels (ancestor clips intersected).
     pub clip: Option<RectF>,
+    /// World-space corner radius for the effective clip (`0` = rectangular).
+    pub clip_radius: f32,
+    /// True when this node itself declares a rounded clip.
+    pub own_rounded_clip: bool,
     pub z: i32,
     /// Depth in the scene tree (roots are 0).
     pub depth: usize,
@@ -1325,6 +1437,37 @@ mod tests {
             }
             _ => panic!("wrong kind"),
         }
+    }
+
+    #[test]
+    fn rounded_clip_radius_and_scene_scaling() {
+        let mut scene = Scene::new();
+        let root = scene.push_group(None);
+        scene.set_scale(root, 2.0, 2.0);
+        assert!(scene.set_rounded_clip(
+            root,
+            Some(ClipRect::full(10.0, 10.0)),
+            4.0
+        ));
+        let child = scene.push_node(Some(root), rect(Color::WHITE));
+        scene.set_size(child, 10.0, 10.0);
+        let resolved = scene.resolve();
+        let root_r = resolved.iter().find(|r| r.id == root).unwrap();
+        assert!(root_r.own_rounded_clip);
+        assert!((root_r.clip_radius - 8.0).abs() < 1e-4);
+        assert!((root_r.clip.unwrap().width - 20.0).abs() < 1e-4);
+        let child_r = resolved.iter().find(|r| r.id == child).unwrap();
+        assert!(!child_r.own_rounded_clip);
+        assert!((child_r.clip_radius - 8.0).abs() < 1e-4);
+
+        // Scaling the whole scene composes with the root transform.
+        let scaled = scene.scaled(1.5);
+        let scaled_resolved = scaled.resolve();
+        let child_scaled = scaled_resolved.iter().find(|r| r.id == child).unwrap();
+        let b = child_scaled.world_bounds();
+        assert!((b.width - 30.0).abs() < 1e-4, "{b:?}");
+        assert!((child_scaled.clip_radius - 12.0).abs() < 1e-4);
+        assert!(scene.scale_all(0.0) == false);
     }
 
     #[test]

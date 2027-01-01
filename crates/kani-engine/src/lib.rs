@@ -23,7 +23,7 @@ pub mod shell;
 pub mod visual;
 
 pub use bridge::{
-    build_object_scene, build_window_scene, is_window_type, QmlDocument,
+    build_object_scene, build_window_scene, is_window_type, video_frame_revision, QmlDocument,
 };
 pub use shell::{
     default_screens, manifest_session_plan, manifest_session_plan_pure, read_popup_anchor,

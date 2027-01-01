@@ -6,14 +6,14 @@
 use std::collections::BTreeMap;
 
 use kani_engine::{ManifestSessionPlan, ObjectId, ShellRuntime};
-use kani_render::{RenderStats, Renderer, Scene};
+use kani_render::{GpuShared, RenderStats, Renderer, Scene};
 use kani_runtime::RuntimeConfig;
 use kani_session::{
     PopupRequest, ScreenInfo, Session, SessionPlan, SessionProtocolContract, WindowId, WindowRole,
 };
 use kani_wayland::{CompositorEvent, EventLoop};
 
-use crate::{window_render_size, HostError};
+use crate::{resolve_physical_size, window_render_size, HostError};
 
 /// Summary of an offscreen multi-window render pass.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -27,8 +27,14 @@ pub struct OffscreenSummary {
 pub struct OffscreenWindow {
     pub window: WindowId,
     pub object: ObjectId,
+    /// Rendered physical buffer dimensions.
     pub width: u32,
     pub height: u32,
+    /// Logical QML/window dimensions before DPR scaling.
+    pub logical_width: u32,
+    pub logical_height: u32,
+    /// Effective DPR/fractional scale applied to the scene.
+    pub scale: f32,
     pub stats: RenderStats,
 }
 
@@ -63,6 +69,9 @@ pub struct HeadlessShell {
     root_type: String,
     objects: usize,
     diagnostics: usize,
+    gpu: Option<GpuShared>,
+    renderers: BTreeMap<WindowId, Renderer>,
+    frame_dirty: bool,
 }
 
 impl HeadlessShell {
@@ -85,6 +94,9 @@ impl HeadlessShell {
             root_type: "?".into(),
             objects: 0,
             diagnostics: 0,
+            gpu: None,
+            renderers: BTreeMap::new(),
+            frame_dirty: true,
         }
     }
 
@@ -105,6 +117,9 @@ impl HeadlessShell {
             root_type: "?".into(),
             objects: 0,
             diagnostics: 0,
+            gpu: None,
+            renderers: BTreeMap::new(),
+            frame_dirty: true,
         }
     }
 
@@ -114,7 +129,9 @@ impl HeadlessShell {
             .load_file(path)
             .map_err(|err| HostError::Load(err.to_string()))?;
         self.refresh_metadata();
-        self.apply_manifest()
+        self.apply_manifest()?;
+        self.frame_dirty = true;
+        Ok(())
     }
 
     /// Load QML source and reconcile the session against its manifest.
@@ -123,7 +140,9 @@ impl HeadlessShell {
             .load_str(source)
             .map_err(|err| HostError::Load(err.to_string()))?;
         self.refresh_metadata();
-        self.apply_manifest()
+        self.apply_manifest()?;
+        self.frame_dirty = true;
+        Ok(())
     }
 
     fn refresh_metadata(&mut self) {
@@ -233,6 +252,7 @@ impl HeadlessShell {
             }
         }
         self.plan = plan;
+        self.frame_dirty = true;
         Ok(())
     }
 
@@ -302,6 +322,9 @@ impl HeadlessShell {
         self.runtime.tick(dt_ms);
         self.runtime.flush();
         self.ticks += 1;
+        if self.runtime.take_frame_dirty() {
+            self.frame_dirty = true;
+        }
         self.present_frame();
     }
 
@@ -335,6 +358,18 @@ impl HeadlessShell {
                     .inject_event(CompositorEvent::FrameDone { surface });
             }
         }
+    }
+
+    /// Whether any window visual/media state changed since the last offscreen
+    /// render pass.
+    pub fn frame_dirty(&self) -> bool {
+        self.frame_dirty
+    }
+
+    /// Forces the next offscreen render pass to upload/present every window.
+    pub fn mark_frame_dirty(&mut self) {
+        self.frame_dirty = true;
+        self.runtime.mark_frame_dirty();
     }
 
     /// Run `ticks` deterministic steps of 16 ms each.
@@ -377,14 +412,20 @@ impl HeadlessShell {
         if max_windows == 0 {
             return Ok(OffscreenSummary::default());
         }
-        let collect_candidates = |visible_only: bool| -> Vec<(WindowId, ObjectId, u32, u32)> {
+        let collect_candidates = |visible_only: bool| -> Vec<(WindowId, ObjectId, u32, u32, f32)> {
             self.session
                 .windows()
                 .filter(|record| !visible_only || record.visible)
                 .filter_map(|record| {
                     let object = *self.window_objects.get(&record.id)?;
-                    let (width, height, _) = window_render_size(record, &self.screens);
-                    Some((record.id, object, width.max(1), height.max(1)))
+                    let (width, height, scale) = window_render_size(record, &self.screens);
+                    Some((
+                        record.id,
+                        object,
+                        width.max(1),
+                        height.max(1),
+                        scale.max(0.01),
+                    ))
                 })
                 .collect()
         };
@@ -397,14 +438,35 @@ impl HeadlessShell {
         }
         let candidate_count = candidates.len();
         let mut summary = OffscreenSummary::default();
-        let mut renderer: Option<Renderer> = None;
-        for (window, object, width, height) in candidates.into_iter().take(max_windows) {
+        if !self.frame_dirty {
+            summary.skipped = candidate_count;
+            return Ok(summary);
+        }
+        // Drop renderers for windows that no longer exist (reloads) so GPU
+        // resources and shared layer pool references stay bounded.
+        let live_ids: std::collections::HashSet<WindowId> =
+            self.session.windows().map(|record| record.id).collect();
+        self.renderers.retain(|id, _| live_ids.contains(id));
+
+        let gpu = match &self.gpu {
+            Some(gpu) => gpu.clone(),
+            None => {
+                let created = GpuShared::new()?;
+                self.gpu = Some(created.clone());
+                created
+            }
+        };
+        for (window, object, logical_width, logical_height, scale) in
+            candidates.into_iter().take(max_windows)
+        {
+            let (physical_width, physical_height) =
+                resolve_physical_size(logical_width, logical_height, scale);
             let (render_width, render_height) =
-                scale_to_box(width, height, max_dimension.max(1));
+                scale_to_box(physical_width, physical_height, max_dimension.max(1));
             let (scene, _diagnostics) = self.runtime.window_scene(
                 object,
-                Some(render_width as f32),
-                Some(render_height as f32),
+                Some(logical_width as f32),
+                Some(logical_height as f32),
             );
             // The scene bridge does not add a background for transparent
             // windows; use a tiny transparent fallback group so empty scenes
@@ -416,17 +478,23 @@ impl HeadlessShell {
             } else {
                 scene
             };
-            let target = match renderer.as_mut() {
-                Some(existing) => {
-                    existing.resize(render_width, render_height)?;
-                    existing
-                }
-                None => {
-                    let created = Renderer::new_headless(render_width, render_height)?;
-                    renderer = Some(created);
-                    renderer.as_mut().expect("renderer initialized")
-                }
+            let sx = render_width as f32 / logical_width as f32;
+            let sy = render_height as f32 / logical_height as f32;
+            let scene = if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 {
+                scene.scaled_xy(sx, sy)
+            } else {
+                scene
             };
+            if !self.renderers.contains_key(&window) {
+                let created =
+                    Renderer::new_headless_with_shared(&gpu, render_width, render_height)?;
+                self.renderers.insert(window, created);
+            }
+            let target = self.renderers.get_mut(&window).expect("renderer inserted");
+            if target.size() != Some((render_width, render_height)) {
+                target.resize(render_width, render_height)?;
+            }
+            target.mark_frame_dirty();
             let stats = target.render(&scene)?;
             summary.rendered += 1;
             summary.windows.push(OffscreenWindow {
@@ -434,10 +502,14 @@ impl HeadlessShell {
                 object,
                 width: render_width,
                 height: render_height,
+                logical_width,
+                logical_height,
+                scale,
                 stats,
             });
         }
         summary.skipped = candidate_count.saturating_sub(summary.rendered);
+        self.frame_dirty = false;
         Ok(summary)
     }
 
@@ -457,9 +529,20 @@ impl HeadlessShell {
         }
     }
 
+    /// Shared GPU context used by the per-window offscreen renderers.
+    pub fn gpu_shared(&self) -> Option<&GpuShared> {
+        self.gpu.as_ref()
+    }
+
+    /// Offscreen renderer for one window, if it has been rendered.
+    pub fn renderer(&self, window: WindowId) -> Option<&Renderer> {
+        self.renderers.get(&window)
+    }
+
     /// Shut down every surface and popup cleanly.
     pub fn shutdown(&mut self) -> Result<(), HostError> {
         self.session.shutdown()?;
+        self.renderers.clear();
         Ok(())
     }
 }

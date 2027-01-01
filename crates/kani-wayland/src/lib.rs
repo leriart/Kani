@@ -85,7 +85,9 @@ pub use protocols::{
     ShortcutInhibitorId, ToplevelConfigure, ToplevelState, WindowControlAction,
     WindowControlError, WindowControlState,
 };
-pub use scale::{ScaleSnapshot, ScaleState, configured_size, xdg_configured_size};
+pub use scale::{
+    ScaleSnapshot, ScaleState, configured_size, logical_size, physical_size, xdg_configured_size,
+};
 pub use xkb::{
     KeyChord, KeyOutput, Keysym, Modifiers, XkbError, XkbKeymap, XkbState, keysym_from_name,
 };

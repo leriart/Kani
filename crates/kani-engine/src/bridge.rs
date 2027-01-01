@@ -249,6 +249,25 @@ pub fn build_object_scene(
     (builder.scene, builder.diagnostics)
 }
 
+/// Monotonic-ish revision of all live media frame slots currently reachable
+/// from QML objects. Hosts can compare this between ticks to detect video
+/// frame updates that happened without a normal visual property change.
+pub fn video_frame_revision(engine: &Engine) -> u64 {
+    let mut revision = 0u64;
+    for id in engine.object_ids() {
+        let Ok(QmlValue::Number(slot)) = engine.get_property(id, "__kaniFrameSlot") else {
+            continue;
+        };
+        let slot = slot.round() as u64;
+        if let Some(frame) = kani_runtime::state::live_frame(slot) {
+            revision = revision
+                .wrapping_add(frame.sequence)
+                .wrapping_add((frame.sequence.rotate_left(17)) ^ slot);
+        }
+    }
+    revision
+}
+
 /// Snapshot one Quickshell window from an arbitrary engine into a standalone
 /// scene. `width`/`height` override the window properties when positive/Some.
 pub fn build_window_scene(
@@ -1753,6 +1772,7 @@ impl<'a> SceneBuilder<'a> {
         let rotation = self.read_number(object, "rotation", 0.0) as f32;
         let scale = self.read_number(object, "scale", 1.0) as f32;
         let clip = self.read_bool(object, "clip", false);
+        let clip_radius = self.read_number(object, "radius", 0.0).max(0.0) as f32;
 
         self.scene.set_size(node, width, height);
         self.scene.set_translation(node, x, y);
@@ -1766,7 +1786,11 @@ impl<'a> SceneBuilder<'a> {
         self.scene.set_visible(node, visible);
         self.scene.set_z(node, z);
         if clip {
-            self.scene.set_clip(node, Some(ClipRect::full(width, height)));
+            self.scene.set_rounded_clip(
+                node,
+                Some(ClipRect::full(width, height)),
+                clip_radius,
+            );
         }
     }
 

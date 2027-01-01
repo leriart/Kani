@@ -55,8 +55,10 @@ pub struct RenderStats {
     pub layers_recycled: u64,
     /// Bytes currently held by pooled offscreen layer textures.
     pub layer_pool_bytes: u64,
-    /// Video frame uploads and released video textures (cumulative).
+    /// Video frame uploads, unchanged-frame upload skips and released video
+    /// textures (cumulative).
     pub video_frames_uploaded: u64,
+    pub video_frames_skipped: u64,
     pub video_textures_released: u64,
     /// Font face resolution cache entries and evictions.
     pub font_resolve_cache_entries: usize,
@@ -94,6 +96,7 @@ impl RenderStats {
         self.texture_cache_evictions = other.texture_cache_evictions;
         self.layer_pool_bytes = other.layer_pool_bytes;
         self.video_frames_uploaded = other.video_frames_uploaded;
+        self.video_frames_skipped = other.video_frames_skipped;
         self.video_textures_released = other.video_textures_released;
         self.font_resolve_cache_entries = other.font_resolve_cache_entries;
         self.font_resolve_cache_evictions = other.font_resolve_cache_evictions;

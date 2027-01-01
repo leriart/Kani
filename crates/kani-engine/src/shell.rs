@@ -77,6 +77,26 @@ pub struct ShellRuntime {
     runtime: Runtime,
     config: RuntimeConfig,
     base_dir: Option<PathBuf>,
+    frame_dirty: bool,
+    last_video_revision: u64,
+}
+
+fn clear_runtime_frame_slots(runtime: &Runtime) {
+    let engine = runtime.engine();
+    for id in engine.object_ids() {
+        if let Ok(QmlValue::Number(slot)) = engine.get_property(id, "__kaniFrameSlot") {
+            let slot = slot.round() as u64;
+            if slot != 0 {
+                kani_runtime::state::clear_live_frame_slot(slot);
+            }
+        }
+    }
+}
+
+impl Drop for ShellRuntime {
+    fn drop(&mut self) {
+        clear_runtime_frame_slots(&self.runtime);
+    }
 }
 
 impl ShellRuntime {
@@ -88,6 +108,8 @@ impl ShellRuntime {
             runtime: Runtime::with_config(config.clone()),
             config,
             base_dir: None,
+            frame_dirty: true,
+            last_video_revision: 0,
         }
     }
 
@@ -105,7 +127,9 @@ impl ShellRuntime {
     /// Load QML source text, applying the namespace enum preprocessor.
     pub fn load_str(&mut self, source: &str) -> Result<ObjectId, qml_runtime::LoadError> {
         // Loading a new generation starts from a fresh runtime so old window
-        // objects do not leak into the manifest on reload.
+        // objects do not leak into the manifest on reload. Release any live
+        // media frame slots owned by the previous generation first.
+        clear_runtime_frame_slots(&self.runtime);
         self.runtime = Runtime::with_config(self.config.clone());
         self.base_dir = None;
         self.runtime.engine_mut().set_flush_hooks_enabled(false);
@@ -113,6 +137,8 @@ impl ShellRuntime {
         let root = self.runtime.engine_mut().load_str(&rewritten)?;
         self.runtime.engine_mut().flush();
         self.runtime.engine_mut().set_flush_hooks_enabled(true);
+        self.frame_dirty = true;
+        self.last_video_revision = crate::bridge::video_frame_revision(self.runtime.engine());
         Ok(root)
     }
 
@@ -121,6 +147,7 @@ impl ShellRuntime {
     pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<ObjectId, qml_runtime::LoadError> {
         let path = path.as_ref();
         let parent = path.parent().map(Path::to_path_buf);
+        clear_runtime_frame_slots(&self.runtime);
         self.runtime = Runtime::with_config(self.config.clone());
         self.base_dir = parent.clone();
         self.runtime.engine_mut().set_flush_hooks_enabled(false);
@@ -136,6 +163,8 @@ impl ShellRuntime {
         };
         self.runtime.engine_mut().flush();
         self.runtime.engine_mut().set_flush_hooks_enabled(true);
+        self.frame_dirty = true;
+        self.last_video_revision = crate::bridge::video_frame_revision(self.runtime.engine());
         Ok(root)
     }
 
@@ -178,11 +207,21 @@ impl ShellRuntime {
     /// Advance the QML runtime clock by `dt_ms`.
     pub fn tick(&mut self, dt_ms: f64) {
         self.runtime.engine_mut().tick(dt_ms);
+        self.refresh_video_revision();
     }
 
     /// Settle pending bindings.
     pub fn flush(&mut self) {
         self.runtime.engine_mut().flush();
+        self.refresh_video_revision();
+    }
+
+    fn refresh_video_revision(&mut self) {
+        let revision = crate::bridge::video_frame_revision(self.runtime.engine());
+        if revision != self.last_video_revision {
+            self.last_video_revision = revision;
+            self.frame_dirty = true;
+        }
     }
 
     /// Runtime diagnostics (parse/load/type/evaluation).
@@ -226,8 +265,20 @@ impl ShellRuntime {
         build_object_scene(self.engine(), object, self.base_dir.as_deref())
     }
 
+    /// Consumes the visual-dirty flag, including video frame sequence
+    /// updates that occurred in live media slots.
     pub fn take_frame_dirty(&mut self) -> bool {
-        self.runtime.engine_mut().take_frame_dirty()
+        let engine_dirty = self.runtime.engine_mut().take_frame_dirty();
+        self.refresh_video_revision();
+        let dirty = engine_dirty || self.frame_dirty;
+        self.frame_dirty = false;
+        dirty
+    }
+
+    /// Marks all windows as needing another frame (for example a host-injected
+    /// video frame update).
+    pub fn mark_frame_dirty(&mut self) {
+        self.frame_dirty = true;
     }
 
     pub fn set_flush_hooks(&mut self, enabled: bool) {

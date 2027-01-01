@@ -45,6 +45,7 @@ use kani_wayland::{
     Anchors, FrameInfo, KeyboardInteractivity, Layer, OutputInfo, StateConfig, SurfaceId,
     SurfacePhase, WaylandClient,
 };
+use kani_wayland::physical_size as scale_physical_size;
 
 /// Errors produced by the live shell host.
 #[derive(Debug)]
@@ -86,14 +87,25 @@ impl From<RenderError> for HostError {
     }
 }
 
-/// A rendered window: wgpu surface renderer plus its logical size.
+/// A rendered window: wgpu surface renderer plus its logical size and the
+/// physical (device pixel) swapchain size derived from the DPR/fractional
+/// scale.
 pub struct WindowSurface {
     pub window: WindowId,
     pub surface: SurfaceId,
     pub renderer: Renderer,
+    /// Logical (surface-local) width in QML units.
     pub width: u32,
     pub height: u32,
+    /// Physical swapchain width in device pixels (`width * scale`, rounded).
+    pub physical_width: u32,
+    pub physical_height: u32,
+    /// Effective DPR/fractional scale used for the buffer.
     pub scale: f32,
+    /// Integer `wl_surface.set_buffer_scale` value.
+    pub buffer_scale: i32,
+    /// `wp_viewport.set_destination(logical)` when fractional/non-integer.
+    pub viewport_destination: Option<(i32, i32)>,
 }
 
 /// Live multi-window host driven by a [`SessionPlan`].
@@ -242,6 +254,13 @@ impl ShellHost {
             .renderers
             .get_mut(&window)
             .ok_or(HostError::MissingSurface(window))?;
+        let physical_scene;
+        let scene = if (entry.scale - 1.0).abs() > 1e-4 {
+            physical_scene = scene.scaled(entry.scale);
+            &physical_scene
+        } else {
+            scene
+        };
         let stats = entry.renderer.render_surface(scene)?;
         let _ = self.adapter.request_frame(window);
         Ok(stats)
@@ -265,7 +284,14 @@ impl ShellHost {
                 continue;
             };
             let scene = scene_for(&record, surface.width, surface.height);
-            let stats = surface.renderer.render_surface(&scene)?;
+            let physical_scene;
+            let scene = if (surface.scale - 1.0).abs() > 1e-4 {
+                physical_scene = scene.scaled(surface.scale);
+                &physical_scene
+            } else {
+                &scene
+            };
+            let stats = surface.renderer.render_surface(scene)?;
             let _ = self.adapter.request_frame(id);
             out.push((id, stats));
         }
@@ -311,7 +337,14 @@ impl ShellHost {
                     continue;
                 };
                 let scene = scene_for(&record, surface.width, surface.height, dt_ms as f32);
-                surface.renderer.render_surface(&scene)?;
+                let physical_scene;
+                let scene = if (surface.scale - 1.0).abs() > 1e-4 {
+                    physical_scene = scene.scaled(surface.scale);
+                    &physical_scene
+                } else {
+                    &scene
+                };
+                surface.renderer.render_surface(scene)?;
                 let _ = self.adapter.request_frame(id);
             }
             self.adapter.flush()?;
@@ -361,42 +394,82 @@ impl ShellHost {
 
     fn sync_renderers(&mut self) -> Result<(), HostError> {
         let screens = self.screens_snapshot();
-        let active: Vec<(WindowId, Option<SurfaceId>, u32, u32, f32)> = self
+        let active: Vec<(WindowId, Option<SurfaceId>, u32, u32, f32, i32, Option<(i32, i32)>)> = self
             .adapter
             .windows()
             .map(|record| {
-                let surface_size = record.surface.and_then(|surface| {
-                    self.adapter
-                        .session()
-                        .backend()
-                        .state()
-                        .surface(surface)
-                        .map(|state| state.logical_size)
-                        .filter(|(w, h)| *w > 0 && *h > 0)
-                });
-                let (width, height, scale) =
+                let state = record
+                    .surface
+                    .and_then(|surface| self.adapter.session().backend().state().surface(surface));
+                let surface_size = state
+                    .map(|state| state.logical_size)
+                    .filter(|(w, h)| *w > 0 && *h > 0);
+                let (width, height, mut scale) =
                     resolve_render_size(record, &screens, surface_size);
-                (record.id, record.surface, width, height, scale)
+                let (buffer_scale, viewport_destination) = match state {
+                    Some(state) => {
+                        let effective = state.scale.effective_scale();
+                        if state.scale.logical_size.0 > 0 && state.scale.logical_size.1 > 0 {
+                            scale = effective;
+                        }
+                        (
+                            state.scale.buffer_scale(),
+                            state.scale.viewport_destination(),
+                        )
+                    }
+                    None => {
+                        let buffer_scale = fractional_buffer_scale(scale);
+                        let viewport = needs_viewport(scale, buffer_scale)
+                            .then_some((width as i32, height as i32));
+                        (buffer_scale, viewport)
+                    }
+                };
+                (
+                    record.id,
+                    record.surface,
+                    width,
+                    height,
+                    scale,
+                    buffer_scale,
+                    viewport_destination,
+                )
             })
             .collect();
         let active_ids: std::collections::HashSet<WindowId> =
-            active.iter().map(|(id, _, _, _, _)| *id).collect();
+            active.iter().map(|(id, _, _, _, _, _, _)| *id).collect();
         self.renderers.retain(|id, _| active_ids.contains(id));
 
-        for (id, surface, width, height, scale) in active {
+        for (id, surface, width, height, scale, buffer_scale, viewport_destination) in active {
             let Some(surface) = surface else {
                 self.renderers.remove(&id);
                 continue;
             };
+            let (physical_width, physical_height) = resolve_physical_size(width, height, scale);
             if let Some(existing) = self.renderers.get_mut(&id) {
-                if existing.surface == surface && existing.width == width && existing.height == height {
+                if existing.surface == surface
+                    && existing.width == width
+                    && existing.height == height
+                    && existing.physical_width == physical_width
+                    && existing.physical_height == physical_height
+                    && (existing.scale - scale).abs() < 1e-4
+                {
+                    existing.buffer_scale = buffer_scale;
+                    existing.viewport_destination = viewport_destination;
                     continue;
                 }
                 if existing.surface == surface {
-                    existing.renderer.resize(width, height)?;
+                    if existing.physical_width != physical_width
+                        || existing.physical_height != physical_height
+                    {
+                        existing.renderer.resize(physical_width, physical_height)?;
+                    }
                     existing.width = width;
                     existing.height = height;
+                    existing.physical_width = physical_width;
+                    existing.physical_height = physical_height;
                     existing.scale = scale;
+                    existing.buffer_scale = buffer_scale;
+                    existing.viewport_destination = viewport_destination;
                     continue;
                 }
             }
@@ -413,8 +486,12 @@ impl ShellHost {
                 self.gpu = Some(gpu.clone());
                 gpu
             };
-            let renderer =
-                Renderer::new_surface_with_shared(&gpu, Arc::new(handle), width, height)?;
+            let renderer = Renderer::new_surface_with_shared(
+                &gpu,
+                Arc::new(handle),
+                physical_width,
+                physical_height,
+            )?;
             self.renderers.insert(
                 id,
                 WindowSurface {
@@ -423,7 +500,11 @@ impl ShellHost {
                     renderer,
                     width,
                     height,
+                    physical_width,
+                    physical_height,
                     scale,
+                    buffer_scale,
+                    viewport_destination,
                 },
             );
         }
@@ -483,6 +564,72 @@ pub fn resolve_render_size(
         screen_h
     };
     (width.max(1), height.max(1), scale)
+}
+
+/// Rounds a logical window size to physical device pixels for a fractional
+/// or integer scale.
+pub fn resolve_physical_size(logical_width: u32, logical_height: u32, scale: f32) -> (u32, u32) {
+    scale_physical_size((logical_width, logical_height), scale)
+}
+
+fn fractional_buffer_scale(scale: f32) -> i32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let rounded = if (scale.fract()).abs() > 1e-4 {
+        scale.ceil()
+    } else {
+        scale.round()
+    };
+    rounded.max(1.0) as i32
+}
+
+fn needs_viewport(scale: f32, buffer_scale: i32) -> bool {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    (scale - buffer_scale as f32).abs() > 1e-4
+}
+
+/// Complete render geometry for one window: logical, physical and Wayland
+/// buffer-scale/viewport values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderGeometry {
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub scale: f32,
+    pub buffer_scale: i32,
+    pub viewport_destination: Option<(i32, i32)>,
+}
+
+/// Resolves logical + physical geometry and Wayland buffer scale/viewport for
+/// a session window at the supplied scale.
+pub fn resolve_render_geometry(
+    record: &WindowRecord,
+    screens: &[ScreenInfo],
+    surface_logical: Option<(u32, u32)>,
+) -> RenderGeometry {
+    let (logical_width, logical_height, scale) =
+        resolve_render_size(record, screens, surface_logical);
+    let (physical_width, physical_height) = resolve_physical_size(logical_width, logical_height, scale);
+    let buffer_scale = fractional_buffer_scale(scale);
+    let viewport_destination =
+        needs_viewport(scale, buffer_scale).then_some((logical_width as i32, logical_height as i32));
+    RenderGeometry {
+        logical_width,
+        logical_height,
+        physical_width,
+        physical_height,
+        scale,
+        buffer_scale,
+        viewport_destination,
+    }
 }
 
 /// Convenience wrapper using no live surface size (screen/spec fallback).

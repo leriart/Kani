@@ -257,6 +257,8 @@ struct VideoTexture {
     gpu: GpuTexture,
     sequence: u64,
     last_used_frame: u64,
+    /// Hash of the last uploaded tightly packed RGBA frame.
+    frame_hash: u64,
 }
 
 struct CachedUserPipeline {
@@ -333,6 +335,7 @@ pub enum ReclaimMode {
 struct LayerTexture {
     width: u32,
     height: u32,
+    format: wgpu::TextureFormat,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
@@ -434,6 +437,76 @@ pub struct GpuShared {
     inner: Arc<GpuSharedInner>,
 }
 
+struct SharedAtlasState {
+    atlas: GlyphAtlas,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_groups: HashMap<wgpu::TextureFormat, wgpu::BindGroup>,
+    overflowed: bool,
+}
+
+struct SharedLayerPool {
+    layers: Vec<LayerTexture>,
+    max_layers: usize,
+    max_bytes: u64,
+}
+
+impl SharedLayerPool {
+    fn new(max_layers: usize, max_bytes: u64) -> Self {
+        Self {
+            layers: Vec::new(),
+            max_layers,
+            max_bytes,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|l| l.width as u64 * l.height as u64 * 4)
+            .sum()
+    }
+
+    fn trim(&mut self) {
+        while self.layers.len() > self.max_layers || self.bytes() > self.max_bytes {
+            if self.layers.is_empty() {
+                break;
+            }
+            self.layers.remove(0);
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> (LayerTexture, bool) {
+        if let Some(pos) = self
+            .layers
+            .iter()
+            .position(|l| l.width == width && l.height == height && l.format == format)
+        {
+            return (self.layers.remove(pos), true);
+        }
+        (
+            create_layer_texture(device, width, height, format),
+            false,
+        )
+    }
+
+    fn release(&mut self, layer: LayerTexture) {
+        let layer_bytes = layer.width as u64 * layer.height as u64 * 4;
+        if self.max_layers > 0
+            && self.layers.len() < self.max_layers
+            && self.bytes() + layer_bytes <= self.max_bytes
+        {
+            self.layers.push(layer);
+        }
+    }
+}
+
 struct GpuSharedInner {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -442,6 +515,9 @@ struct GpuSharedInner {
     queue: wgpu::Queue,
     pipelines: Mutex<HashMap<wgpu::TextureFormat, Arc<GpuPipelines>>>,
     fonts: FontStore,
+    sampler: wgpu::Sampler,
+    atlas: Mutex<SharedAtlasState>,
+    layers: Mutex<SharedLayerPool>,
 }
 
 struct GpuPipelines {
@@ -465,7 +541,12 @@ struct GpuPipelines {
 }
 
 impl GpuPipelines {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        shared_sampler: &wgpu::Sampler,
+    ) -> Self {
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kani-render frame layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -502,16 +583,7 @@ impl GpuPipelines {
                 },
             ],
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("kani-render sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        let sampler = shared_sampler.clone();
         let user_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kani-render user shader layout"),
             entries: &[
@@ -860,6 +932,23 @@ impl GpuShared {
         let adapter_info = adapter.get_info();
         let (device, queue) = request_device(&adapter)?;
         let fonts = FontStore::new();
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kani-render shared sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let atlas = GlyphAtlas::with_budget(
+            ATLAS_SIZE,
+            ATLAS_SIZE,
+            crate::text::DEFAULT_GLYPH_ATLAS_BYTES,
+        );
+        let texture = create_glyph_atlas_texture(&device, atlas.width(), atlas.height());
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Ok(Self {
             inner: Arc::new(GpuSharedInner {
                 instance,
@@ -869,6 +958,18 @@ impl GpuShared {
                 queue,
                 pipelines: Mutex::new(HashMap::new()),
                 fonts,
+                sampler,
+                atlas: Mutex::new(SharedAtlasState {
+                    atlas,
+                    texture,
+                    view,
+                    bind_groups: HashMap::new(),
+                    overflowed: false,
+                }),
+                layers: Mutex::new(SharedLayerPool::new(
+                    DEFAULT_LAYER_POOL_MAX_LAYERS,
+                    DEFAULT_LAYER_POOL_MAX_BYTES,
+                )),
             }),
         })
     }
@@ -904,6 +1005,52 @@ impl GpuShared {
         self.inner.fonts.shared()
     }
 
+    /// Shared linear/clamp sampler used by all renderers of this context.
+    pub fn sampler(&self) -> &wgpu::Sampler {
+        &self.inner.sampler
+    }
+
+    /// Number of pooled (idle) offscreen layers shared by all windows.
+    pub fn layer_pool_len(&self) -> usize {
+        self.inner
+            .layers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .layers
+            .len()
+    }
+
+    /// Bytes held by pooled offscreen layers shared by all windows.
+    pub fn layer_pool_bytes(&self) -> u64 {
+        self.inner
+            .layers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .bytes()
+    }
+
+    /// Updates the shared offscreen layer pool bounds and trims immediately.
+    pub fn set_layer_pool_limits(&self, max_layers: usize, max_bytes: u64) {
+        let mut pool = self
+            .inner
+            .layers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.max_layers = max_layers;
+        pool.max_bytes = max_bytes;
+        pool.trim();
+    }
+
+    /// Dimensions of the shared glyph atlas texture.
+    pub fn atlas_size(&self) -> (u32, u32) {
+        let atlas = self
+            .inner
+            .atlas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (atlas.atlas.width(), atlas.atlas.height())
+    }
+
     /// Number of distinct texture-format pipeline sets compiled so far.
     pub fn pipeline_set_count(&self) -> usize {
         self.inner
@@ -922,7 +1069,12 @@ impl GpuShared {
         if let Some(existing) = cache.get(&format) {
             return Arc::clone(existing);
         }
-        let pipelines = Arc::new(GpuPipelines::new(&self.inner.device, &self.inner.queue, format));
+        let pipelines = Arc::new(GpuPipelines::new(
+            &self.inner.device,
+            &self.inner.queue,
+            format,
+            &self.inner.sampler,
+        ));
         cache.insert(format, Arc::clone(&pipelines));
         pipelines
     }
@@ -951,10 +1103,7 @@ pub struct Renderer {
     fonts: FontStore,
     glyph_cache: GlyphCache,
     color_glyph_cache: ColorGlyphCache,
-    atlas: GlyphAtlas,
-    atlas_texture: wgpu::Texture,
-    atlas_bind_group: wgpu::BindGroup,
-    atlas_overflowed: bool,
+    shared_atlas_format: wgpu::TextureFormat,
 
     images: ImageCache,
     textures: HashMap<String, GpuTexture>,
@@ -964,13 +1113,15 @@ pub struct Renderer {
     videos: HashMap<String, VideoTexture>,
     video_texture_max: usize,
     video_frames_uploaded: u64,
+    video_frames_skipped: u64,
     video_textures_released: u64,
     texture_cache_hits: u64,
     texture_cache_misses: u64,
     frame_counter: u64,
+    frame_dirty: bool,
+    skipped_frames: u64,
 
     layers_active: HashMap<u64, LayerTexture>,
-    layer_pool: Vec<LayerTexture>,
     layer_pool_max_layers: usize,
     layer_pool_max_bytes: u64,
     max_layer_dimension: u32,
@@ -1126,21 +1277,6 @@ impl Renderer {
                 resource: frame_buffer.as_entire_binding(),
             }],
         });
-        let atlas = GlyphAtlas::with_budget(
-            ATLAS_SIZE,
-            ATLAS_SIZE,
-            crate::text::DEFAULT_GLYPH_ATLAS_BYTES,
-        );
-        let atlas_texture =
-            create_glyph_atlas_texture(&device, atlas.width(), atlas.height());
-        let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let atlas_bind_group = create_texture_bind_group(
-            &device,
-            &base.texture_layout,
-            &base.sampler,
-            &atlas_view,
-            "kani-render glyph atlas bind group",
-        );
         let fonts = shared.font_store();
 
         Self {
@@ -1160,10 +1296,7 @@ impl Renderer {
             fonts,
             glyph_cache: GlyphCache::default(),
             color_glyph_cache: ColorGlyphCache::default(),
-            atlas,
-            atlas_texture,
-            atlas_bind_group,
-            atlas_overflowed: false,
+            shared_atlas_format: format,
             images: ImageCache::default(),
             textures: HashMap::new(),
             texture_max_bytes: CacheBudget::default().max_texture_bytes,
@@ -1172,12 +1305,14 @@ impl Renderer {
             videos: HashMap::new(),
             video_texture_max: DEFAULT_VIDEO_TEXTURE_MAX,
             video_frames_uploaded: 0,
+            video_frames_skipped: 0,
             video_textures_released: 0,
             texture_cache_hits: 0,
             texture_cache_misses: 0,
             frame_counter: 0,
+            frame_dirty: true,
+            skipped_frames: 0,
             layers_active: HashMap::new(),
-            layer_pool: Vec::new(),
             layer_pool_max_layers: DEFAULT_LAYER_POOL_MAX_LAYERS,
             layer_pool_max_bytes: DEFAULT_LAYER_POOL_MAX_BYTES,
             max_layer_dimension: DEFAULT_MAX_LAYER_DIMENSION,
@@ -1259,13 +1394,42 @@ impl Renderer {
         &mut self.fonts
     }
 
-    /// Clears the CPU glyph cache and the glyph atlas. Existing atlas texture
-    /// contents become stale and are cleared on the next upload.
+    fn shared_atlas_bind_group(&self) -> wgpu::BindGroup {
+        let mut state = self
+            .shared
+            .inner
+            .atlas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(bg) = state.bind_groups.get(&self.shared_atlas_format) {
+            return bg.clone();
+        }
+        let bg = create_texture_bind_group(
+            &self.device,
+            &self.base.texture_layout,
+            &self.base.sampler,
+            &state.view,
+            "kani-render shared glyph atlas bind group",
+        );
+        state
+            .bind_groups
+            .insert(self.shared_atlas_format, bg.clone());
+        bg
+    }
+
+    /// Clears the CPU glyph cache and the shared glyph atlas. Existing atlas
+    /// texture contents become stale and are cleared on the next upload.
     pub fn clear_glyph_cache(&mut self) {
         self.glyph_cache.clear();
         self.color_glyph_cache.clear();
-        self.atlas.clear();
-        self.atlas_overflowed = false;
+        let mut state = self
+            .shared
+            .inner
+            .atlas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.atlas.clear();
+        state.overflowed = false;
     }
 
     /// Reclaims glyph cache CPU memory: clears the bitmap cache, resets all
@@ -1273,56 +1437,93 @@ impl Renderer {
     /// texture is retained (16 MiB by default) and re-used after new glyphs
     /// repopulate the atlas.
     pub fn reclaim_glyph_cache(&mut self) -> u64 {
+        let mut state = self
+            .shared
+            .inner
+            .atlas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let released = self.glyph_cache.cached_bytes() as u64
             + self.color_glyph_cache.cached_bytes() as u64
-            + self.atlas.bytes() as u64;
+            + state.atlas.bytes() as u64;
         self.glyph_cache.clear();
         self.color_glyph_cache.clear();
-        self.atlas.reclaim_memory();
-        self.atlas_overflowed = false;
+        state.atlas.reclaim_memory();
+        state.overflowed = false;
         released
     }
 
-    /// Recreates the glyph atlas texture (dropping the previous GPU texture
-    /// and bind group) and clears all glyph caches. Useful after resizing or
-    /// on aggressive hidden-window reclaim; never leaks the old texture.
+    /// Recreates the shared glyph atlas texture (dropping the previous GPU
+    /// texture and bind groups) and clears all glyph caches. Useful after
+    /// resizing or on aggressive hidden-window reclaim; never leaks the old
+    /// texture.
     pub fn rebuild_glyph_atlas(&mut self) {
-        let width = self.atlas.width();
-        let height = self.atlas.height();
-        let max_bytes = self.atlas.max_bytes();
+        let (width, height, max_bytes) = {
+            let state = self
+                .shared
+                .inner
+                .atlas
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.atlas.width(), state.atlas.height(), state.atlas.max_bytes())
+        };
         self.rebuild_glyph_atlas_sized(width, height, max_bytes);
     }
 
     fn rebuild_glyph_atlas_sized(&mut self, width: u32, height: u32, max_bytes: usize) {
         self.glyph_cache.clear();
         self.color_glyph_cache.clear();
-        self.atlas = GlyphAtlas::with_budget(width, height, max_bytes);
-        self.atlas_texture = create_glyph_atlas_texture(&self.device, self.atlas.width(), self.atlas.height());
-        let view = self.atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.atlas_bind_group = create_texture_bind_group(
+        let mut state = self
+            .shared
+            .inner
+            .atlas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.atlas = GlyphAtlas::with_budget(width, height, max_bytes);
+        let texture = create_glyph_atlas_texture(
             &self.device,
-            &self.base.texture_layout,
-            &self.base.sampler,
-            &view,
-            "kani-render glyph atlas bind group",
+            state.atlas.width(),
+            state.atlas.height(),
         );
-        self.atlas_overflowed = false;
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        state.texture = texture;
+        state.view = view;
+        state.bind_groups.clear();
+        state.overflowed = false;
     }
 
     /// Returns the active cache/limit configuration.
     pub fn cache_config(&self) -> CacheConfig {
+        let (atlas_size, atlas_max_bytes) = {
+            let state = self
+                .shared
+                .inner
+                .atlas
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.atlas.width(), state.atlas.max_bytes())
+        };
+        let (shared_layers, shared_bytes) = {
+            let pool = self
+                .shared
+                .inner
+                .layers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (pool.max_layers, pool.max_bytes)
+        };
         CacheConfig {
             image_budget: self.images.budget(),
             image_decode_limits: self.images.decode_limits(),
             glyph_cache_max_entries: self.glyph_cache.max_entries(),
             glyph_cache_max_bytes: self.glyph_cache.max_bytes(),
-            atlas_size: self.atlas.width(),
-            atlas_max_bytes: self.atlas.max_bytes(),
+            atlas_size,
+            atlas_max_bytes,
             font_resolve_cache_limit: self.fonts.resolve_cache_limit(),
             user_pipeline_cache_max: self.user_pipeline_cache_max,
             video_texture_max: self.video_texture_max,
-            layer_pool_max_layers: self.layer_pool_max_layers,
-            layer_pool_max_bytes: self.layer_pool_max_bytes,
+            layer_pool_max_layers: shared_layers,
+            layer_pool_max_bytes: shared_bytes,
             max_layer_dimension: self.max_layer_dimension,
             shader_poll_interval_ms: self.shader_registry.poll_interval_ms(),
         }
@@ -1344,13 +1545,25 @@ impl Renderer {
         self.video_texture_max = config.video_texture_max.max(1);
         self.layer_pool_max_layers = config.layer_pool_max_layers;
         self.layer_pool_max_bytes = config.layer_pool_max_bytes;
+        self.shared.set_layer_pool_limits(
+            config.layer_pool_max_layers,
+            config.layer_pool_max_bytes,
+        );
         self.max_layer_dimension = config.max_layer_dimension.max(1);
         self.shader_registry
             .set_poll_interval_ms(config.shader_poll_interval_ms);
         let clamped_side = atlas_side_for_budget(config.atlas_size, config.atlas_max_bytes);
-        if clamped_side != self.atlas.width()
-            || self.atlas.height() != clamped_side
-            || config.atlas_max_bytes != self.atlas.max_bytes()
+        let (current_side, current_max) = {
+            let state = self
+                .shared
+                .inner
+                .atlas
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.atlas.width(), state.atlas.max_bytes())
+        };
+        if clamped_side != current_side
+            || config.atlas_max_bytes != current_max
         {
             self.rebuild_glyph_atlas_sized(clamped_side, clamped_side, config.atlas_max_bytes.clamp(4, usize::MAX));
         }
@@ -1500,11 +1713,22 @@ impl Renderer {
     /// Estimated resident cache bytes (CPU image + glyph cache + atlas + GPU
     /// image/video textures + pooled layers + atlas texture).
     pub fn cached_bytes(&self) -> u64 {
-        let atlas_gpu = self.atlas.width() as u64 * self.atlas.height() as u64 * 4;
+        let (atlas_bytes, atlas_gpu) = {
+            let state = self
+                .shared
+                .inner
+                .atlas
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                state.atlas.bytes() as u64,
+                state.atlas.width() as u64 * state.atlas.height() as u64 * 4,
+            )
+        };
         self.images.cached_bytes() as u64
             + self.glyph_cache.cached_bytes() as u64
             + self.color_glyph_cache.cached_bytes() as u64
-            + self.atlas.bytes() as u64
+            + atlas_bytes
             + atlas_gpu
             + self.image_texture_bytes()
             + self
@@ -1596,41 +1820,45 @@ impl Renderer {
     }
 
     pub fn layer_pool_bytes(&self) -> u64 {
-        self.layer_pool
-            .iter()
-            .map(|l| l.width as u64 * l.height as u64 * 4)
-            .sum()
+        self.shared.layer_pool_bytes()
     }
 
     pub fn layer_pool_len(&self) -> usize {
-        self.layer_pool.len()
+        self.shared.layer_pool_len()
     }
 
     /// Drops pooled offscreen layer textures beyond the configured layer/byte
-    /// limits. Active layers are unaffected.
+    /// limits. Active layers are unaffected. The pool is shared by all
+    /// renderers created from the same [`GpuShared`].
     pub fn trim_layer_pool(&mut self) {
-        while self.layer_pool.len() > self.layer_pool_max_layers
-            || self.layer_pool_bytes() > self.layer_pool_max_bytes
-        {
-            if self.layer_pool.is_empty() {
-                break;
-            }
-            self.layer_pool.remove(0);
-        }
+        let mut pool = self
+            .shared
+            .inner
+            .layers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.trim();
     }
 
     /// Drops every pooled offscreen layer texture.
     pub fn clear_layer_pool(&mut self) {
-        self.layer_pool.clear();
+        self.shared
+            .inner
+            .layers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .layers
+            .clear();
     }
 
     /// Sets offscreen layer pool bounds and maximum acquirable layer size,
-    /// trimming the pool immediately.
+    /// trimming the pool immediately. The count/byte bounds apply to the
+    /// shared pool across windows.
     pub fn set_layer_limits(&mut self, max_layers: usize, max_bytes: u64, max_dimension: u32) {
         self.layer_pool_max_layers = max_layers;
         self.layer_pool_max_bytes = max_bytes;
         self.max_layer_dimension = max_dimension.max(1);
-        self.trim_layer_pool();
+        self.shared.set_layer_pool_limits(max_layers, max_bytes);
     }
 
     fn trim_user_pipelines(&mut self) {
@@ -1695,8 +1923,17 @@ impl Renderer {
     }
 
     fn texture_accounting(&self) -> (usize, u64) {
-        let mut count = 1usize; // glyph atlas
-        let mut bytes = (self.atlas.width() as u64) * (self.atlas.height() as u64) * 4;
+        let (atlas_w, atlas_h) = {
+            let state = self
+                .shared
+                .inner
+                .atlas
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.atlas.width() as u64, state.atlas.height() as u64)
+        };
+        let mut count = 1usize; // shared glyph atlas
+        let mut bytes = atlas_w * atlas_h * 4;
         for tex in self.textures.values() {
             count += 1;
             bytes += tex.bytes;
@@ -1709,9 +1946,17 @@ impl Renderer {
             count += 1;
             bytes += layer.width as u64 * layer.height as u64 * 4;
         }
-        for layer in &self.layer_pool {
-            count += 1;
-            bytes += layer.width as u64 * layer.height as u64 * 4;
+        {
+            let pool = self
+                .shared
+                .inner
+                .layers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for layer in &pool.layers {
+                count += 1;
+                bytes += layer.width as u64 * layer.height as u64 * 4;
+            }
         }
         if let Some(o) = &self.offscreen {
             count += 1;
@@ -1731,16 +1976,18 @@ impl Renderer {
         if width > self.max_layer_dimension || height > self.max_layer_dimension {
             return Err(RenderError::InvalidSize(width, height));
         }
-        let layer = if let Some(pos) = self
-            .layer_pool
-            .iter()
-            .position(|l| l.width == width && l.height == height)
-        {
-            self.layers_recycled += 1;
-            self.layer_pool.remove(pos)
-        } else {
-            create_layer_texture(&self.device, width, height, self.format)
+        let (layer, recycled) = {
+            let mut pool = self
+                .shared
+                .inner
+                .layers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pool.acquire(&self.device, width, height, self.format)
         };
+        if recycled {
+            self.layers_recycled += 1;
+        }
         let id = LayerId(self.next_layer_id);
         self.next_layer_id += 1;
         self.layers_acquired += 1;
@@ -1755,13 +2002,13 @@ impl Renderer {
         let Some(layer) = self.layers_active.remove(&id.0) else {
             return false;
         };
-        let layer_bytes = layer.width as u64 * layer.height as u64 * 4;
-        if self.layer_pool_max_layers > 0
-            && self.layer_pool.len() < self.layer_pool_max_layers
-            && self.layer_pool_bytes() + layer_bytes <= self.layer_pool_max_bytes
-        {
-            self.layer_pool.push(layer);
-        }
+        let mut pool = self
+            .shared
+            .inner
+            .layers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.release(layer);
         true
     }
 
@@ -1818,6 +2065,57 @@ impl Renderer {
         self.render_to_view(scene, &view, width, height)
     }
 
+    /// Marks the renderer as needing another frame.
+    pub fn mark_frame_dirty(&mut self) {
+        self.frame_dirty = true;
+    }
+
+    /// Clears the dirty flag (for example after a frame was presented).
+    pub fn clear_frame_dirty(&mut self) {
+        self.frame_dirty = false;
+    }
+
+    /// Whether the renderer has pending visual changes to upload/present.
+    pub fn is_frame_dirty(&self) -> bool {
+        self.frame_dirty
+    }
+
+    /// Number of frames skipped because [`Renderer::render_surface_if_dirty`]
+    /// or [`Renderer::render_if_dirty`] was called while clean.
+    pub fn skipped_frames(&self) -> u64 {
+        self.skipped_frames
+    }
+
+    /// Renders and presents `scene` only when the renderer is dirty. Returns
+    /// `Ok(None)` without acquiring a swapchain image or uploading when clean.
+    pub fn render_surface_if_dirty(
+        &mut self,
+        scene: &Scene,
+    ) -> Result<Option<RenderStats>, RenderError> {
+        if !self.frame_dirty {
+            self.skipped_frames += 1;
+            return Ok(None);
+        }
+        let stats = self.render_surface(scene)?;
+        self.frame_dirty = false;
+        Ok(Some(stats))
+    }
+
+    /// Renders into the offscreen target only when dirty, skipping all GPU
+    /// work (including texture uploads) when clean.
+    pub fn render_if_dirty(
+        &mut self,
+        scene: &Scene,
+    ) -> Result<Option<RenderStats>, RenderError> {
+        if !self.frame_dirty {
+            self.skipped_frames += 1;
+            return Ok(None);
+        }
+        let stats = self.render(scene)?;
+        self.frame_dirty = false;
+        Ok(Some(stats))
+    }
+
     /// Renders `scene` to the surface and presents the frame.
     pub fn render_surface(&mut self, scene: &Scene) -> Result<RenderStats, RenderError> {
         let mut state = self
@@ -1867,42 +2165,60 @@ impl Renderer {
         }
         self.diagnostics.clear();
         self.frame_counter = self.frame_counter.wrapping_add(1);
-        if self.atlas_overflowed {
-            // Reclaim the atlas at a frame boundary: all glyph quads from the
-            // previous frame are done, so resetting the page cannot corrupt
-            // in-flight UVs.
-            self.atlas.clear();
-            self.atlas_overflowed = false;
+        {
+            let mut state = self
+                .shared
+                .inner
+                .atlas
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.overflowed {
+                // Reclaim the atlas at a frame boundary: all glyph quads from
+                // the previous frame are done, so resetting the page cannot
+                // corrupt in-flight UVs.
+                state.atlas.clear();
+                state.overflowed = false;
+            }
         }
         let _ = self.poll_shader_reloads();
         let resolved = scene.resolve();
         let prepared = self.prepare_frame(&resolved, width, height)?;
 
-        // Upload glyph atlas if any new glyphs were packed.
-        let atlas_expected = (self.atlas.width() as usize) * (self.atlas.height() as usize) * 4;
-        if self.atlas.is_dirty() && self.atlas.pixels().len() >= atlas_expected {
-            let aw = self.atlas.width();
-            let ah = self.atlas.height();
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                self.atlas.pixels(),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(aw * 4),
-                    rows_per_image: Some(ah),
-                },
-                wgpu::Extent3d {
-                    width: aw,
-                    height: ah,
-                    depth_or_array_layers: 1,
-                },
-            );
-            self.atlas.mark_uploaded();
+        // Upload shared glyph atlas if any new glyphs were packed.
+        {
+            let mut state = self
+                .shared
+                .inner
+                .atlas
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let atlas_expected = (state.atlas.width() as usize)
+                * (state.atlas.height() as usize)
+                * 4;
+            if state.atlas.is_dirty() && state.atlas.pixels().len() >= atlas_expected {
+                let aw = state.atlas.width();
+                let ah = state.atlas.height();
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &state.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    state.atlas.pixels(),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(aw * 4),
+                        rows_per_image: Some(ah),
+                    },
+                    wgpu::Extent3d {
+                        width: aw,
+                        height: ah,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                state.atlas.mark_uploaded();
+            }
         }
 
         // Update viewport uniform.
@@ -2006,6 +2322,29 @@ impl Renderer {
         let vram_estimate_bytes = texture_bytes
             + prepared.buffer_bytes
             + std::mem::size_of::<FrameUniform>() as u64;
+        let (
+            atlas_entries,
+            atlas_pages,
+            atlas_bytes,
+            atlas_peak,
+            atlas_evictions,
+            atlas_clears,
+        ) = {
+            let state = self
+                .shared
+                .inner
+                .atlas
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                state.atlas.entries(),
+                state.atlas.pages(),
+                state.atlas.bytes() as u64,
+                state.atlas.peak_bytes() as u64,
+                state.atlas.evictions(),
+                state.atlas.clears(),
+            )
+        };
         let stats = RenderStats {
             nodes: scene.len(),
             visible_nodes: resolved.len(),
@@ -2018,12 +2357,12 @@ impl Renderer {
             glyph_cache_bytes: self.glyph_cache.cached_bytes() as u64,
             glyph_cache_peak_bytes: self.glyph_cache.peak_bytes() as u64,
             glyph_cache_evictions: self.glyph_cache.evictions(),
-            glyph_atlas_entries: self.atlas.entries(),
-            glyph_atlas_pages: self.atlas.pages(),
-            glyph_atlas_bytes: self.atlas.bytes() as u64,
-            glyph_atlas_peak_bytes: self.atlas.peak_bytes() as u64,
-            glyph_atlas_evictions: self.atlas.evictions(),
-            glyph_atlas_clears: self.atlas.clears(),
+            glyph_atlas_entries: atlas_entries,
+            glyph_atlas_pages: atlas_pages,
+            glyph_atlas_bytes: atlas_bytes,
+            glyph_atlas_peak_bytes: atlas_peak,
+            glyph_atlas_evictions: atlas_evictions,
+            glyph_atlas_clears: atlas_clears,
             image_cache_hits: self.images.hits(),
             image_cache_misses: self.images.misses(),
             image_cache_entries: self.images.len(),
@@ -2039,12 +2378,14 @@ impl Renderer {
             layers_recycled: self.layers_recycled,
             layer_pool_bytes: self.layer_pool_bytes(),
             video_frames_uploaded: self.video_frames_uploaded,
+            video_frames_skipped: self.video_frames_skipped,
             video_textures_released: self.video_textures_released,
             font_resolve_cache_entries: self.fonts.resolve_cache_len(),
             font_resolve_cache_evictions: self.fonts.resolve_cache_evictions(),
             rss_bytes: current_rss_bytes(),
         };
         self.last_stats = stats.clone();
+        self.frame_dirty = false;
         Ok(stats)
     }
 
@@ -2085,6 +2426,7 @@ impl Renderer {
                 height,
                 &mut builder,
                 &mut frame,
+                1.0,
             )?;
             index = end;
         }
@@ -2113,9 +2455,14 @@ impl Renderer {
         height: u32,
         builder: &mut PassBuilder,
         frame: &mut PreparedFrame,
+        opacity_scale: f32,
     ) -> Result<(), RenderError> {
-        if resolved[index].effect.is_some() || resolved[index].mask.is_some() {
-            let effect = resolved[index].effect.copied().unwrap_or_default();
+        let r = &resolved[index];
+        let has_children = end > index + 1;
+        let local_opacity = r.local_opacity.clamp(0.0, 1.0);
+        let own_rounded_clip = r.own_rounded_clip && r.clip_radius > 0.5 && r.clip.is_some();
+        if r.effect.is_some() || r.mask.is_some() {
+            let effect = r.effect.copied().unwrap_or_default();
             return self.emit_effect_node(
                 resolved,
                 subtree_end,
@@ -2126,9 +2473,87 @@ impl Renderer {
                 &effect,
                 builder,
                 frame,
+                opacity_scale,
             );
         }
-        self.emit_paint(resolved, index, width, height, builder)?;
+        // An item with children and opacity < 1 must be composited as an
+        // isolated group so overlapping children do not show through each
+        // other. Rounded clips likewise render into a layer before applying a
+        // rounded alpha mask.
+        let opacity_group = has_children && local_opacity < 0.999;
+        if opacity_group || own_rounded_clip {
+            let (content_scale, output_alpha) = if local_opacity < 0.999 {
+                (opacity_scale / local_opacity.max(1e-5), local_opacity)
+            } else {
+                (opacity_scale, 1.0)
+            };
+            let content_id = self.acquire_offscreen_layer(width, height)?;
+            frame.effect_layers.push(content_id);
+            let mut content_builder = PassBuilder::new();
+            self.emit_paint(
+                resolved,
+                index,
+                width,
+                height,
+                &mut content_builder,
+                content_scale,
+            )?;
+            let mut child = index + 1;
+            while child < end {
+                let child_end = subtree_end[child];
+                self.emit_node(
+                    resolved,
+                    subtree_end,
+                    child,
+                    child_end,
+                    width,
+                    height,
+                    &mut content_builder,
+                    frame,
+                    content_scale,
+                )?;
+                child = child_end;
+            }
+            flush_pending(
+                &self.device,
+                &mut content_builder.pending,
+                &mut content_builder.commands,
+                &mut content_builder.buffer_bytes,
+            );
+            frame.buffer_bytes += content_builder.buffer_bytes;
+            frame.passes.push(PassPlan {
+                target: PassTarget::Layer(content_id.0),
+                commands: content_builder.commands,
+            });
+            let mut final_id = content_id;
+            if own_rounded_clip {
+                let clip = resolved[index].clip.unwrap_or(crate::scene::RectF {
+                    x: 0.0,
+                    y: 0.0,
+                    width: width as f32,
+                    height: height as f32,
+                });
+                final_id = self.apply_rounded_clip_mask(
+                    frame,
+                    final_id,
+                    clip,
+                    resolved[index].clip_radius,
+                    width,
+                    height,
+                )?;
+            }
+            self.push_layer_quad(
+                resolved,
+                index,
+                final_id,
+                width,
+                height,
+                output_alpha,
+                builder,
+            )?;
+            return Ok(());
+        }
+        self.emit_paint(resolved, index, width, height, builder, opacity_scale)?;
         let mut child = index + 1;
         while child < end {
             let child_end = subtree_end[child];
@@ -2141,6 +2566,7 @@ impl Renderer {
                 height,
                 builder,
                 frame,
+                opacity_scale,
             )?;
             child = child_end;
         }
@@ -2159,11 +2585,25 @@ impl Renderer {
         effect: &Effect,
         main_builder: &mut PassBuilder,
         frame: &mut PreparedFrame,
+        opacity_scale: f32,
     ) -> Result<(), RenderError> {
+        let local_opacity = resolved[index].local_opacity.clamp(0.0, 1.0);
+        let (content_scale, output_alpha) = if local_opacity < 0.999 {
+            (opacity_scale / local_opacity.max(1e-5), local_opacity)
+        } else {
+            (opacity_scale, 1.0)
+        };
         let content_id = self.acquire_offscreen_layer(width, height)?;
         frame.effect_layers.push(content_id);
         let mut content_builder = PassBuilder::new();
-        self.emit_paint(resolved, index, width, height, &mut content_builder)?;
+        self.emit_paint(
+            resolved,
+            index,
+            width,
+            height,
+            &mut content_builder,
+            content_scale,
+        )?;
         let mut child = index + 1;
         while child < end {
             let child_end = subtree_end[child];
@@ -2176,6 +2616,7 @@ impl Renderer {
                 height,
                 &mut content_builder,
                 frame,
+                content_scale,
             )?;
             child = child_end;
         }
@@ -2214,6 +2655,7 @@ impl Renderer {
                     height,
                     &mut mask_builder,
                     frame,
+                    1.0,
                 )?;
                 mask_index = mask_end;
             }
@@ -2347,7 +2789,7 @@ impl Renderer {
         }
 
         let needs_composite = shadow_id.is_some() || effect.has_color_adjustments();
-        let final_id = if needs_composite {
+        let mut final_id = if needs_composite {
             let final_layer = self.acquire_offscreen_layer(width, height)?;
             frame.effect_layers.push(final_layer);
             let content_view = self.layer_view(current_id)?;
@@ -2400,31 +2842,142 @@ impl Renderer {
         } else {
             current_id
         };
+        let r = &resolved[index];
+        if r.own_rounded_clip && r.clip_radius > 0.5 {
+            if let Some(clip) = r.clip {
+                final_id = self.apply_rounded_clip_mask(
+                    frame,
+                    final_id,
+                    clip,
+                    r.clip_radius,
+                    width,
+                    height,
+                )?;
+            }
+        }
+        self.push_layer_quad(
+            resolved,
+            index,
+            final_id,
+            width,
+            height,
+            output_alpha,
+            main_builder,
+        )
+    }
 
-        let final_view = self.layer_view(final_id)?;
+    fn apply_rounded_clip_mask(
+        &mut self,
+        frame: &mut PreparedFrame,
+        content_id: LayerId,
+        clip: crate::scene::RectF,
+        radius: f32,
+        width: u32,
+        height: u32,
+    ) -> Result<LayerId, RenderError> {
+        let mask_layer = self.acquire_offscreen_layer(width, height)?;
+        frame.effect_layers.push(mask_layer);
+        let mask_instance = RectInstance {
+            matrix: [1.0, 0.0, 0.0, 1.0],
+            translation: [clip.x, clip.y],
+            size: [clip.width.max(0.0), clip.height.max(0.0)],
+            color: [1.0, 1.0, 1.0, 1.0],
+            clip: [-1.0, -1.0, width as f32 + 2.0, height as f32 + 2.0],
+            aux: [radius.max(0.0), 0.0, 0.0, 0.0],
+            grad0: [0.0; 4],
+            grad1: [0.0; 4],
+            stops: [[0.0; 4]; 4],
+            stop_pos: [0.0; 4],
+            border_color: [0.0; 4],
+        };
+        let mut mask_builder = PassBuilder::new();
+        mask_builder.pending = Pending::Rects(vec![mask_instance]);
+        flush_pending(
+            &self.device,
+            &mut mask_builder.pending,
+            &mut mask_builder.commands,
+            &mut mask_builder.buffer_bytes,
+        );
+        frame.buffer_bytes += mask_builder.buffer_bytes;
+        frame.passes.push(PassPlan {
+            target: PassTarget::Layer(mask_layer.0),
+            commands: mask_builder.commands,
+        });
+        let masked_layer = self.acquire_offscreen_layer(width, height)?;
+        frame.effect_layers.push(masked_layer);
+        let content_view = self.layer_view(content_id)?;
+        let content_bg = create_texture_bind_group(
+            &self.device,
+            &self.base.texture_layout,
+            &self.base.sampler,
+            &content_view,
+            "kani-render rounded clip content",
+        );
+        let mask_view = self.layer_view(mask_layer)?;
+        let mask_bg = create_texture_bind_group(
+            &self.device,
+            &self.base.texture_layout,
+            &self.base.sampler,
+            &mask_view,
+            "kani-render rounded clip mask",
+        );
+        let params = CompositeParams {
+            adjust: [0.0, 0.0, 1.0, 0.0],
+            colorization: [1.0, 1.0, 1.0, 1.0],
+            flags: [0.0, 1.0, 0.0, 0.0],
+        };
+        let (uniform, uniform_bg) = make_uniform_bind_group(
+            &self.device,
+            &self.base.effect_uniform_layout,
+            bytemuck::bytes_of(&params),
+            "kani-render rounded clip params",
+        );
+        frame.buffer_bytes += std::mem::size_of::<CompositeParams>() as u64;
+        frame.passes.push(PassPlan {
+            target: PassTarget::Layer(masked_layer.0),
+            commands: vec![Command::Overlay {
+                pipeline: self.base.composite_pipeline.clone(),
+                buffers: vec![uniform],
+                bind_groups: vec![uniform_bg, content_bg.clone(), content_bg, mask_bg],
+            }],
+        });
+        Ok(masked_layer)
+    }
+
+    fn push_layer_quad(
+        &self,
+        resolved: &[ResolvedNode<'_>],
+        index: usize,
+        layer: LayerId,
+        width: u32,
+        height: u32,
+        opacity: f32,
+        builder: &mut PassBuilder,
+    ) -> Result<(), RenderError> {
+        let final_view = self.layer_view(layer)?;
         let final_bg = create_texture_bind_group(
             &self.device,
             &self.base.texture_layout,
             &self.base.sampler,
             &final_view,
-            "kani-render effect output",
+            "kani-render layer output",
         );
         let r = &resolved[index];
         let quad = QuadInstance {
             matrix: [1.0, 0.0, 0.0, 1.0],
             translation: [0.0, 0.0],
             size: [width as f32, height as f32],
-            color: [1.0, 1.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)],
             clip: encode_clip(r),
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             flags: [0.0, 1.0, 1.0, 1.0],
         };
         push_quad(
             &self.device,
-            &mut main_builder.pending,
-            &mut main_builder.commands,
-            &mut main_builder.buffer_bytes,
-            &format!("effect:{}", final_id.0),
+            &mut builder.pending,
+            &mut builder.commands,
+            &mut builder.buffer_bytes,
+            &format!("layer:{}", layer.0),
             &final_bg,
             quad,
         );
@@ -2479,10 +3032,12 @@ impl Renderer {
         width: u32,
         height: u32,
         builder: &mut PassBuilder,
+        opacity_scale: f32,
     ) -> Result<(), RenderError> {
         let r = &resolved[index];
         let clip = encode_clip(r);
-        let atlas_bg = self.atlas_bind_group.clone();
+        let effective_opacity = (r.opacity * opacity_scale).clamp(0.0, 1.0);
+        let atlas_bg = self.shared_atlas_bind_group();
         match r.kind {
             NodeKind::Group => {}
             NodeKind::Rect {
@@ -2498,6 +3053,7 @@ impl Renderer {
                     border.as_ref(),
                     gradient.as_ref(),
                     clip,
+                    effective_opacity,
                 );
                 match &mut builder.pending {
                     Pending::Rects(v) => v.push(instance),
@@ -2556,7 +3112,7 @@ impl Renderer {
                     let key = GlyphCacheKey::new(g.font, g.glyph_id, size, sub_x, 0);
                     let offset = key.subpixel_offset();
                     let glyph_color = g.color.unwrap_or(*color);
-                    let text_color = glyph_color.with_alpha(r.opacity).to_array();
+                    let text_color = glyph_color.with_alpha(effective_opacity).to_array();
                     let is_color = self.fonts.is_color_face(g.font);
                     if is_color {
                         let color_bitmap = {
@@ -2579,8 +3135,20 @@ impl Renderer {
                         if bitmap.width == 0 || bitmap.height == 0 {
                             continue;
                         }
-                        let Some(region) = self.atlas.insert_color(key, &bitmap) else {
-                            self.atlas_overflowed = true;
+                        let inserted = {
+                            let mut state = self
+                                .shared
+                                .inner
+                                .atlas
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let region = state.atlas.insert_color(key, &bitmap);
+                            if region.is_none() {
+                                state.overflowed = true;
+                            }
+                            region
+                        };
+                        let Some(region) = inserted else {
                             self.diagnostics.push(
                                 "glyph atlas is full; it will be reclaimed on the next frame"
                                     .into(),
@@ -2593,7 +3161,7 @@ impl Renderer {
                             matrix: r.transform.linear(),
                             translation: r.transform.transform_point([local_x, local_y]),
                             size: [bitmap.width as f32, bitmap.height as f32],
-                            color: [1.0, 1.0, 1.0, r.opacity],
+                            color: [1.0, 1.0, 1.0, effective_opacity],
                             clip,
                             uv_rect: region.uv,
                             flags: [0.0, 1.0, 1.0, 0.0],
@@ -2628,11 +3196,23 @@ impl Renderer {
                         if bitmap.width == 0 || bitmap.height == 0 {
                             continue;
                         }
-                        let Some(region) = self.atlas.insert(key, &bitmap) else {
+                        let inserted = {
+                            let mut state = self
+                                .shared
+                                .inner
+                                .atlas
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let region = state.atlas.insert(key, &bitmap);
+                            if region.is_none() {
+                                state.overflowed = true;
+                            }
+                            region
+                        };
+                        let Some(region) = inserted else {
                             // Do not reset mid-frame: quads already queued may
                             // reference existing atlas regions. The atlas is
                             // reclaimed at the start of the next frame.
-                            self.atlas_overflowed = true;
                             self.diagnostics.push(
                                 "glyph atlas is full; it will be reclaimed on the next frame"
                                     .into(),
@@ -2709,7 +3289,7 @@ impl Renderer {
                     matrix: r.transform.linear(),
                     translation: r.transform.transform_point([dx, dy]),
                     size: [dw, dh],
-                    color: [1.0, 1.0, 1.0, r.opacity],
+                    color: [1.0, 1.0, 1.0, effective_opacity],
                     clip,
                     uv_rect,
                     flags: [if tile { 1.0 } else { 0.0 }, 1.0, 1.0, 0.0],
@@ -2747,7 +3327,7 @@ impl Renderer {
                     matrix: r.transform.linear(),
                     translation: r.transform.transform_point([dx, dy]),
                     size: [dw, dh],
-                    color: [1.0, 1.0, 1.0, r.opacity],
+                    color: [1.0, 1.0, 1.0, effective_opacity],
                     clip,
                     uv_rect,
                     flags: [if tile { 1.0 } else { 0.0 }, 1.0, 1.0, 0.0],
@@ -2765,7 +3345,7 @@ impl Renderer {
             NodeKind::Shape { paths } => {
                 let mut vertices: Vec<ShapeVertexGpu> = Vec::new();
                 for path in paths {
-                    let local = tessellate(path, r.opacity);
+                    let local = tessellate(path, effective_opacity);
                     for TriVertex { position, color } in local {
                         let world = r.transform.transform_point(position);
                         vertices.push(ShapeVertexGpu {
@@ -2827,7 +3407,7 @@ impl Renderer {
                         r.size[0],
                         r.size[1],
                     ],
-                    viewport_opacity: [width as f32, height as f32, r.opacity, 0.0],
+                    viewport_opacity: [width as f32, height as f32, effective_opacity, 0.0],
                     clip,
                     params,
                 };
@@ -2936,7 +3516,26 @@ impl Renderer {
                 ));
             }
             if existing.gpu.width == width && existing.gpu.height == height {
+                let hash = hash_rgba_frame(width, height, &frame.rgba);
+                if existing.frame_hash == hash {
+                    // The compositor delivered a new sequence id for identical
+                    // pixels: keep the existing texture binding and skip the
+                    // full-frame upload.
+                    existing.sequence = sequence;
+                    existing.last_used_frame = current;
+                    existing.gpu.last_used_frame = current;
+                    self.video_frames_skipped += 1;
+                    self.texture_cache_hits += 1;
+                    return Some((
+                        format!("video:{key}"),
+                        existing.gpu.bind_group.clone(),
+                        width,
+                        height,
+                    ));
+                }
                 if frame.width > 0 && frame.height > 0 {
+                    // Reuse the existing texture and upload directly into it;
+                    // no intermediate full-frame staging copy or reallocation.
                     self.queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &existing.gpu.texture,
@@ -2958,6 +3557,7 @@ impl Renderer {
                     );
                 }
                 existing.sequence = sequence;
+                existing.frame_hash = hash;
                 existing.last_used_frame = current;
                 existing.gpu.last_used_frame = current;
                 self.video_frames_uploaded += 1;
@@ -2969,6 +3569,7 @@ impl Renderer {
                 ));
             }
         }
+        let frame_hash = hash_rgba_frame(width, height, &frame.rgba);
         let mut gpu = self.create_image_texture(&format!("video:{key}"), frame, false);
         gpu.last_used_frame = current;
         gpu.generation = self.next_texture_generation;
@@ -2981,6 +3582,7 @@ impl Renderer {
                 gpu,
                 sequence,
                 last_used_frame: current,
+                frame_hash,
             },
         ).is_some() {
             self.video_textures_released += 1;
@@ -3384,6 +3986,7 @@ fn create_layer_texture(
     LayerTexture {
         width,
         height,
+        format,
         texture,
         view,
     }
@@ -3454,8 +4057,9 @@ fn build_rect_instance(
     border: Option<&crate::scene::Border>,
     gradient: Option<&Gradient>,
     clip: [f32; 4],
+    opacity: f32,
 ) -> RectInstance {
-    let opacity = r.opacity;
+    let opacity = opacity.clamp(0.0, 1.0);
     let mut aux = [radius.max(0.0), 0.0, 0.0, 0.0];
     let mut border_color = [0.0f32; 4];
     if let Some(b) = border {
@@ -3501,6 +4105,22 @@ fn build_rect_instance(
         stop_pos,
         border_color,
     }
+}
+
+/// Cheap non-cryptographic content hash used to skip redundant video frame
+/// uploads when a new sequence carries identical RGBA pixels.
+fn hash_rgba_frame(width: u32, height: u32, rgba: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    width.hash(&mut hasher);
+    height.hash(&mut hasher);
+    // Process in chunks to avoid per-byte virtual call overhead while staying
+    // allocation-free.
+    for chunk in rgba.chunks(8) {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        u64::from_ne_bytes(word).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Computes destination rectangle and UV rectangle for an image fit.

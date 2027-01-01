@@ -194,6 +194,43 @@ pub struct ScaleSnapshot {
     pub fractional: bool,
 }
 
+/// Rounds a logical size to physical device pixels at `scale`.
+///
+/// Non-finite or non-positive scales fall back to 1.0. Zero axes stay zero;
+/// non-zero axes round up to at least 1 pixel so a buffer is never 0-sized.
+pub fn physical_size(logical: (u32, u32), scale: f32) -> (u32, u32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let axis = |value: u32| -> u32 {
+        if value == 0 {
+            0
+        } else {
+            ((value as f64) * scale as f64).round().max(1.0) as u32
+        }
+    };
+    (axis(logical.0), axis(logical.1))
+}
+
+/// Converts a physical pixel size back to logical surface units at `scale`.
+pub fn logical_size(physical: (u32, u32), scale: f32) -> (u32, u32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let axis = |value: u32| -> u32 {
+        if value == 0 {
+            0
+        } else {
+            ((value as f64) / scale as f64).round().max(1.0) as u32
+        }
+    };
+    (axis(physical.0), axis(physical.1))
+}
+
 /// Resolve a layer-shell configure size against the requested spec size.
 ///
 /// A non-zero configure axis is authoritative; a zero configure axis falls
@@ -286,6 +323,26 @@ mod tests {
         assert_eq!(state.buffer_scale(), 2);
         assert_eq!(state.buffer_size(), (100, 25));
         assert_eq!(state.viewport_destination(), Some((80, 20)));
+    }
+
+    #[test]
+    fn dpr_125_and_150_physical_logical_roundtrip() {
+        assert_eq!(physical_size((101, 33), 1.25), (126, 41));
+        assert_eq!(physical_size((101, 33), 1.5), (152, 50));
+        assert_eq!(logical_size((126, 41), 1.25), (101, 33));
+        assert_eq!(logical_size((152, 50), 1.5), (101, 33));
+
+        let mut state = ScaleState::new(1.25);
+        state.set_logical_size(320, 180);
+        assert_eq!(state.buffer_size(), (400, 225));
+        assert_eq!(state.buffer_scale(), 2);
+        assert_eq!(state.viewport_destination(), Some((320, 180)));
+
+        let mut state = ScaleState::new(1.5);
+        state.set_logical_size(320, 180);
+        assert_eq!(state.buffer_size(), (480, 270));
+        assert_eq!(state.buffer_scale(), 2);
+        assert_eq!(state.viewport_destination(), Some((320, 180)));
     }
 
     #[test]
