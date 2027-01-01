@@ -260,6 +260,21 @@ impl HeadlessShell {
         &self.runtime
     }
 
+    /// Headless X11 backend exposed by the QML `Quickshell.X11` types.
+    pub fn x11_backend(&self) -> std::cell::Ref<'_, kani_runtime::X11HeadlessBackend> {
+        self.runtime.runtime().x11_backend()
+    }
+
+    /// Inspect the headless X11 action log (no sockets are opened).
+    pub fn x11_actions(&self) -> Vec<kani_runtime::X11HeadlessAction> {
+        self.runtime.runtime().x11_actions()
+    }
+
+    /// Drain the headless X11 action log.
+    pub fn x11_take_actions(&self) -> Vec<kani_runtime::X11HeadlessAction> {
+        self.runtime.runtime().x11_take_actions()
+    }
+
     pub fn runtime_mut(&mut self) -> &mut ShellRuntime {
         &mut self.runtime
     }

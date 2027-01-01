@@ -22,6 +22,7 @@ pub mod quickshell;
 mod services;
 pub mod state;
 pub mod types;
+pub mod x11;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -43,6 +44,9 @@ pub use ipc::{
     IPC_CAPABILITIES, IPC_PROTOCOL, IPC_PROTOCOL_VERSION,
 };
 pub use state::{parse_screens, RuntimeConfig, Screen};
+pub use x11::{
+    X11HeadlessAction, X11HeadlessBackend, X11HeadlessPanel, X11HeadlessScreen, X11HeadlessWindow,
+};
 
 use state::{RuntimeState, SharedState};
 
@@ -62,6 +66,7 @@ pub struct Runtime {
     frame_meter_count: u64,
     frame_meter_last_ms: f64,
     frame_meter_total_ms: f64,
+    x11: Rc<RefCell<x11::X11HeadlessBackend>>,
 }
 
 impl Default for Runtime {
@@ -92,6 +97,24 @@ impl Runtime {
     /// Attach the runtime layer to an existing engine.
     pub fn from_engine(mut engine: Engine, config: RuntimeConfig) -> Self {
         let shared = Rc::new(RefCell::new(RuntimeState::new(config)));
+        let x11_backend = Rc::new(RefCell::new(x11::X11HeadlessBackend::new()));
+        {
+            let screens = shared
+                .borrow()
+                .screens
+                .iter()
+                .map(|screen| x11::X11HeadlessScreen {
+                    name: screen.name.clone(),
+                    x: screen.x,
+                    y: screen.y,
+                    width: screen.width.max(0) as u32,
+                    height: screen.height.max(0) as u32,
+                    scale: screen.scale,
+                    primary: screen.primary,
+                })
+                .collect::<Vec<_>>();
+            x11_backend.borrow_mut().set_screens(screens);
+        }
         // kani-shell first provides the complete base metadata (signals,
         // methods, defaults); kani-runtime extends it and adds native hooks.
         kani_shell::register_engine_types(&mut engine);
@@ -103,10 +126,12 @@ impl Runtime {
         services::install_service_types(&mut engine);
         qt::install_qt_singleton(&mut engine);
         advanced::install_advanced_types(&mut engine);
+        x11::install_x11_types(&mut engine);
 
         quickshell::register_variants_hooks(&mut engine, shared.clone());
         io::register_io_hooks(&mut engine, shared.clone());
         services::register_service_factories(&mut engine);
+        x11::register_x11_hooks(&mut engine, x11_backend.clone());
 
         let (quickshell, hyprland) =
             quickshell::install_quickshell_singleton(&mut engine, shared.clone());
@@ -152,6 +177,7 @@ impl Runtime {
             frame_meter_count: 0,
             frame_meter_last_ms: 0.0,
             frame_meter_total_ms: 0.0,
+            x11: x11_backend,
         }
     }
 
@@ -694,9 +720,44 @@ impl Runtime {
     /// Replace the screen list and update the bound `Quickshell.screens`
     /// property (bindings and `Variants` delegates re-evaluate on `flush`).
     pub fn set_screens(&mut self, screens: Vec<Screen>) {
+        self.x11.borrow_mut().set_screens(
+            screens
+                .iter()
+                .map(|screen| x11::X11HeadlessScreen {
+                    name: screen.name.clone(),
+                    x: screen.x,
+                    y: screen.y,
+                    width: screen.width.max(0) as u32,
+                    height: screen.height.max(0) as u32,
+                    scale: screen.scale,
+                    primary: screen.primary,
+                })
+                .collect(),
+        );
         self.shared.borrow_mut().screens = screens;
         let value = self.shared.borrow().screens_qml();
         let _ = self.engine.set_property(self.quickshell, "screens", value);
+    }
+
+    /// Headless X11 backend state (inspect windows, panels, workspace, atoms).
+    pub fn x11_backend(&self) -> std::cell::Ref<'_, x11::X11HeadlessBackend> {
+        self.x11.borrow()
+    }
+
+    /// Mutable access to the headless X11 backend for deterministic tests and
+    /// host integrations (inject windows/events, mark connected, etc.).
+    pub fn x11_backend_mut(&self) -> std::cell::RefMut<'_, x11::X11HeadlessBackend> {
+        self.x11.borrow_mut()
+    }
+
+    /// Snapshot of the headless X11 action log.
+    pub fn x11_actions(&self) -> Vec<x11::X11HeadlessAction> {
+        self.x11.borrow().actions.clone()
+    }
+
+    /// Drain the headless X11 action log.
+    pub fn x11_take_actions(&self) -> Vec<x11::X11HeadlessAction> {
+        self.x11.borrow_mut().take_actions()
     }
 
     /// Commands passed to `Quickshell.execDetached`, in call order.

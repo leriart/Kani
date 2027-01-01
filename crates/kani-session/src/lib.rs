@@ -26,6 +26,7 @@ pub mod kabuto;
 pub mod model;
 pub mod protocols;
 pub mod session;
+pub mod x11;
 
 pub use adapter::{connect_wayland_session, WaylandAdapter};
 pub use backend::{BackendError, WindowBackend};
@@ -52,3 +53,4 @@ pub use session::{
     panel_config, PopupRecord, PopupRequest, PresentationState, ScreenRemovalPolicy, Session,
     SessionDaemon, SessionError, SessionStats, WindowId, WindowRecord,
 };
+pub use x11::{window_spec_from_config, X11SessionAdapter};

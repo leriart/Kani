@@ -40,6 +40,7 @@ pub mod protocols;
 pub mod scale;
 pub mod spec;
 pub mod state;
+pub mod x11;
 pub mod xkb;
 
 pub use client::{ClientError, FrameInfo, SurfaceCapabilities, WaylandClient};
@@ -90,6 +91,12 @@ pub use scale::{
 };
 pub use xkb::{
     KeyChord, KeyOutput, Keysym, Modifiers, XkbError, XkbKeymap, XkbState, keysym_from_name,
+};
+pub use x11::{
+    AtomCache, ClientConfig, ConnectionPhase, DisplayHost, DisplayTarget, EwmhAtoms, Transport,
+    WindowType, X11Action, X11Client, X11Error, X11ErrorPacket, X11Event, X11Geometry,
+    X11InputEvent, X11InputState, X11KeyEvent, X11Output, X11PointerEvent, X11Session,
+    X11SessionEvent, X11State, X11Window, X11WindowSpec,
 };
 pub use spec::{
     Anchors, ExclusiveZonePolicy, KeyboardInteractivity, Layer, Margins, NamespaceClass,
